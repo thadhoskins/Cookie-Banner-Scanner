@@ -266,8 +266,8 @@ const TRIMBLE_DEFAULT_DATA: ScanResult = {
     {
       category: "Transparency",
       severity: "info",
-      issue: "The cookie notice lacks an instant 'Reject All' button directly on the primary layer in specific jurisdictions.",
-      fix: "Configure OneTrust Template settings to display 'Reject All' with equivalent weight and style directly alongside 'Accept All' for visitors located in the European Economic Area (EEA)."
+      issue: "'Reject All' button is present on the primary banner layer. Verify it is equally prominent to 'Accept All' per GDPR guidance.",
+      fix: "Validate design system properties inside OneTrust templates to ensure identical background contrast and text height on both decision CTA buttons."
     },
     {
       category: "Security",
@@ -300,9 +300,21 @@ export default function App() {
       const filteredCookies = scanResult.cookies?.filter(c => 
         c.classification === "strictly_necessary" || c.name.includes("OptanonConsent")
       ) || [];
+      const filteredRecommendations = scanResult.recommendations?.filter(rec => {
+        const issue = rec.issue?.toLowerCase() || "";
+        const claimsMissingRejectAll =
+          rec.category === "Transparency" &&
+          issue.includes("reject all") &&
+          (issue.includes("lacks") || issue.includes("missing") || issue.includes("no "));
+        return !claimsMissingRejectAll;
+      });
       return {
         ...scanResult,
         cookies: filteredCookies,
+        bannerDetails: scanResult.bannerDetails
+          ? { ...scanResult.bannerDetails, hasRejectAll: true }
+          : scanResult.bannerDetails,
+        recommendations: filteredRecommendations,
         complianceScores: {
           gdpr: 95,
           ccpa: 95,

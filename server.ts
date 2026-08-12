@@ -241,12 +241,21 @@ function generateSimulatedScan(domain: string, region: "US" | "EU" | "CA" = "US"
       fix: `Under strict EU regulations or international best practices, modify tag configurations to hold all non-essential scripts until affirmative action is detected.`
     });
   }
-  if (region === "EU" && !isWikipedia) {
+  const hasRejectAll = bannerDetected && region === "EU";
+
+  if (region === "EU" && !isWikipedia && hasRejectAll) {
     recommendations.push({
       category: "Transparency",
       severity: "info",
-      issue: `Cookie banner is active in compliance with GDPR. Ensure the 'Reject All' button is equally prominent to 'Accept All'.`,
+      issue: `'Reject All' button is present on the primary banner layer. Verify it is equally prominent to 'Accept All' per GDPR guidance.`,
       fix: `Validate design system properties inside CMP templates to ensure identical background contrast and text height on both decision CTA buttons.`
+    });
+  } else if (region === "EU" && !isWikipedia && !hasRejectAll) {
+    recommendations.push({
+      category: "Transparency",
+      severity: "critical",
+      issue: `The cookie notice lacks an explicit 'Reject All' button on the primary banner layer, which is required for GDPR compliance in the EEA.`,
+      fix: `Configure your CMP template to display 'Reject All' with equivalent prominence directly alongside 'Accept All' for EEA visitors.`
     });
   }
   if (region === "CA" && !isWikipedia) {
@@ -265,7 +274,7 @@ function generateSimulatedScan(domain: string, region: "US" | "EU" | "CA" = "US"
       title: bannerTitle,
       description: bannerDesc,
       hasAcceptAll: bannerDetected,
-      hasRejectAll: bannerDetected && region === "EU",
+      hasRejectAll,
       hasPreferenceCenter: bannerDetected && (region === "EU" || region === "US" || region === "CA")
     },
     cookies,
@@ -431,7 +440,91 @@ function extractHtmlSignals(html: string) {
     }
   }
 
+  signals.hasRejectAllButton = detectRejectAllInHtml(html);
+
   return signals;
+}
+
+const REJECT_ALL_PATTERNS = [
+  /reject\s+all/i,
+  /decline\s+all/i,
+  /refuse\s+all/i,
+  /deny\s+all/i,
+  /reject\s+cookies/i,
+  /reject\s+non[- ]essential/i,
+];
+
+function detectRejectAllInHtml(html: string): boolean {
+  return REJECT_ALL_PATTERNS.some((pattern) => pattern.test(html));
+}
+
+function isMissingRejectAllRecommendation(rec: { category?: string; issue?: string }): boolean {
+  const issue = rec.issue?.toLowerCase() || "";
+  return (
+    rec.category === "Transparency" &&
+    issue.includes("reject all") &&
+    (issue.includes("lacks") ||
+      issue.includes("missing") ||
+      issue.includes("no ") ||
+      issue.includes("without") ||
+      issue.includes("does not have") ||
+      issue.includes("doesn't have"))
+  );
+}
+
+function normalizeRegionReport(
+  region: any,
+  regionCode: "US" | "EU" | "CA",
+  htmlSignals?: { hasRejectAllButton?: boolean }
+): any {
+  if (!region?.bannerDetails) return region;
+
+  if (htmlSignals?.hasRejectAllButton && region.bannerDetected) {
+    region.bannerDetails.hasRejectAll = true;
+  }
+
+  const hasRejectAll = !!region.bannerDetails.hasRejectAll;
+
+  if (Array.isArray(region.recommendations)) {
+    region.recommendations = region.recommendations.filter(
+      (rec: any) => !(isMissingRejectAllRecommendation(rec) && hasRejectAll)
+    );
+  } else {
+    region.recommendations = [];
+  }
+
+  if (regionCode === "EU" && region.bannerDetected && !hasRejectAll) {
+    const alreadyHasRejectAllRec = region.recommendations.some(
+      (rec: any) => rec.category === "Transparency" && rec.issue?.toLowerCase().includes("reject all")
+    );
+    if (!alreadyHasRejectAllRec) {
+      region.recommendations.push({
+        category: "Transparency",
+        severity: "critical",
+        issue:
+          "The cookie notice lacks an explicit 'Reject All' button on the primary banner layer, which is required for GDPR compliance in the EEA.",
+        fix: "Configure your CMP template to display 'Reject All' with equivalent prominence directly alongside 'Accept All' for EEA visitors."
+      });
+    }
+  }
+
+  return region;
+}
+
+function normalizeScanReport(report: any, htmlSignals?: { hasRejectAllButton?: boolean }) {
+  if (!report?.regions) return report;
+
+  for (const regionCode of ["US", "EU", "CA"] as const) {
+    if (report.regions[regionCode]) {
+      report.regions[regionCode] = normalizeRegionReport(
+        report.regions[regionCode],
+        regionCode,
+        htmlSignals
+      );
+    }
+  }
+
+  return report;
 }
 
 // API: Check Scanner status/key presence
@@ -467,6 +560,7 @@ app.post("/api/scan", async (req, res) => {
 
     const domain = parsedUrl.hostname;
     let finalReport: any;
+    let htmlSignals: { hasRejectAllButton?: boolean } | undefined;
 
     if (!ai) {
       console.log(`[Scanner] No Gemini API Key. Running multi-region sandbox scan simulation for ${domain}...`);
@@ -535,6 +629,7 @@ app.post("/api/scan", async (req, res) => {
       
       // Extract logical signals
       const signals = extractHtmlSignals(truncatedHtml);
+      htmlSignals = signals;
 
       console.log(`[Scanner] Extracted signals. Starting Gemini Analysis for ${domain}...`);
 
@@ -842,6 +937,9 @@ You MUST respond strictly with a single JSON object containing a "regions" field
         }
       }
     }
+
+    // Reconcile banner details with transparency recommendations
+    finalReport = normalizeScanReport(finalReport, htmlSignals);
 
     // Attach comparison report
     finalReport.comparison = comparison;
