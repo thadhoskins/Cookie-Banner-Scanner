@@ -71,6 +71,7 @@ interface ComparisonResult {
 }
 
 interface ScanResult {
+  id?: string;
   url: string;
   domain: string;
   scannedAt: string;
@@ -112,6 +113,19 @@ interface ScanResult {
     US: ScanResult;
     EU: ScanResult;
     CA: ScanResult;
+  };
+}
+
+function getRunSummary(run: any) {
+  const data = run?.regions?.US ?? run;
+  return {
+    gdpr: data?.complianceScores?.gdpr ?? 0,
+    ccpa: data?.complianceScores?.ccpa ?? 0,
+    eprivacy: data?.complianceScores?.eprivacy ?? 0,
+    bannerDetected: !!data?.bannerDetected,
+    bannerType: data?.bannerType || "None",
+    cookieCount: data?.cookies?.length ?? 0,
+    scriptCount: data?.scriptsFound?.length ?? 0
   };
 }
 
@@ -399,22 +413,26 @@ export default function App() {
     }
   };
 
+  const refreshDomainRuns = async (domain: string) => {
+    try {
+      const res = await fetch(`/api/history/domain/${encodeURIComponent(domain)}`);
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        setDomainRuns(data);
+      }
+    } catch (err) {
+      console.error(`Error loading history for domain ${domain}:`, err);
+    }
+  };
+
   const fetchDomainRuns = async (domain: string) => {
     if (expandedDomain === domain) {
       setExpandedDomain(null);
       setDomainRuns([]);
       return;
     }
-    try {
-      const res = await fetch(`/api/history/domain/${domain}`);
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        setDomainRuns(data);
-        setExpandedDomain(domain);
-      }
-    } catch (err) {
-      console.error(`Error loading history for domain ${domain}:`, err);
-    }
+    await refreshDomainRuns(domain);
+    setExpandedDomain(domain);
   };
 
   const deleteDomainHistory = async (domain: string, e: React.MouseEvent) => {
@@ -423,7 +441,7 @@ export default function App() {
       return;
     }
     try {
-      const res = await fetch(`/api/history/domain/${domain}`, {
+      const res = await fetch(`/api/history/domain/${encodeURIComponent(domain)}`, {
         method: "DELETE"
       });
       if (res.ok) {
@@ -442,6 +460,37 @@ export default function App() {
       }
     } catch (err) {
       console.error("Error purging domain database:", err);
+    }
+  };
+
+  const deleteIndividualScan = async (domain: string, run: any, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const scanId = run.id || run.scannedAt;
+    if (!window.confirm(`Delete this scan from ${domain} (${new Date(run.scannedAt).toLocaleString()})? This action cannot be undone.`)) {
+      return;
+    }
+    try {
+      const res = await fetch(
+        `/api/history/domain/${encodeURIComponent(domain)}/scan/${encodeURIComponent(scanId)}`,
+        { method: "DELETE" }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        await refreshDomainRuns(domain);
+        fetchHistoryCatalog();
+        if (scanResult && (scanResult.id === scanId || scanResult.scannedAt === scanId)) {
+          setScanResult(null);
+        }
+        if (data.remainingScans === 0) {
+          setExpandedDomain(null);
+          setDomainRuns([]);
+        }
+      } else {
+        const data = await res.json();
+        alert(data.error || "Failed to delete scan record.");
+      }
+    } catch (err) {
+      console.error("Error deleting scan record:", err);
     }
   };
 
@@ -1225,7 +1274,7 @@ export default function App() {
                   Audit History <span className="text-indigo-600 font-black">Registry</span>
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Secure local log files matching scanned target hostnames. Complies with strict Right to Erasure rules.
+                  Secure local log files matching scanned target hostnames. Each domain keeps a full scan history. Delete individual scans or remove an entire domain.
                 </p>
               </div>
 
@@ -1302,10 +1351,11 @@ export default function App() {
                         <div className="flex items-center gap-3 self-end md:self-center shrink-0">
                           <button
                             onClick={(e) => deleteDomainHistory(sum.domain, e)}
-                            className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
-                            title="Purge Domain Data (Right to Erasure GDPR)"
+                            className="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-100 rounded transition-colors cursor-pointer flex items-center gap-1.5"
+                            title="Delete all scans for this domain"
                           >
-                            <Trash2 size={15} />
+                            <Trash2 size={13} />
+                            <span className="hidden sm:inline">Delete Domain</span>
                           </button>
                           
                           <div className="text-slate-400">
@@ -1323,9 +1373,11 @@ export default function App() {
                           </div>
 
                           <div className="grid grid-cols-1 gap-2.5">
-                            {domainRuns.map((run, rIdx) => (
+                            {domainRuns.map((run, rIdx) => {
+                              const summary = getRunSummary(run);
+                              return (
                               <div 
-                                key={rIdx} 
+                                key={run.id || run.scannedAt || rIdx} 
                                 onClick={() => loadHistoricRun(run)}
                                 className="bg-white border border-slate-200 hover:border-indigo-400 hover:shadow-sm rounded p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 cursor-pointer transition-all"
                               >
@@ -1339,15 +1391,23 @@ export default function App() {
                                     </span>
                                   </div>
                                   <p className="text-[11px] text-slate-500">
-                                    Discovered {run.cookies ? run.cookies.length : 0} cookies and {run.scriptsFound ? run.scriptsFound.length : 0} active scripts.
+                                    Discovered {summary.cookieCount} cookies and {summary.scriptCount} active scripts.
                                   </p>
                                 </div>
 
                                 <div className="flex items-center gap-4 text-xs shrink-0">
-                                  <span className="text-slate-400">GDPR: <strong className="text-slate-800 font-black">{run.complianceScores?.gdpr}%</strong></span>
-                                  <span className="text-slate-400">CCPA: <strong className="text-slate-800 font-black">{run.complianceScores?.ccpa}%</strong></span>
-                                  <span className="text-slate-400">ePrivacy: <strong className="text-slate-800 font-black">{run.complianceScores?.eprivacy}%</strong></span>
-                                  <span className="text-slate-400">Banner: <strong className="text-slate-800 font-black">{run.bannerDetected ? run.bannerType : "None"}</strong></span>
+                                  <span className="text-slate-400">GDPR: <strong className="text-slate-800 font-black">{summary.gdpr}%</strong></span>
+                                  <span className="text-slate-400">CCPA: <strong className="text-slate-800 font-black">{summary.ccpa}%</strong></span>
+                                  <span className="text-slate-400">ePrivacy: <strong className="text-slate-800 font-black">{summary.eprivacy}%</strong></span>
+                                  <span className="text-slate-400">Banner: <strong className="text-slate-800 font-black">{summary.bannerDetected ? summary.bannerType : "None"}</strong></span>
+
+                                  <button
+                                    onClick={(e) => deleteIndividualScan(sum.domain, run, e)}
+                                    className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                    title="Delete this scan"
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
 
                                   <span className="text-indigo-600 hover:text-indigo-800 font-bold uppercase text-[10px] tracking-wider pl-2 flex items-center gap-1">
                                     <span>Load Run</span>
@@ -1355,7 +1415,7 @@ export default function App() {
                                   </span>
                                 </div>
                               </div>
-                            ))}
+                            )})}
                           </div>
                         </div>
                       )}

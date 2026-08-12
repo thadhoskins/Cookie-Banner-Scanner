@@ -1,11 +1,56 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import { randomUUID } from "crypto";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import * as dotenv from "dotenv";
 
 dotenv.config();
+
+function sanitizeDomainForFile(domain: string): string {
+  return domain.replace(/[^a-zA-Z0-9.-]/g, "_");
+}
+
+function getDomainHistoryFile(domain: string): string {
+  return path.join(process.cwd(), "data", "scans", `${sanitizeDomainForFile(domain)}.json`);
+}
+
+function readDomainHistory(domain: string): any[] {
+  const domainFile = getDomainHistoryFile(domain);
+  if (!fs.existsSync(domainFile)) return [];
+  try {
+    const content = fs.readFileSync(domainFile, "utf-8");
+    const history = JSON.parse(content);
+    return Array.isArray(history) ? history : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeDomainHistory(domain: string, historyList: any[]): void {
+  const historyDir = path.join(process.cwd(), "data", "scans");
+  fs.mkdirSync(historyDir, { recursive: true });
+  const domainFile = getDomainHistoryFile(domain);
+
+  if (historyList.length === 0) {
+    if (fs.existsSync(domainFile)) {
+      fs.unlinkSync(domainFile);
+    }
+    return;
+  }
+
+  fs.writeFileSync(domainFile, JSON.stringify(historyList, null, 2), "utf-8");
+}
+
+function getPrimaryRegionData(scan: any) {
+  if (scan?.regions?.US) return scan.regions.US;
+  return scan;
+}
+
+function matchesScanIdentifier(run: any, scanId: string): boolean {
+  return run.id === scanId || run.scannedAt === scanId;
+}
 
 // Helper to generate rich simulated scans for sandbox testing and backup
 function generateSimulatedScan(domain: string, region: "US" | "EU" | "CA" = "US"): any {
@@ -734,18 +779,12 @@ You MUST respond strictly with a single JSON object containing a "regions" field
       }
     }
 
-    // --- NEW: Scan History Retrieval, Comparison, and Storage ---
-    const historyDir = path.join(process.cwd(), "data", "scans");
-    const domainFile = path.join(historyDir, `${domain.replace(/[^a-zA-Z0-9.-]/g, "_")}.json`);
-    
+    // --- Scan History Retrieval, Comparison, and Storage ---
     let previousScan: any = null;
     try {
-      if (fs.existsSync(domainFile)) {
-        const content = fs.readFileSync(domainFile, "utf-8");
-        const historyList = JSON.parse(content);
-        if (Array.isArray(historyList) && historyList.length > 0) {
-          previousScan = historyList[0];
-        }
+      const historyList = readDomainHistory(domain);
+      if (historyList.length > 0) {
+        previousScan = historyList[0];
       }
     } catch (err) {
       console.error("[Scanner] Error checking previous scan history:", err);
@@ -763,11 +802,14 @@ You MUST respond strictly with a single JSON object containing a "regions" field
     };
 
     if (previousScan) {
+      const prevData = getPrimaryRegionData(previousScan);
+      const currData = getPrimaryRegionData(finalReport);
+
       // 1. Compare Banner Presence
-      const prevBanner = !!previousScan.bannerDetected;
-      const currBanner = !!finalReport.bannerDetected;
-      const prevType = previousScan.bannerType || "None";
-      const currType = finalReport.bannerType || "None";
+      const prevBanner = !!prevData.bannerDetected;
+      const currBanner = !!currData.bannerDetected;
+      const prevType = prevData.bannerType || "None";
+      const currType = currData.bannerType || "None";
 
       if (prevBanner !== currBanner || prevType !== currType) {
         comparison.bannerChanged = true;
@@ -776,8 +818,8 @@ You MUST respond strictly with a single JSON object containing a "regions" field
       }
 
       // 2. Compare GDPR Compliance Scores
-      const prevScore = previousScan.complianceScores?.gdpr ?? 0;
-      const currScore = finalReport.complianceScores?.gdpr ?? 0;
+      const prevScore = prevData.complianceScores?.gdpr ?? 0;
+      const currScore = currData.complianceScores?.gdpr ?? 0;
       if (prevScore !== currScore) {
         comparison.gdprScoreChanged = true;
         comparison.hasChanges = true;
@@ -786,8 +828,8 @@ You MUST respond strictly with a single JSON object containing a "regions" field
       }
 
       // 3. Compare Cookies List
-      const prevCookies = previousScan.cookies || [];
-      const currCookies = finalReport.cookies || [];
+      const prevCookies = prevData.cookies || [];
+      const currCookies = currData.cookies || [];
 
       const prevCookieNames = prevCookies.map((c: any) => c.name);
       const currCookieNames = currCookies.map((c: any) => c.name);
@@ -846,28 +888,16 @@ You MUST respond strictly with a single JSON object containing a "regions" field
     // Attach comparison report
     finalReport.comparison = comparison;
 
-    // Save current scan to history
+    // Save current scan to history (one file per domain, unlimited runs)
     try {
-      fs.mkdirSync(historyDir, { recursive: true });
-      let historyList: any[] = [];
-      if (fs.existsSync(domainFile)) {
-        try {
-          const content = fs.readFileSync(domainFile, "utf-8");
-          historyList = JSON.parse(content);
-        } catch {
-          historyList = [];
-        }
-      }
-      
-      // Sanitized storage to prevent redundant recursive nesting
+      const historyList = readDomainHistory(domain);
+      const scanId = randomUUID();
+      finalReport.id = scanId;
       const reportToStore = { ...finalReport };
       delete reportToStore.comparison;
 
       historyList.unshift(reportToStore);
-      if (historyList.length > 15) {
-        historyList = historyList.slice(0, 15);
-      }
-      fs.writeFileSync(domainFile, JSON.stringify(historyList, null, 2), "utf-8");
+      writeDomainHistory(domain, historyList);
     } catch (err) {
       console.error("[Scanner] Error writing scan record to history:", err);
     }
@@ -933,31 +963,44 @@ app.get("/api/history", (req, res) => {
 app.get("/api/history/domain/:domain", (req, res) => {
   try {
     const { domain } = req.params;
-    const sanitized = domain.replace(/[^a-zA-Z0-9.-]/g, "_");
-    const historyDir = path.join(process.cwd(), "data", "scans");
-    const domainFile = path.join(historyDir, `${sanitized}.json`);
-    
-    if (!fs.existsSync(domainFile)) {
-      return res.json([]); // Return empty list rather than 404 to avoid frontend errors
-    }
-    
-    const content = fs.readFileSync(domainFile, "utf-8");
-    const history = JSON.parse(content);
-    res.json(history);
+    res.json(readDomainHistory(domain));
   } catch (err: any) {
     console.error(`[Scanner] Error retrieving history for domain ${req.params.domain}:`, err);
     res.status(500).json({ error: "Failed to retrieve domain audit history.", details: err.message });
   }
 });
 
-// API: Erase historical data for a specific domain (GDPR compliance with Right to Erasure)
+// API: Erase a single scan from a domain's history
+app.delete("/api/history/domain/:domain/scan/:scanId", (req, res) => {
+  try {
+    const { domain, scanId } = req.params;
+    const historyList = readDomainHistory(domain);
+    const filteredHistory = historyList.filter((run) => !matchesScanIdentifier(run, scanId));
+
+    if (filteredHistory.length === historyList.length) {
+      return res.status(404).json({ error: "Scan record not found for this domain." });
+    }
+
+    writeDomainHistory(domain, filteredHistory);
+    console.log(`[Privacy] Erased scan ${scanId} for ${domain}. ${filteredHistory.length} run(s) remaining.`);
+
+    res.json({
+      success: true,
+      message: "Scan record permanently erased.",
+      remainingScans: filteredHistory.length
+    });
+  } catch (err: any) {
+    console.error(`[Scanner] Error erasing scan ${req.params.scanId} for ${req.params.domain}:`, err);
+    res.status(500).json({ error: "Failed to erase scan record.", details: err.message });
+  }
+});
+
+// API: Erase all historical data for a specific domain (GDPR compliance with Right to Erasure)
 app.delete("/api/history/domain/:domain", (req, res) => {
   try {
     const { domain } = req.params;
-    const sanitized = domain.replace(/[^a-zA-Z0-9.-]/g, "_");
-    const historyDir = path.join(process.cwd(), "data", "scans");
-    const domainFile = path.join(historyDir, `${sanitized}.json`);
-    
+    const domainFile = getDomainHistoryFile(domain);
+
     if (fs.existsSync(domainFile)) {
       fs.unlinkSync(domainFile);
       console.log(`[Privacy] Permanently erased scan history file for ${domain} in accordance with GDPR Article 17 (Right to Erasure).`);
