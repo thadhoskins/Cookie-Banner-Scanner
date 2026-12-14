@@ -23,7 +23,17 @@ export type SiteStatus =
   | "unknown"
   | "not-live"
   | "not-testable"
-  | "reference";
+  | "reference"
+  /** Only findings that need a human check (confirmed-only counting). */
+  | "needs-review";
+
+/**
+ * How much a finding can be trusted:
+ * - confirmed: seen directly, and any cookie category came from OneTrust, the reviewed overrides or the vendor's own domain.
+ * - likely:    seen directly, but a cookie's category was inferred from its name.
+ * - check:     depends on the scanner recognising something (a banner, a button, a link); it may have missed it.
+ */
+export type Confidence = "confirmed" | "likely" | "check";
 
 export interface Site {
   id: string; // stable slug of the normalized URL
@@ -81,6 +91,9 @@ export interface ObservedCookie {
   valueHash: string; // sha256 prefix of the value
   kbCategory: Category;
   kbPlatform?: string;
+  /** How kbCategory was found (see kb.ts). Missing on scans made before this field existed. */
+  kbMatch?: "reviewed" | "domain" | "name" | "generic" | "none";
+  kbHint?: string;
   otCategory?: string; // OneTrust group id (e.g. C0002) when known
   /** S1/S2: set or changed after the reject/accept click. */
   setAfterAction?: boolean;
@@ -159,6 +172,7 @@ export interface Finding {
   message: string;
   evidence: Record<string, unknown>;
   source: "rule" | "model";
+  confidence?: Confidence;
 }
 
 export interface EgressInfo {
@@ -183,7 +197,11 @@ export interface SiteScan {
   scenarios: ScenarioResult[];
   overrideCheck?: { ruleId?: string; ruleName?: string; ruleType?: string };
   findings: Finding[];
+  /** Status counting every finding. */
   status: SiteStatus;
+  /** Status counting only confirmed compliance findings; the rest make it needs-review. */
+  statusConfirmed?: SiteStatus;
+  rescoredAt?: string;
   cmpVendor: string;
   startedAt: string;
   finishedAt: string;

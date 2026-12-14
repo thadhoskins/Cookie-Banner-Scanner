@@ -98,7 +98,7 @@ export class Recorder {
         existing.expiresDays = c.expires > 0 ? Math.round((c.expires - now) / 86400) : null;
         continue;
       }
-      const k = classifyCookie(c.name);
+      const k = classifyCookie(c.name, c.domain);
       this.cookies.set(key, {
         name: c.name,
         domain: c.domain,
@@ -115,6 +115,8 @@ export class Recorder {
         rawExpires: c.expires,
         kbCategory: k.category,
         kbPlatform: k.platform,
+        kbMatch: k.match,
+        kbHint: k.hint,
       });
     }
   }

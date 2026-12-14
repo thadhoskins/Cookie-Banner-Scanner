@@ -58,15 +58,33 @@ export function loadLatest(): SiteScan[] {
 }
 
 /** Scans for a site across all runs (newest first), for history. */
-export function siteHistory(siteId: string): { runId: string; jurisdiction: string; status: string; findings: number; finishedAt: string }[] {
+export function siteHistory(siteId: string): { runId: string; jurisdiction: string; status: string; statusConfirmed?: string; findings: number; finishedAt: string }[] {
   const root = dir("scans");
   if (!fs.existsSync(root)) return [];
   const out = [];
   for (const runId of fs.readdirSync(root)) {
     const s = readJson<SiteScan>(path.join(root, runId, `${siteId}.json`));
-    if (s) out.push({ runId, jurisdiction: s.jurisdiction, status: s.status, findings: s.findings.length, finishedAt: s.finishedAt });
+    if (s) out.push({ runId, jurisdiction: s.jurisdiction, status: s.status, statusConfirmed: s.statusConfirmed, findings: s.findings.length, finishedAt: s.finishedAt });
   }
   return out.sort((a, b) => b.finishedAt.localeCompare(a.finishedAt));
 }
 
 export const evidencePath = () => dir("evidence");
+
+/** Every stored scan file: per-run copies and the latest copies. */
+export function allScanFiles(): string[] {
+  const out: string[] = [];
+  for (const top of ["scans", "latest"]) {
+    const root = dir(top);
+    if (!fs.existsSync(root)) continue;
+    for (const sub of fs.readdirSync(root)) {
+      const d = path.join(root, sub);
+      if (!fs.statSync(d).isDirectory()) continue;
+      for (const f of fs.readdirSync(d)) if (f.endsWith(".json")) out.push(path.join(d, f));
+    }
+  }
+  return out;
+}
+
+export function readScanFile(file: string): SiteScan | null { return readJson<SiteScan>(file); }
+export function writeScanFile(file: string, scan: SiteScan) { writeJson(file, scan); }

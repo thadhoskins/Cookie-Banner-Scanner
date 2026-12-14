@@ -185,6 +185,30 @@ A summary in the terminal:
 npm run report
 ```
 
+### How much to trust a finding
+
+Each finding has a confidence level:
+- **Confirmed:** seen directly. Any cookie category came from the site's OneTrust, the
+  reviewed overrides (`kb/overrides.json`), or the vendor's own domain.
+- **Likely:** seen directly, but a cookie's category was inferred from its name.
+- **Check by hand:** depends on the scanner recognising a banner, a button or a link,
+  which it may have missed.
+
+The cookie database is matched carefully. A generic name such as `token`, `uid`,
+`sessionid` or `locale` is classified only when it's set on the vendor's own domain;
+otherwise it's unclassified, with a hint naming the vendor that uses that name. Name
+prefixes shorter than four characters are not used.
+
+The **All findings / Confirmed only** switch in the header changes what counts toward
+status. **All findings**: any high finding makes a site non-compliant, any medium finding
+at risk. **Confirmed only**: only confirmed compliance findings count. Findings about
+OneTrust setup or the scanner itself, and likely or check-by-hand findings, don't count;
+a site with only those shows **Needs review**. Set `STATUS_MODE=confirmed` in `.env` to make
+that the default. The Privacy team decides which is used for reporting.
+
+When the rules change, stored scans are re-scored when the server starts (no rescanning).
+To do it yourself: `npm run rescore`. It prints which statuses changed.
+
 ## Tests
 
 ```bash

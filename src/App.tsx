@@ -1,25 +1,27 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Download, ExternalLink, Globe, HelpCircle,
+  AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Download, ExternalLink, Eye, Globe, HelpCircle,
   Play, RefreshCw, Square, Upload, XCircle,
 } from "lucide-react";
 import { LocalScanProvider, LocationBadge, RunIndicator, ScanNowButton } from "./LocalScan";
 
 // ------------------------------------------------------------------ types (mirror scanner/types.ts)
 
-type Status = "compliant" | "at-risk" | "non-compliant" | "unknown" | "not-live" | "not-testable" | "reference";
+type Status = "compliant" | "at-risk" | "non-compliant" | "unknown" | "not-live" | "not-testable" | "reference" | "needs-review";
+type Confidence = "confirmed" | "likely" | "check";
+type CountMode = "all" | "confirmed";
 type Severity = "critical" | "high" | "medium" | "low" | "info";
 interface Site { id: string; url: string; host: string; name: string; maxPages?: number; businessUnit: string; ownerNames: string[]; environment: string; archivedOrg: boolean; trimbleOwned: boolean; pairedWith?: string; excludePaths: string[] }
-interface Summary { status: Status; counts: Partial<Record<Severity, number>>; runId: string; passId: string; finishedAt: string; cmpVendor: string; pages: number; liveReason?: string; blocked?: string }
+interface Summary { status: Status; statusConfirmed?: Status; counts: Partial<Record<Severity, number>>; countsConfirmed?: Partial<Record<Severity, number>>; runId: string; passId: string; finishedAt: string; cmpVendor: string; pages: number; liveReason?: string; blocked?: string }
 interface Jurisdiction { id: string; name: string; regime: string; scenarios: string[] }
 interface Pass { id: string; label: string; network: string; jurisdiction: string }
-interface Meta { jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string }>; ruleSetVersion: string; settings: { maxPages: number; concurrency: number }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean }
-interface FlatFinding { siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string }
-interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string }
-interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
+interface Meta { jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean }
+interface FlatFinding { siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string; confidence: Confidence; counted: boolean }
+interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string; confidence?: Confidence }
+interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; kbMatch?: string; kbHint?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
 interface Req { url: string; host: string; party: string; tracker?: { vendor: string; category: string }; loader?: boolean; afterAction?: boolean; consentMode?: { gcs?: string }; page: string }
 interface Scenario { scenario: string; pages: string[]; pageErrors: { url: string; error: string }[]; cookies: Cookie[]; requests: Req[]; cmp: any; links: { dnss: string[]; privacy: string[] }; screenshots: string[]; blocked?: { kind: string; detail: string }; durationMs: number }
-interface SiteScan { runId: string; siteId: string; siteUrl: string; jurisdiction: string; passId: string; geoMethod: string; egress?: any; live: { live: boolean; reason?: string; finalUrl?: string; status?: number }; scenarios: Scenario[]; findings: Finding[]; status: Status; cmpVendor: string; startedAt: string; finishedAt: string; error?: string; overrideCheck?: { ruleId?: string }; ruleSetVersion: string }
+interface SiteScan { runId: string; siteId: string; siteUrl: string; jurisdiction: string; passId: string; geoMethod: string; egress?: any; live: { live: boolean; reason?: string; finalUrl?: string; status?: number }; scenarios: Scenario[]; findings: Finding[]; status: Status; statusConfirmed?: Status; cmpVendor: string; startedAt: string; finishedAt: string; error?: string; overrideCheck?: { ruleId?: string }; ruleSetVersion: string }
 interface Run { id: string; passId: string; jurisdiction: string; startedAt: string; finishedAt?: string; state: string; pauseReason?: string; siteIds: string[]; completed: string[]; failed: string[]; progress: { siteId: string; step: string }[]; log?: string[]; logTail?: string[]; egress?: any }
 
 // ------------------------------------------------------------------ helpers
@@ -55,6 +57,22 @@ function useHashRoute(): [string[], (to: string) => void] {
   return [route, (to) => { window.location.hash = "/" + to; }];
 }
 
+// "Count" switch: all findings, or confirmed compliance findings only. Views remount when it changes.
+let COUNT_MODE: CountMode = "all";
+const shown = (x?: { status: Status; statusConfirmed?: Status }): Status | undefined =>
+  x ? (COUNT_MODE === "confirmed" ? x.statusConfirmed ?? x.status : x.status) : undefined;
+
+const CONFIDENCE: Record<Confidence, { label: string; cls: string; help: string }> = {
+  confirmed: { label: "Confirmed", cls: "text-zinc-700 ring-zinc-300", help: "Seen directly. Any cookie category came from the site's OneTrust, the reviewed overrides, or the vendor's own domain." },
+  likely: { label: "Likely", cls: "text-zinc-600 ring-zinc-200 border-dashed", help: "Seen directly, but a cookie's category was inferred from its name only." },
+  check: { label: "Check by hand", cls: "text-zinc-600 ring-zinc-200 border-dotted", help: "Depends on the scanner recognising a banner, button or link. It may have missed it." },
+};
+const ConfidenceBadge = ({ c }: { c?: Confidence }) => {
+  const x = CONFIDENCE[c ?? "likely"];
+  return <span title={x.help} className={`rounded border px-1.5 py-0.5 text-[11px] ring-0 ${x.cls}`}>{x.label}</span>;
+};
+const KB_MATCH: Record<string, string> = { reviewed: "reviewed list", domain: "vendor domain", name: "by name", generic: "name too generic", none: "" };
+
 const fmtDate = (s?: string) => (s ? new Date(s).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—");
 
 // Status palette: good / warning / critical; non-compliance states are neutral. Always icon + label.
@@ -66,8 +84,9 @@ const STATUS: Record<Status, { label: string; cls: string; dot: string; Icon: ty
   "not-live": { label: "Not live", cls: "bg-zinc-100 text-zinc-500 ring-zinc-200", dot: "#c2c2c2", Icon: CircleDashed },
   "unknown": { label: "Unknown", cls: "bg-zinc-100 text-zinc-600 ring-zinc-300", dot: "#a3a3a3", Icon: HelpCircle },
   "reference": { label: "Reference", cls: "bg-sky-50 text-sky-800 ring-sky-200", dot: "#6aa6d6", Icon: Globe },
+  "needs-review": { label: "Needs review", cls: "bg-white text-zinc-700 ring-zinc-400 border border-dashed border-zinc-400", dot: "#6b6b6b", Icon: Eye },
 };
-const STATUS_ORDER: Status[] = ["non-compliant", "at-risk", "compliant", "not-testable", "unknown", "not-live", "reference"];
+const STATUS_ORDER: Status[] = ["non-compliant", "at-risk", "needs-review", "compliant", "not-testable", "unknown", "not-live", "reference"];
 const SEV: Record<Severity, string> = {
   critical: "bg-[#dc3c3d] text-white", high: "bg-[#dc3c3d] text-white", medium: "bg-[#fbb315] text-[#0b0b0b]",
   low: "bg-zinc-200 text-zinc-800", info: "bg-zinc-100 text-zinc-600",
@@ -121,6 +140,10 @@ export default function App() {
   const siteList = useLoad<Site[]>("/api/sites", [route[0]]);
   const nav: [string, string][] = [["overview", "Overview"], ["sites", "Sites"], ["issues", "Issues"], ["runs", "Scans"], ["import", "Site list"]];
   const local = !!meta.data?.localMode;
+  const [modePick, setModePick] = useState<CountMode | null>(() => (localStorage.getItem("countMode") as CountMode | null));
+  const mode: CountMode = modePick ?? meta.data?.statusMode ?? "all";
+  COUNT_MODE = mode;
+  const pickMode = (m: CountMode) => { localStorage.setItem("countMode", m); setModePick(m); };
   return (
     <LocalScanProvider enabled={local} passes={meta.data?.passes ?? []} activeRunId={meta.data?.activeRun ?? null}>
     <div className="min-h-screen bg-zinc-50 text-zinc-900">
@@ -140,11 +163,18 @@ export default function App() {
                 <ScanNowButton totalSites={siteList.data?.length} defaultMaxPages={meta.data!.settings.maxPages} compact />
               </>
             ) : meta.data?.activeRun && <a href="#/runs" className="inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
+            <div role="group" aria-label="Which findings count toward status" className="inline-flex overflow-hidden rounded border border-zinc-300"
+              title="All findings: any high finding makes a site non-compliant. Confirmed only: findings that are likely, need a check by hand, or are about configuration or the scanner don't count; a site with only those is Needs review.">
+              {([["all", "All findings"], ["confirmed", "Confirmed only"]] as const).map(([k, l]) => (
+                <button key={k} onClick={() => pickMode(k)} aria-pressed={mode === k}
+                  className={`px-2 py-1 ${mode === k ? "bg-zinc-900 text-white" : "bg-white text-zinc-600 hover:bg-zinc-100"}`}>{l}</button>
+              ))}
+            </div>
             <span>Rules {meta.data?.ruleSetVersion}</span>
           </div>
         </div>
       </header>
-      <main className="mx-auto max-w-7xl px-6 py-6">
+      <main key={mode} className="mx-auto max-w-7xl px-6 py-6">
         {!meta.data ? <p className="text-sm text-zinc-500">{meta.error ?? "Loading…"}</p> :
           route[0] === "sites" ? <SitesView meta={meta.data} go={go} /> :
           route[0] === "site" ? <SiteView meta={meta.data} id={route[1]} initialJ={route[2]} /> :
@@ -184,7 +214,7 @@ function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
   const scored = new Set(meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id));
   const issueGroups = new Map<string, Set<string>>();
   for (const f of fnd.data) {
-    if (!scored.has(f.jurisdiction) || f.severity === "info") continue;
+    if (!scored.has(f.jurisdiction) || f.severity === "info" || (COUNT_MODE === "confirmed" && !f.counted)) continue;
     const s = issueGroups.get(f.checkId) || new Set();
     s.add(f.siteId);
     issueGroups.set(f.checkId, s);
@@ -198,7 +228,7 @@ function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
         {meta.jurisdictions.map((j) => {
           const counts: Partial<Record<Status, number>> = {};
           let n = 0;
-          for (const s of sites) { const r = s.results[j.id]; if (r) { counts[r.status] = (counts[r.status] ?? 0) + 1; n++; } }
+          for (const s of sites) { const r = s.results[j.id]; if (r) { const st = shown(r)!; counts[st] = (counts[st] ?? 0) + 1; n++; } }
           const issues = (counts["non-compliant"] ?? 0) + (counts["at-risk"] ?? 0);
           return (
             <Card key={j.id} title={j.name} right={<span className="text-xs text-zinc-500">{j.regime}</span>}>
@@ -221,7 +251,7 @@ function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
         })}
       </div>
       <div className="grid gap-4 md:grid-cols-2">
-        <Card title="Issues across the most sites" right={<a href="#/issues" className="text-xs text-sky-700">All issues →</a>}>
+        <Card title={COUNT_MODE === "confirmed" ? "Confirmed issues across the most sites" : "Issues across the most sites"} right={<a href="#/issues" className="text-xs text-sky-700">All issues →</a>}>
           {topIssues.length === 0 ? <p className="text-sm text-zinc-500">No issues found in scored jurisdictions.</p> : (
             <table className="w-full text-sm">
               <tbody>
@@ -267,10 +297,10 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
   const bus = [...new Set(rows.map((r) => r.site.businessUnit).filter(Boolean))].sort();
   const cmps = [...new Set(rows.flatMap((r) => Object.values(r.results).map((x) => x.cmpVendor)))].sort();
   const worst = (r: { results: Record<string, Summary> }) => {
-    const ss = Object.values(r.results).filter((x) => x.status !== "reference").map((x) => STATUS_ORDER.indexOf(x.status));
+    const ss = Object.values(r.results).filter((x) => x.status !== "reference").map((x) => STATUS_ORDER.indexOf(shown(x)!));
     return ss.length ? Math.min(...ss) : 99;
   };
-  const sevCount = (r: { results: Record<string, Summary> }, s: Severity) => meta.jurisdictions.filter((j) => j.regime !== "reference").reduce((n, j) => n + (r.results[j.id]?.counts[s] ?? 0), 0);
+  const sevCount = (r: { results: Record<string, Summary> }, s: Severity) => meta.jurisdictions.filter((j) => j.regime !== "reference").reduce((n, j) => { const x = r.results[j.id]; return n + ((COUNT_MODE === "confirmed" ? x?.countsConfirmed ?? x?.counts : x?.counts)?.[s] ?? 0); }, 0);
   const filtered = useMemo(() => rows.filter((r) => {
     if (q && !`${r.site.url} ${r.site.name} ${r.site.businessUnit} ${r.site.ownerNames.join(" ")}`.toLowerCase().includes(q.toLowerCase())) return false;
     if (bu && r.site.businessUnit !== bu) return false;
@@ -278,7 +308,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
     if (cmp && !Object.values(r.results).some((x) => x.cmpVendor === cmp)) return false;
     if (st) {
       const js = stJ ? [stJ] : meta.jurisdictions.map((j) => j.id);
-      if (st === "not-scanned" ? !js.some((j) => !r.results[j]) : !js.some((j) => r.results[j]?.status === st)) return false;
+      if (st === "not-scanned" ? !js.some((j) => !r.results[j]) : !js.some((j) => shown(r.results[j]) === st)) return false;
     }
     return true;
   }).sort((a, b) => {
@@ -286,7 +316,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
     const v = (r: typeof a): string | number => k === "site" ? r.site.name : k === "bu" ? r.site.businessUnit : k === "env" ? r.site.environment
       : k === "cmp" ? (Object.values(r.results)[0]?.cmpVendor ?? "") : k === "high" ? -sevCount(r, "high") : k === "medium" ? -sevCount(r, "medium")
       : k === "worst" ? worst(r) : k === "last" ? -Math.max(0, ...Object.values(r.results).map((x) => Date.parse(x.finishedAt)))
-      : STATUS_ORDER.indexOf(r.results[k]?.status ?? ("zz" as Status)) >>> 0;
+      : STATUS_ORDER.indexOf(shown(r.results[k]) ?? ("zz" as Status)) >>> 0;
     const A = v(a), B = v(b);
     return (A < B ? -1 : A > B ? 1 : a.site.name.localeCompare(b.site.name)) * d;
   }), [rows, q, bu, env, cmp, st, stJ, sort]);
@@ -325,7 +355,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
                   <td className="px-3 py-2 text-zinc-600">{r.site.businessUnit || "—"}</td>
                   <td className="px-3 py-2 text-xs text-zinc-600">{r.site.environment === "production" ? "prod" : "non-prod"}</td>
                   <td className="px-3 py-2 text-xs text-zinc-600">{[...new Set(Object.values(r.results).map((x) => x.cmpVendor))].join(", ") || "—"}</td>
-                  {meta.jurisdictions.map((j) => <td key={j.id} className="px-3 py-2"><StatusBadge status={r.results[j.id]?.status} /></td>)}
+                  {meta.jurisdictions.map((j) => <td key={j.id} className="px-3 py-2"><StatusBadge status={shown(r.results[j.id])} /></td>)}
                   <td className="px-3 py-2 text-right tabular-nums">{sevCount(r, "high") || ""}</td>
                   <td className="px-3 py-2 text-right tabular-nums">{sevCount(r, "medium") || ""}</td>
                   <td className="px-3 py-2 text-xs text-zinc-500 whitespace-nowrap">{fmtDate(last)}</td>
@@ -335,7 +365,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
           </tbody>
         </table>
       </div>
-      <p className="mt-3 text-xs text-zinc-500">High / Medium count findings in scored jurisdictions only ({meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id).join(", ")}).</p>
+      <p className="mt-3 text-xs text-zinc-500">High / Medium count {COUNT_MODE === "confirmed" ? "confirmed compliance findings" : "findings"} in scored jurisdictions only ({meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id).join(", ")}).</p>
     </Card>
   );
 }
@@ -344,7 +374,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
 
 function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: string }) {
   const res = useLoad<{ sites: { site: Site; results: Record<string, Summary> }[] }>("/api/results");
-  const hist = useLoad<{ runId: string; jurisdiction: string; status: Status; findings: number; finishedAt: string }[]>(`/api/sites/${encodeURIComponent(id)}/history`);
+  const hist = useLoad<{ runId: string; jurisdiction: string; status: Status; statusConfirmed?: Status; findings: number; finishedAt: string }[]>(`/api/sites/${encodeURIComponent(id)}/history`);
   const row = res.data?.sites.find((s) => s.site.id === id);
   const avail = meta.jurisdictions.filter((j) => row?.results[j.id]);
   const [j, setJ] = useState<string | null>(initialJ ?? null);
@@ -374,7 +404,7 @@ function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: s
             <button key={x.id} disabled={!row.results[x.id]} onClick={() => { setJ(x.id); setRunOverride(null); }}
               className={`rounded-lg border px-3 py-2 text-left disabled:opacity-40 ${cur === x.id ? "border-zinc-900 bg-white shadow-sm" : "border-zinc-200 bg-white"}`}>
               <div className="text-xs font-semibold">{x.id}</div>
-              <StatusBadge status={row.results[x.id]?.status} />
+              <StatusBadge status={shown(row.results[x.id])} />
             </button>
           ))}
         </div>
@@ -389,7 +419,7 @@ function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: s
               {hist.data.map((h) => (
                 <tr key={h.runId} className={`cursor-pointer hover:bg-zinc-50 ${h.runId === runId ? "font-medium" : ""}`} onClick={() => { setJ(h.jurisdiction); setRunOverride(h.runId); }}>
                   <td className="py-1 pr-4 text-zinc-600">{fmtDate(h.finishedAt)}</td><td className="pr-4">{h.jurisdiction}</td>
-                  <td className="pr-4"><StatusBadge status={h.status} /></td><td className="text-xs text-zinc-500">{h.findings} finding(s) · run {h.runId}</td>
+                  <td className="pr-4"><StatusBadge status={shown(h)} /></td><td className="text-xs text-zinc-500">{h.findings} finding(s) · run {h.runId}</td>
                 </tr>
               ))}
             </tbody>
@@ -444,7 +474,7 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
   const ot = scan.scenarios.find((s) => s.cmp.onetrust)?.cmp.onetrust;
   return (
     <Card title={<span>{scan.jurisdiction} · {meta.passes.find((p) => p.id === scan.passId)?.label} <span className="font-normal text-zinc-500">· {fmtDate(scan.finishedAt)}</span></span>}
-      right={<StatusBadge status={scan.status} />}>
+      right={<StatusBadge status={shown(scan)} />}>
       <div className="mb-3 grid gap-x-6 gap-y-1 text-xs text-zinc-600 md:grid-cols-3">
         <div>Location: {scan.egress ? `${scan.egress.country ?? "?"}${scan.egress.region ? "-" + scan.egress.region : ""} (${scan.geoMethod})` : scan.geoMethod}</div>
         <div>CMP: {scan.cmpVendor}{ot?.ruleName ? ` · OneTrust rule “${ot.ruleName}”${ot.ruleType ? ` (${ot.ruleType})` : ""}` : ""}</div>
@@ -464,10 +494,13 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
             <div key={i} className="rounded border border-zinc-100 p-2.5">
               <div className="flex flex-wrap items-center gap-2 text-sm">
                 <SevBadge s={f.severity} />
+                {f.severity !== "info" && <ConfidenceBadge c={f.confidence} />}
                 <span className="font-medium">{meta.checks[f.checkId]?.title ?? f.checkId}</span>
                 {f.subject !== "-" && <code className="rounded bg-zinc-100 px-1 text-xs">{f.subject}</code>}
                 {f.scenario && <span className="text-xs text-zinc-500">{f.scenario} · {SCENARIO_NAMES[f.scenario]}</span>}
                 {f.source === "model" && <span className="text-xs text-violet-700">model-assisted</span>}
+                {COUNT_MODE === "confirmed" && f.severity !== "info" && !(f.confidence === "confirmed" && (meta.checks[f.checkId]?.kind ?? "compliance") === "compliance") &&
+                  <span className="text-xs text-zinc-500">not counted toward status</span>}
               </div>
               <p className="mt-1 text-sm text-zinc-700">{f.message}</p>
               <p className="text-xs text-zinc-500">{meta.checks[f.checkId]?.help}</p>
@@ -509,7 +542,8 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
               {cookieRows.map(({ c, in: inS, after }) => (
                 <tr key={c.name + c.domain} className="border-b border-zinc-100">
                   <td className="px-2 py-1 font-mono">{c.name}</td><td className="px-2">{c.domain} <span className="text-zinc-400">{c.party}</span></td>
-                  <td className="px-2">{c.kbCategory}{c.kbPlatform ? ` · ${c.kbPlatform}` : ""}</td>
+                  <td className="px-2" title={c.kbHint}>{c.kbCategory === "unknown" ? "unclassified" : c.kbCategory}{c.kbPlatform ? ` · ${c.kbPlatform}` : ""}
+                    {c.kbMatch && KB_MATCH[c.kbMatch] && <span className="ml-1 text-zinc-400">({KB_MATCH[c.kbMatch]})</span>}</td>
                   <td className="px-2">{c.otCategory ? `${c.otCategory}${ot?.groupNames?.[c.otCategory] ? ` · ${ot.groupNames[c.otCategory]}` : ""}` : ot?.cookieGroups ? <span className="text-zinc-400">not listed</span> : ""}</td>
                   <td className="px-2 tabular-nums">{c.expiresDays === null ? "session" : `${c.expiresDays} d`}</td>
                   {sids.map((x) => <td key={x} className="px-2 text-center">{inS[x] ? "●" : ""}</td>)}
@@ -549,12 +583,14 @@ function IssuesView({ meta }: { meta: Meta }) {
   const [sev, setSev] = useState("");
   const [bu, setBu] = useState("");
   const [showInfo, setShowInfo] = useState(false);
+  const [conf, setConf] = useState(COUNT_MODE === "confirmed" ? "counted" : "");
   const initial = window.location.hash.split("/")[2];
   const [open, setOpen] = useState<string | null>(initial ?? null);
   if (!fnd.data) return <p className="text-sm text-zinc-500">{fnd.error ?? "Loading…"}</p>;
   const bus = [...new Set(fnd.data.map((f) => f.businessUnit).filter(Boolean))].sort();
   const list = fnd.data.filter((f) => (jf === "scored" ? scoredIds.includes(f.jurisdiction) : jf === "" || f.jurisdiction === jf)
-    && (!sev || f.severity === sev) && (!bu || f.businessUnit === bu) && (showInfo || f.severity !== "info"));
+    && (!sev || f.severity === sev) && (!bu || f.businessUnit === bu) && (showInfo || f.severity !== "info")
+    && (!conf || (conf === "counted" ? f.counted : f.confidence === conf)));
   const groups = new Map<string, FlatFinding[]>();
   for (const f of list) groups.set(f.checkId, [...(groups.get(f.checkId) || []), f]);
   const sorted = [...groups.entries()].map(([id, l]) => ({ id, l, sites: new Set(l.map((x) => x.siteId)).size, sev: SEV_ORDER.indexOf(l.reduce((a, b) => (SEV_ORDER.indexOf(b.severity) < SEV_ORDER.indexOf(a) ? b.severity : a), "info" as Severity)) }))
@@ -564,6 +600,7 @@ function IssuesView({ meta }: { meta: Meta }) {
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <Select label="Jurisdiction" value={jf} onChange={setJf} options={[["scored", `Scored (${scoredIds.join(", ")})`], ["", "All"], ...meta.jurisdictions.map((j) => [j.id, j.id] as [string, string])]} />
         <Select label="Severity" value={sev} onChange={setSev} options={[["", "All"], ...SEV_ORDER.map((s) => [s, s] as [string, string])]} />
+        <Select label="Confidence" value={conf} onChange={setConf} options={[["", "All"], ["counted", "Counts when confirmed only"], ["confirmed", "Confirmed"], ["likely", "Likely"], ["check", "Check by hand"]]} />
         <Select label="Organization" value={bu} onChange={setBu} options={[["", "All"], ...bus.map((b) => [b, b] as [string, string])]} />
         <label className="flex items-center gap-1 text-xs text-zinc-600"><input type="checkbox" checked={showInfo} onChange={(e) => setShowInfo(e.target.checked)} /> Include scan status (blocked, not live)</label>
       </div>
@@ -591,7 +628,7 @@ function IssuesView({ meta }: { meta: Meta }) {
                         <tr key={subj} className="border-b border-zinc-100 align-top">
                           <td className="px-2 py-1 font-mono">{subj}</td>
                           <td className="px-2 tabular-nums">{new Set(fs.map((x) => x.siteId)).size}</td>
-                          <td className="px-2">{fs.map((f, i) => <a key={i} href={`#/site/${f.siteId}/${f.jurisdiction}`} className="mr-2 inline-block text-sky-700">{f.siteUrl.replace(/^https?:\/\//, "")} <span className="text-zinc-500">({f.jurisdiction}{f.severity !== meta.checks[id]?.severity ? `, ${f.severity}` : ""})</span></a>)}</td>
+                          <td className="px-2">{fs.map((f, i) => <a key={i} href={`#/site/${f.siteId}/${f.jurisdiction}`} className="mr-2 inline-block text-sky-700">{f.siteUrl.replace(/^https?:\/\//, "")} <span className="text-zinc-500">({f.jurisdiction}{f.severity !== meta.checks[id]?.severity ? `, ${f.severity}` : ""}{f.confidence !== "confirmed" ? `, ${CONFIDENCE[f.confidence]?.label.toLowerCase() ?? f.confidence}` : ""})</span></a>)}</td>
                         </tr>
                       ))}
                     </tbody>

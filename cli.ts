@@ -4,6 +4,7 @@
 //   npm run egress -- [--pass california]
 //   npm run scan -- --pass texas [--sites data/sites/trial.csv] [--only id1,id2] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
 //   npx tsx cli.ts report [--jurisdiction EU]
+//   npm run rescore            (re-apply the current rules to stored scans; no rescanning)
 import fs from "node:fs";
 import path from "node:path";
 
@@ -78,6 +79,18 @@ async function main() {
       console.log("\n" + inv.summarize(cands, skipped));
       console.log(`\nSite list: ${out}\nSkipped records: ${skippedOut}`);
       console.log(`Review it (change include to yes or no), then: npm run import -- "${out}"`);
+      return;
+    }
+    case "rescore": {
+      const { rescoreAll } = await import("./scanner/rescore");
+      const r = rescoreAll();
+      console.log(`Re-scored ${r.files} stored scan file(s); ${r.latest} are the latest per site and jurisdiction.`);
+      const moved = r.changed.filter((c) => c.from !== c.to);
+      console.log(`Status changed (all findings): ${moved.length}`);
+      for (const c of moved) console.log(`  ${c.jurisdiction.padEnd(6)} ${c.siteUrl}  ${c.from} → ${c.to}`);
+      const differ = r.changed.filter((c) => c.toConfirmed && c.toConfirmed !== c.to);
+      console.log(`Different when counting confirmed findings only: ${differ.length}`);
+      for (const c of differ) console.log(`  ${c.jurisdiction.padEnd(6)} ${c.siteUrl}  ${c.to} → ${c.toConfirmed}`);
       return;
     }
     case "egress": {

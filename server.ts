@@ -3,7 +3,7 @@ import express from "express";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { CHECKS } from "./scanner/checks";
+import { CHECKS, countsWhenConfirmedOnly, withConfidence } from "./scanner/checks";
 import { JURISDICTIONS, PASSES, RULE_SET_VERSION, SETTINGS, jurisdiction } from "./scanner/config";
 import { checkEgress, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
@@ -30,6 +30,8 @@ app.get("/api/meta", (_req, res) => {
     activeRun: active && active.run.state === "running" ? active.run.id : null,
     // Local mode: scans run from this machine, so the dashboard shows its location and a "Scan now" button.
     localMode: process.env.SCANNER_MODE !== "cloud",
+    // Default for the dashboard's "Count" switch: all findings, or confirmed findings only.
+    statusMode: process.env.STATUS_MODE === "confirmed" ? "confirmed" : "all",
   });
 });
 
@@ -46,8 +48,12 @@ app.post("/api/import", (req, res) => {
 
 function summary(scan: SiteScan) {
   const counts: Record<string, number> = {};
-  for (const f of scan.findings) counts[f.severity] = (counts[f.severity] || 0) + 1;
-  return { status: scan.status, counts, runId: scan.runId, passId: scan.passId, finishedAt: scan.finishedAt, cmpVendor: scan.cmpVendor,
+  const countsConfirmed: Record<string, number> = {};
+  for (const f of scan.findings) {
+    counts[f.severity] = (counts[f.severity] || 0) + 1;
+    if (countsWhenConfirmedOnly(f)) countsConfirmed[f.severity] = (countsConfirmed[f.severity] || 0) + 1;
+  }
+  return { status: scan.status, statusConfirmed: scan.statusConfirmed ?? scan.status, counts, countsConfirmed, runId: scan.runId, passId: scan.passId, finishedAt: scan.finishedAt, cmpVendor: scan.cmpVendor,
     pages: scan.scenarios.find((s) => s.scenario === "S0")?.pages.length ?? 0, liveReason: scan.live.reason,
     blocked: scan.scenarios.find((s) => s.blocked)?.blocked?.detail };
 }
@@ -75,6 +81,7 @@ function flatFindings() {
     environment: sites.get(scan.siteId)?.environment ?? "", jurisdiction: scan.jurisdiction,
     regime: JURISDICTIONS.find((j) => j.id === scan.jurisdiction)?.regime ?? "", runId: scan.runId, finishedAt: scan.finishedAt,
     checkId: f.checkId, severity: f.severity, subject: f.subject, scenario: f.scenario ?? "", message: f.message, source: f.source,
+    confidence: withConfidence(f).confidence!, counted: countsWhenConfirmedOnly(f),
   })));
 }
 
@@ -82,7 +89,7 @@ app.get("/api/findings", (_req, res) => res.json(flatFindings()));
 
 app.get("/api/export/findings.csv", (_req, res) => {
   const rows = flatFindings();
-  const cols = ["siteUrl", "businessUnit", "environment", "jurisdiction", "checkId", "severity", "subject", "scenario", "message", "runId", "finishedAt"] as const;
+  const cols = ["siteUrl", "businessUnit", "environment", "jurisdiction", "checkId", "severity", "confidence", "subject", "scenario", "message", "runId", "finishedAt"] as const;
   const esc = (v: unknown) => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   const body = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
@@ -171,6 +178,16 @@ async function frontEnd() {
     const dist = path.resolve("dist");
     app.use(express.static(dist));
     app.get("*", (_req, res) => res.sendFile(path.join(dist, "index.html")));
+  }
+}
+
+// Stored scans scored with older rules are re-scored at start-up (no rescanning; observations are unchanged).
+{
+  const stale = loadLatest().filter((s) => s.ruleSetVersion !== RULE_SET_VERSION).length;
+  if (stale) {
+    const { rescoreAll } = await import("./scanner/rescore");
+    const r = rescoreAll();
+    console.log(`Re-scored ${r.files} stored scan(s) with rules ${RULE_SET_VERSION}.`);
   }
 }
 

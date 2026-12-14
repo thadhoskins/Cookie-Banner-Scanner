@@ -3,7 +3,7 @@ import path from "node:path";
 import type { BrowserContext, Page, Response } from "playwright";
 import { classifyNavError, inspectPage, type PageVerdict } from "./blocked";
 import { newScanContext } from "./browser";
-import { runChecks, statusFor } from "./checks";
+import { finishScoring, runChecks } from "./checks";
 import { detectBanner, findAccept, findRejectFirstLayer, legalLinks, rejectViaPreferenceCenter } from "./cmp";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction } from "./config";
 import { cachedPages, linksOnPage, savePages, selectPages, sitemapUrls } from "./crawl";
@@ -249,7 +249,7 @@ export async function scanSite(site: Site, pass: PassDef, opts: ScanOptions): Pr
   if (scan.error) {
     scan.findings.push({ checkId: "SCAN_ERROR", severity: "info", subject: "-", message: scan.error, evidence: {}, source: "rule" });
   }
-  scan.status = statusFor(scan, j);
+  finishScoring(scan, j);
   scan.finishedAt = new Date().toISOString();
   return scan;
 }
