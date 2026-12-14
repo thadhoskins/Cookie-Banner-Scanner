@@ -133,7 +133,7 @@ export async function startFixtures(): Promise<Fixture> {
         return send(404, "text/plain", "nope");
       case "site-a.test": // No banner; trackers load at once
         if (path === "/sitemap.xml") return send(200, "application/xml", `<?xml version="1.0"?><urlset><url><loc>${u("site-a.test", "/contact")}</loc></url><url><loc>${u("site-a.test", "/careers")}</loc></url></urlset>`);
-        return html(page("Site A", `${nav()}<h1>A ${path}</h1>${footer()}<script>${trackers()}; loadTrackers({analytics:1, ads:1});</script>`));
+        return html(page("Site A", `${nav()}<h1>A ${path}</h1>${footer()}<script>localStorage.setItem('ab_bucket','b'); ${trackers()}; loadTrackers({analytics:1, ads:1});</script>`));
       case "site-b.test": // Compliant generic banner
         return html(genericBanner({ honorReject: true, persist: true, dnss: true }));
       case "site-c.test": // Reject ignored and not remembered

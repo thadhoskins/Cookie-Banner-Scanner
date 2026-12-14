@@ -30,14 +30,14 @@ function partyOf(site: Site, host: string): "first" | "third" {
 /** Records requests and cookies for one scenario (one browser context). */
 export class Recorder {
   requests: ObservedRequest[] = [];
-  cookies = new Map<string, ObservedCookie & { rawHash: string }>();
+  cookies = new Map<string, ObservedCookie & { rawHash: string; rawExpires: number }>();
   currentPage = "";
   phase: "before" | "after" = "before";
   phaseChangedAt = 0;
   /** Request index where the phase changed (e.g. reject click). */
   phaseIndex = 0;
   /** Cookie keys + hash present at the moment of the phase change. */
-  cookiesAtPhase = new Map<string, string>();
+  cookiesAtPhase = new Map<string, { hash: string; expires: number }>();
   /** Consent groups parsed from OptanonConsent (value itself is never kept). */
   optanonGroups?: Record<string, string>;
   private seen = new Set<string>();
@@ -80,7 +80,7 @@ export class Recorder {
 
   async snapshotPhaseCookies(ctx: BrowserContext) {
     this.cookiesAtPhase.clear();
-    for (const c of await ctx.cookies()) this.cookiesAtPhase.set(cookieKey(c), valueHash(c.value));
+    for (const c of await ctx.cookies()) this.cookiesAtPhase.set(cookieKey(c), { hash: valueHash(c.value), expires: c.expires });
   }
 
   /** Pull the cookie jar and add anything new. */
@@ -93,6 +93,7 @@ export class Recorder {
       const existing = this.cookies.get(key);
       if (existing) {
         existing.rawHash = h;
+        existing.rawExpires = c.expires;
         existing.valueHash = h;
         existing.expiresDays = c.expires > 0 ? Math.round((c.expires - now) / 86400) : null;
         continue;
@@ -111,6 +112,7 @@ export class Recorder {
         valueShape: valueShape(c.value),
         valueHash: h,
         rawHash: h,
+        rawExpires: c.expires,
         kbCategory: k.category,
         kbPlatform: k.platform,
       });
@@ -122,14 +124,15 @@ export class Recorder {
     const out = new Set<string>();
     for (const [k, c] of this.cookies) {
       const before = this.cookiesAtPhase.get(k);
-      if (before === undefined || before !== c.rawHash) out.add(k);
+      // New, new value, or re-set (re-setting with the same max-age pushes the expiry forward by the elapsed time).
+      if (!before || before.hash !== c.rawHash || (before.expires > 0 && c.rawExpires - before.expires > 2)) out.add(k);
     }
     return out;
   }
 
   cookieList(): ObservedCookie[] {
     const changed = this.phaseChangedAt ? this.changedAfterPhase() : new Set<string>();
-    return [...this.cookies.entries()].map(([k, { rawHash, ...c }]) => (changed.has(k) ? { ...c, setAfterAction: true } : c));
+    return [...this.cookies.entries()].map(([k, { rawHash, rawExpires, ...c }]) => (changed.has(k) ? { ...c, setAfterAction: true } : c));
   }
 }
 

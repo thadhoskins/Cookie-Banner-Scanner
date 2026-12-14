@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.11)
+# Cookie Compliance Monitor — Design (Draft v0.12)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.11):**
+**Decisions so far (v0.12):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -233,6 +233,85 @@ in portfolio rollups.
 **Throughput:** one machine with 3 Chrome contexts takes about 5–6 minutes
 per site per jurisdiction (§5.6). A 10-site spike runs in under an hour, and
 ~60 sites in about 3–4 hours per jurisdiction.
+
+---
+
+## 3b. Scanning from a region (cloud)
+
+**Approach: one hub, many regional probes.** The dashboard, API, database,
+evidence bucket and scheduler live in **one primary region**. Scan workers
+("probes") run in **each region a jurisdiction needs**. Every probe runs the same
+container image: the M0 scan engine (`scanner/`) with a different entry point.
+
+```
+  Primary region (hub)                       Probe regions (spokes)
+  ┌──────────────────────────────┐           ┌─────────────────────────────┐
+  │ Dashboard + API (ALB, OIDC)  │           │ eu-central-1  probe (EU)    │
+  │ Postgres, S3 evidence        │  SQS jobs │ us-west-1     probe (US-CA) │
+  │ Dispatcher ──────────────────┼──────────▶│ …one per jurisdiction       │
+  │ Ingest ◀─────────────────────┼───────────│ results → SQS, files → S3   │
+  └──────────────────────────────┘  results  └─────────────────────────────┘
+```
+
+**How a probe works**
+
+1. The dispatcher puts one job per *site × jurisdiction* on that jurisdiction's
+   queue in the probe's region (e.g. `scan-jobs-eu` in `eu-central-1`).
+2. Probes **pull** jobs, so they need no inbound access, and only probes in the
+   right region ever see that jurisdiction's jobs.
+3. On start, and every 50 jobs, a probe runs the **same egress check as M0**
+   (§3a): OneTrust's geolocation answer plus a second IP-geolocation service. If
+   its location doesn't match the jurisdiction, it **stops taking jobs and raises
+   an alarm**. Jobs stay on the queue. This guard catches a wrong region, a
+   provider whose IP-geolocation data has moved, and misconfiguration.
+4. Results: the probe writes evidence (screenshots, observations) straight to the
+   hub's S3 bucket and posts a summary to the hub's results queue. Probes never
+   connect to the database.
+5. Probes scale to zero between sweeps (ECS service scaled on queue depth, or
+   `RunTask` per sweep).
+
+**Where each jurisdiction's traffic comes from (config, not code).** Each
+jurisdiction names a *probe location* and the location the egress check expects:
+
+| Jurisdiction | Probe location | Expected egress | Notes |
+|---|---|---|---|
+| EU | AWS `eu-central-1` (Frankfurt) | DE (any EU/EEA country passes) | Matches the M0 VPN exit. Other EU regions: Ireland, Paris, Stockholm, Milan, Spain |
+| US-CA | AWS `us-west-1` (N. California) | US-CA | State-level geolocation of AWS IPs **must be verified** (step 1 below) |
+| US-TX (reference) | No AWS region in Texas. Options: AWS Local Zone (Dallas/Houston), an in-state egress proxy, or OneTrust override only from a US region | US-TX | Texas is unscored today, so the override is acceptable until it is scored |
+| Future: UK, Switzerland, Canada/Quebec, Brazil, … | `eu-west-2`, `eu-central-2`, `ca-central-1`, `sa-east-1`, … | per jurisdiction | Adding one = a jurisdiction entry + a probe stack in that region |
+
+**Why real regional egress and not just the override.** The OneTrust override
+(§5.2) only changes what OneTrust *thinks*. Sites also geo-target with their CDN,
+tag manager and server-side logic, which only a real in-region IP exercises.
+The override stays as a cheap cross-check on OneTrust sites
+(`GEO_METHOD_DISAGREE`). It is also the fallback for a jurisdiction with no
+usable region.
+
+**Known risks and fallbacks**
+
+- **Datacenter IPs are blocked more often** than home or VPN IPs by bot
+  protection. Fallback ladder: (1) site teams allowlist the probe's **fixed
+  Elastic IP** (NAT gateway, for those jobs only); (2) a residential or ISP
+  egress proxy in-region for blocked sites (Phase 2; cost and policy decision);
+  (3) otherwise flag `SCAN_BLOCKED`.
+- **Geolocation accuracy below country level** (e.g. California) varies by
+  provider. The egress check makes this measurable, and it fails safe.
+- **Consistency across regions**: same image, browser version and rule-set
+  version everywhere; each result records the probe region, egress and image
+  version.
+
+**Rollout**
+
+1. **Spike (½ day):** run the M0 container as a one-off Fargate task in
+   `us-west-1` and `eu-central-1` and run `npm run egress`. This confirms
+   whether OneTrust and ipinfo place those IPs in California and Germany.
+   Repeat the 21-site trial from each region to compare the blocked rate with
+   the VPN runs.
+2. **M1:** replace the JSON store with Postgres + S3 and the in-process runner
+   with SQS (the pass runner already pauses on egress mismatch; in the cloud that
+   becomes "stop pulling + alarm").
+3. Add probe stacks per region with infrastructure as code. One stack definition
+   is parameterised by region and jurisdiction.
 
 ---
 
@@ -1049,6 +1128,13 @@ extra:
 ## 10. Delivery plan
 
 ### Phase 1 — first release
+
+**M0 status (v0.12):** the local trial tool is built (see `README.md`). It runs three
+passes (Texas, then California over VPN, then EU over VPN), each with the
+location check, and scans every site in all four scenarios plus the OneTrust
+override check. Tested against local fixture sites. Still to do on real sites:
+the OneTrust config/geo confirmation, the blocked rate and per-site time and size
+measurements, and the full-export dedup preview.
 
 Built in milestones:
 

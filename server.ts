@@ -139,7 +139,7 @@ app.use("/evidence", express.static(evidencePath(), { fallthrough: false, index:
 app.use("/api", (_req, res) => res.status(404).json({ error: "Unknown API route" }));
 
 async function frontEnd() {
-  if (process.env.NODE_ENV !== "production") {
+  if (process.env.NODE_ENV !== "production" && !process.argv.includes("--production")) {
     const { createServer } = await import("vite");
     const vite = await createServer({ server: { middlewareMode: true }, appType: "spa" });
     app.use(vite.middlewares);

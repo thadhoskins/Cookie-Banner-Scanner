@@ -44,6 +44,8 @@ test("site-a (no banner, trackers) in the EU is non-compliant", async () => {
   assert.ok(s0.pages.length >= 3 && s0.pages.length <= 4, `pages: ${s0.pages}`);
   assert.ok(s0.pages.every((p) => p.includes("site-a.test")), "stays on host");
   assert.ok(s0.cookies.every((c) => !("value" in c)), "no raw cookie values");
+  assert.ok(s0.storageKeys.some((k) => k.local.includes("ab_bucket")), "in-page helpers run (storage keys captured)");
+  assert.ok(s0.links.privacy.length > 0, "privacy link found");
   assert.ok(s0.screenshots.length >= 1);
   assert.ok(fs.existsSync(path.join(process.env.DATA_DIR!, "evidence", s0.screenshots[0])));
 });
@@ -110,6 +112,8 @@ test("site-d California: GPC turns off targeting", async () => {
   assert.ok(!s3.cookies.some((c) => c.name === "_fbp"), "GPC stops the ads cookie");
   assert.ok(s3.cookies.some((c) => c.name === "_ga"), "analytics may run under opt-out");
   assert.ok(!ids(ca).some((x) => x.startsWith("GPC_NOT_HONORED")), ids(ca).join("\n"));
+  // lang_pref is re-set with the same value after opt-out: caught by its refreshed expiry.
+  assert.ok(ca.findings.some((f) => f.checkId === "ONETRUST_GROUP_NOT_ENFORCED" && f.subject === "lang_pref" && f.scenario === "S1"), ids(ca).join("\n"));
 });
 
 test("blocked and not-live sites", async () => {

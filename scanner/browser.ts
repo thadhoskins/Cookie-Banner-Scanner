@@ -53,12 +53,15 @@ export async function newScanContext(site: Site, j: Jurisdiction, opts: ContextO
   });
   ctx.setDefaultNavigationTimeout(SETTINGS.navTimeoutMs);
   ctx.setDefaultTimeout(10_000);
-  await ctx.addInitScript(({ gpc }) => {
-    try { Object.defineProperty(Navigator.prototype, "webdriver", { get: () => undefined, configurable: true }); } catch { /* ignore */ }
-    if (gpc) {
-      try { Object.defineProperty(Navigator.prototype, "globalPrivacyControl", { get: () => true, configurable: true }); } catch { /* ignore */ }
-    }
-  }, { gpc: !!opts.gpc });
+  // tsx/esbuild may wrap functions passed to page.evaluate in __name(); make that a no-op in pages.
+  await ctx.addInitScript({ content: "globalThis.__name = globalThis.__name || function (f) { return f; };" });
+  // Plain string so no build tool rewrites it.
+  await ctx.addInitScript({
+    content: `(() => {
+      try { Object.defineProperty(Navigator.prototype, "webdriver", { get: function () { return undefined; }, configurable: true }); } catch (e) {}
+      ${opts.gpc ? 'try { Object.defineProperty(Navigator.prototype, "globalPrivacyControl", { get: function () { return true; }, configurable: true }); } catch (e) {}' : ""}
+    })();`,
+  });
   if (SETTINGS.markerHeader) {
     // Only on the site's own host, so third parties never see it (and no CORS preflights).
     const host = site.host;

@@ -178,7 +178,8 @@ function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
     s.add(f.siteId);
     issueGroups.set(f.checkId, s);
   }
-  const topIssues = [...issueGroups.entries()].sort((a, b) => b[1].size - a[1].size).slice(0, 8);
+  const sevRank = (id: string) => SEV_ORDER.indexOf(meta.checks[id]?.severity ?? "info");
+  const topIssues = [...issueGroups.entries()].sort((a, b) => sevRank(a[0]) - sevRank(b[0]) || b[1].size - a[1].size).slice(0, 8);
   const blocked = sites.filter((s) => Object.values(s.results).some((r) => r.status === "not-testable"));
   return (
     <div className="space-y-6">
