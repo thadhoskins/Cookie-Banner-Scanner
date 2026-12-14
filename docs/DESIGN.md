@@ -1,10 +1,13 @@
-# Cookie Compliance Monitor — Design (Draft v0.5)
+# Cookie Compliance Monitor — Design (Draft v0.6)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.5):**
+**Decisions so far (v0.6):**
+
+**Phase 1** is the first release. Everything later is **Phase 2+** (§10).
+
 
 | Topic | Decision |
 |---|---|
@@ -14,21 +17,23 @@ should be confirmed or overridden.
 | Pages | **Short crawl** per site, staying **inside the target domain** (§5.1a). The sites themselves span many domains. |
 | Geo | **Both methods.** Real regional servers are the main method, since the OneTrust location override only helps the 10% of sites on OneTrust (§5.2). |
 | AI | **Gemini is removed.** A model assists where it helps, but results must be **repeatable and consistent**, so model outputs are stored once and reused, never regenerated per scan (§6.6). |
-| Model vendor | ⚠ **UNRESOLVED (Q8).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
+| Model vendor | ⚠ **UNRESOLVED (Q1).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
 | Site access | **Allowlisting is possible for some sites but unlikely for most.** The scanner loads sites the way a normal browser does. **No proxies for now:** a site that can't be scanned is flagged to admins as `SCAN_BLOCKED` (§5.5). |
 | Crawl scope | **Strict:** same hostname only (§5.1a). |
-| Model findings | **Count immediately.** A model-found banner problem flags the site by default. A human can **accept the risk** or **remove** the finding (§6.6). |
+| Model findings | **Count immediately.** A model-found banner problem flags the site by default. Only the **Privacy team can remove** it (§6.6). |
 | Rules owner | **Privacy team** owns checks, severities and jurisdictions (§6.3). |
 | Sign-in | **TID (Trimble Identity) or Okta**, via standard OIDC (§9). |
-| Workflow | Issues are **routed to the site owner**, who **accepts the risk or remediates** (§6.5a). Delivery is in the dashboard for now; there's no ticket integration (§9). |
+| Workflow (Phase 1) | **Dashboard only.** The Privacy team works from the dashboard and sends site owners what they need themselves, using exports (§8). There's **no owner workflow, no risk exceptions, and no notifications** in Phase 1. Owner routing comes in a later phase (§6.5a). |
+| Issue decisions (Phase 1) | Issues are `open` until a rescan shows them fixed. **No accept-risk.** **Only the Privacy team can remove** a finding (false positive). |
+| Owners | **No owner data yet.** `owner_email` is optional and stored if present, for later phases. |
 | Crawl size | **Configurable** globally and per site; **default 10 pages** (§5.1a). |
 | Hosting | **AWS** (§3). |
 | Retention | **Indefinite** for results and evidence (§9). |
 | Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
 
-> ⚠ **Open blocker — model vendor (Q8).** Until a vendor is approved, the
+> ⚠ **Open blocker — model vendor (Q1).** Until a vendor is approved, the
 > model-assist features in §6.6 stay designed but disabled. Nothing in
-> phases 0–1, or the core of phases 2–3, depends on them.
+> milestones M0–M1, or the core of M2–M3, depends on them.
 
 ---
 
@@ -107,7 +112,7 @@ list, parts of the UI styling) can be kept.
   **ECS Fargate** in the scan regions: **`eu-central-1` (Frankfurt)** for
   the EU and **`us-west-1` (Northern California)** for California, so egress
   IPs are physically in each jurisdiction. Whether those IPs *geolocate*
-  correctly in OneTrust's and other CMPs' databases is checked in Phase 0.
+  correctly in OneTrust's and other CMPs' databases is checked in the M0 spike.
   New jurisdictions add a region where one fits.
 - **Workers don't talk to the database.** They pull jobs from their region's
   **SQS** queue, write evidence and raw observations to S3, and post a
@@ -154,7 +159,7 @@ Proposed columns for spreadsheet/CSV:
 | `url` | ✔ | Canonical start URL. Normalized; duplicates rejected. |
 | `name` | | Display name; defaults to hostname. |
 | `business_unit` | | For filtering/rollups. |
-| `owner_email` | | Site owner(s), `;`-separated. Issues for the site are routed to them (§6.5a). Must match their sign-in email. |
+| `owner_email` | | Optional; not in the current spreadsheet. Stored for a later phase's owner routing (§6.5a), and shown and filterable in the dashboard when present. |
 | `jurisdictions` | | e.g. `EU;US-CA`. Defaults to the global default set. |
 | `cmp_expected` | | `onetrust`, `none`, `other`. Lets us flag "expected OneTrust, found none". |
 | `onetrust_domain_id` | | The `data-domain-script` GUID. Auto-discovered if blank. |
@@ -174,7 +179,7 @@ About 10% of sites are in OneTrust. **OneTrust API import is in v1**:
   never in an import file or the repo.
 - **Sync pulls:** the list of OneTrust domains, each domain's domain-script
   ID, the cookies OneTrust has categorized for it, and its geolocation rules
-  and templates. Exact endpoints and fields are to be confirmed in the Phase 0
+  and templates. Exact endpoints and fields are to be confirmed in the M0
   spike.
 - **Field precedence:** OneTrust is authoritative for OneTrust fields
   (domain-script ID, categories, rules). The spreadsheet/CSV is authoritative
@@ -315,7 +320,7 @@ geo lookups, or server-side geo. So:
   but the override gets the CPRA template), that is a finding in itself: the
   IP is misgeolocated, or the rule is misconfigured. Also set `Accept-Language`, timezone and
 locale to match the jurisdiction. The exact OneTrust endpoints and response
-shapes need to be **confirmed in a spike** (Phase 1, first task).
+shapes need to be **confirmed in a spike** (M0).
 
 ### 5.3a The CMP-agnostic baseline (all sites)
 
@@ -458,7 +463,7 @@ again.
 
 Prices are AWS on-demand list prices for `eu-central-1` and `us-west-1`
 (fetched from the AWS price list, Dec 2026). The volumes are **estimates
-that Phase 0 measures for real**.
+that the M0 spike measures for real**.
 
 **Variable cost per site per full scan** (2 jurisdictions × 4 scenarios ×
 ~10 pages):
@@ -499,7 +504,7 @@ cost:**
   Critical issues, or recently changed).
 - **On-demand** rescans of any site, BU or issue.
 - **Monthly** for very low-traffic sites.
-- Frequency is a per-site setting, so this can be changed after Phase 0
+- Frequency is a per-site setting, so this can be changed after M0
   reports real costs.
 
 ---
@@ -604,27 +609,32 @@ counted as compliant.
   domain).
 - An **Issue** is a finding deduplicated across scans, keyed by
   `site × jurisdiction × check × subject`. It has `first_seen`, `last_seen`
-  and `status`:
+  and `status`.
+
+  **Phase 1 statuses:**
   - `open`: the default for **every** finding, deterministic or
     model-assessed. It counts toward status.
-  - `fixed`: closed automatically when a rescan no longer finds it.
-  - `remediating`: the owner says it's fixed. A re-verify scan runs
-    automatically; the issue becomes `fixed` only if the scan confirms it,
-    and otherwise goes back to `open` with "still found after
-    remediation".
-  - `accepted-risk`: the owner keeps the issue on record but stops it
-    counting toward status. Records reason, who, when and a review date.
-  - `disputed` → `removed`: the owner says the finding is wrong (false
-    positive). The Privacy team confirms, and the finding is then hidden from
-    status and counts but kept for audit [ASSUMPTION: Privacy confirms
-    removals].
+  - `fixed`: closed automatically when a rescan no longer finds it. The
+    Privacy team can trigger a rescan at any time to confirm a fix.
+  - `removed`: **only the Privacy team** can remove a finding, and only as
+    a false positive. A reason is required. The finding is hidden from status
+    and counts but kept for audit. The removal persists across rescans for
+    the same `site × jurisdiction × check × subject`. If a later scan finds
+    a *materially different* version (a different cookie value pattern, a
+    changed banner fingerprint), the issue reopens with a "changed since
+    removal" note.
 
-  Who does what is described in §6.5a. Decisions persist across rescans for the same
-  `site × jurisdiction × check × subject`. If a later scan finds a
-  *materially different* version of it (a different cookie value pattern, a
-  changed banner fingerprint), the issue reopens with a "changed since
-  decision" note.
-### 6.5a Owner workflow
+  There is **no accept-risk or exception status in Phase 1**: a real issue
+  stays open, and counts toward status, until it's fixed.
+
+  Later phases add `accepted-risk`, `remediating` and `disputed` (§6.5a).
+  The data model reserves them so nothing has to migrate.
+
+### 6.5a Owner workflow — *future phase, not in Phase 1*
+
+Phase 1 has no owner workflow and no owner data. The Privacy team uses the
+dashboard and exports to send site owners what they need. The direction for a
+later phase, kept here so Phase 1 doesn't block it:
 
 Issues go to the **site owner**, who either **accepts the risk** or
 **remediates**.
@@ -641,11 +651,11 @@ Issues go to the **site owner**, who either **accepts the risk** or
   - **Mark remediated:** triggers a re-verify scan of that site and
     jurisdiction (§6.5).
   - **Dispute:** "this finding is wrong", with a comment. It goes to the
-    Privacy team to confirm removal or reject the dispute.
+    Privacy team, who **alone can remove** a finding (decided).
 - **Privacy team oversight:** sees every acceptance, remediation and
   dispute across the portfolio. It can **revoke an acceptance** (the issue
   reopens and goes back to the owner) and can set rules such as "Critical
-  issues can't be accepted without Privacy approval" (Q8).
+  issues can't be accepted without Privacy approval".
 - **No owner:** sites with no matching owner, or with an owner who has left
   (their email no longer signs in), go to an **"Unowned sites"** list in
   Needs attention for admins to assign.
@@ -674,7 +684,7 @@ person must be able to see why.
 |---|---|---|---|
 | **Classify unknown cookies** | Name, domain, setter script URL, sample value shape, Open Cookie Database near-matches | `{vendor, category, confidence, rationale}` | Written to `cookie_kb` with `source=model`. Every later scan looks it up there; the model isn't asked again. |
 | **Find banner controls** (non-OneTrust sites) | Banner DOM fragment + screenshot | `{reject_selector, accept_selector, preferences_selector, confidence}` | Stored on the site, keyed by a **banner fingerprint** (hash of the banner DOM structure). Rediscovered only when the fingerprint changes. |
-| **Assess the banner design** (dark patterns, e.g. reject less prominent than accept, or pre-ticked boxes) | Screenshot + extracted button styles | `{finding_ids[], evidence}` against a fixed rubric | Cached by banner fingerprint. Findings **count toward status immediately** (decision v0.4), labeled **"model-assessed"** so reviewers can spot them. A human can accept the risk or remove the finding (§6.5). A removal is stored against the banner fingerprint, so the same banner isn't re-flagged. |
+| **Assess the banner design** (dark patterns, e.g. reject less prominent than accept, or pre-ticked boxes) | Screenshot + extracted button styles | `{finding_ids[], evidence}` against a fixed rubric | Cached by banner fingerprint. Findings **count toward status immediately** (decision v0.4), labeled **"model-assessed"** so reviewers can spot them. Only the Privacy team can remove one (§6.5). A removal is stored against the banner fingerprint, so the same banner isn't re-flagged. |
 | **Remediation write-ups** | The finding + evidence | Plain-language fix suggestion for site owners | Cached per `check × subject`, regenerated only when a template version changes. |
 
 **How results stay repeatable:**
@@ -696,14 +706,14 @@ person must be able to see why.
 5. **Status rules stay deterministic.** The model supplies
    classifications, selectors and banner-design findings. Status is then
    computed by the same severity rules as every other finding. Model
-   findings count by default, and people can override them (§6.5).
+   findings count by default, and only the Privacy team can remove them (§6.5).
 
 **Volume:** after the first sweep, model calls happen only for *new* cookies
 and *changed* banners. That's probably a few hundred calls a week across 500+
 sites. The initial backfill (thousands of cookies) can use the **Message
 Batches API** at roughly half the cost.
 
-**Vendor — ⚠ UNRESOLVED (Q8).** No vendor is chosen yet. The design
+**Vendor — ⚠ UNRESOLVED (Q1).** No vendor is chosen yet. The design
 requires:
 
 - A small **`ModelProvider` interface** (classify cookie, locate banner
@@ -750,7 +760,8 @@ ot_config_snapshot(id, domain_id, fetched_at, hash, raw_json)
 
 finding(id, site_scan_id, check_id, subject, severity, evidence_json)
 issue(id, site_id, jurisdiction_id, check_id, subject, severity, source[rule|model],
-      status[open|remediating|fixed|accepted-risk|disputed|removed], first_seen_scan_id, last_seen_scan_id,
+      status[open|fixed|removed],   -- Phase 1; later phases add accepted-risk|remediating|disputed
+      first_seen_scan_id, last_seen_scan_id,
       decision_by, decision_reason, decision_at, review_date, decided_fingerprint)
 
 cookie_kb(id, pattern, is_regex, vendor, category, description,
@@ -762,8 +773,8 @@ crawl_page(crawl_list_id, url, template_key, reason[seed|priority|bfs], depth)
 site_access(site_id, ladder_step, marker_header_on, blocked_since, last_block_reason, last_ok_scan_id)
 rule_set_version(id, created_by, created_at, reason, snapshot_json)   -- §6.3
 site_schedule(site_id, tier[daily|weekly|monthly], next_due_at)
-site_owner(site_id, email, source[import|manual], added_at)
-issue_event(id, issue_id, actor_email, action[assigned|accepted|remediated|disputed|removed|revoked|reopened|verified],
+site_owner(site_id, email, source[import|manual], added_at)     -- optional in Phase 1
+issue_event(id, issue_id, actor_email, action[opened|fixed|removed|reopened|rescan_requested|...later phases],
             comment, review_date, at)               -- full audit trail of the workflow
 site_field_source(site_id, field, source_import_id)    -- per-field provenance
 import_batch(id, filename, source_kind[sites|onetrust|other], uploaded_by, at, summary_json)
@@ -797,25 +808,31 @@ links.
    many sites set it, the KB category versus the OneTrust category per site,
    and flags where categorization is inconsistent across sites.
 6. **Runs**: queue/progress, failures, rerun.
-7. **My sites / My issues** (site owners): their sites' status, their open
-   issues by severity and age, and the accept / remediated / dispute actions
-   (§6.5a).
-8. **Needs attention** (admin/Privacy): the action list:
+7. **Needs attention** (admin/Privacy): the action list:
    - sites that **couldn't be scanned**, with reason, steps tried and last
      successful scan (§5.5)
    - **new Critical/High issues** since the last visit, or since a chosen date
    - **model-assessed findings** awaiting a look
    - **unknown cookies** in the review queue
-   - **accepted risks** past their review date
-   - **disputes** awaiting a decision
-   - **unowned sites**
    - **import conflicts** to resolve
-9. **Settings**: site imports and the OneTrust sync (admin); jurisdictions,
+8. **Settings**: site imports and the OneTrust sync (admin); jurisdictions,
    check catalog, severities and rule-set history (Privacy); cookie KB;
    per-site frequency tiers.
 
-**Report output:** a per-site or per-BU PDF/CSV snapshot "as of" a date, for
-sending to site owners or attaching to audit evidence.
+**Exports (Phase 1).** In Phase 1, exports are how the Privacy team gets
+findings to site owners, so they're part of the first release, not a later
+extra:
+
+- **Site report:** PDF and CSV, "as of" a date. Contents: status per
+  jurisdiction, open issues with plain-language explanation, evidence
+  (screenshot, cookie, request, page URL) and the remediation note. Written
+  for a site owner who has never seen the tool.
+- **Issue report:** for one portfolio issue (e.g. `_fbp` after reject), the
+  affected sites and evidence. Useful when one fix (a shared GTM container)
+  covers many sites.
+- **Filtered table export:** CSV of any Sites or Issues view as filtered.
+- **Issue links:** stable URLs to a site or issue page, so the Privacy team
+  can send a link to anyone with dashboard access.
 
 ---
 
@@ -827,24 +844,21 @@ sending to site owners or attaching to audit evidence.
   performs the sign-in, and the app reads the verified identity and group
   claims.
 - **Roles:**
-  - **Viewer:** read everything.
-  - **Site owner:** not a separate role; any user listed as an owner on a
-    site. They accept risk, mark remediated or dispute issues on **their
-    sites only**, and can request a rescan of them.
-  - **Privacy:** rules, severities, jurisdictions, acceptance policy,
-    revoking acceptances, confirming disputes/removals, cookie KB.
-  - **Admin:** imports, OneTrust sync, sites, ownership, schedules.
+  - **Viewer:** read everything, and export.
+  - **Privacy:** rules, severities, jurisdictions, **removing findings
+    (the only role that can)**, on-demand rescans, cookie KB.
+  - **Admin:** imports, OneTrust sync, sites, schedules.
+  - *(Later phase: site owners, see §6.5a.)*
 
   Roles are mapped from IdP groups if the IdP can send them; otherwise
   they're assigned in the app.
-- **Workflow:** issues are routed to site owners (§6.5a), **through the
-  dashboard for now**: owners see them under "My issues" when they sign in.
-  There's no Jira/ServiceNow integration. Whether owners also get an email
-  when a new issue is assigned to them is Q7. The data model supports
-  adding notifications later without changes.
+- **Workflow (Phase 1):** **dashboard only.** The Privacy team sends site
+  owners what they need, using exports and links (§8). There are no
+  notifications, no owner routing and no ticket integration. These come in a
+  later phase; the data model already supports them.
 - **Scheduling:** per-site frequency tiers (§5.7), run by EventBridge
-  Scheduler. On-demand rescans of a site, BU or issue. Marking an issue
-  fixed triggers an automatic re-verify scan.
+  Scheduler. On-demand rescans of a site, BU or issue (Privacy/Admin), e.g. to confirm a
+  fix the owner reported.
 - **Retention: indefinite** for structured results and evidence. S3
   lifecycle moves evidence to Glacier Instant Retrieval after 90 days (still
   instantly viewable from the dashboard). Nothing expires. S3 versioning is
@@ -862,13 +876,34 @@ sending to site owners or attaching to audit evidence.
 
 ## 10. Delivery plan
 
-| Phase | Scope | Exit criteria |
+### Phase 1 — first release
+
+Built in milestones:
+
+| Milestone | Scope | Exit criteria |
 |---|---|---|
-| **0. Spike (≈1 wk)** | Playwright scan of ~10 representative sites: 2–3 on OneTrust, the rest a mix of other CMPs and no CMP, from EU and CA egress. Confirm the OneTrust API and config fetch, the geo override, and that cloud IPs geolocate correctly. **Measure the blocked rate** with the realistic browser profile, and **measure real cost per site scan** (browser-minutes, bytes, evidence size) on AWS Fargate. Run a sample of the real spreadsheet + OneTrust data through dedup. | Evidence that scenario capture works without OneTrust, that the OneTrust comparison works, a measured cost per site to set frequencies (§5.7), and a list of blockers. |
-| **1. Engine + storage** | AWS base stack (RDS, S3, SQS, ECS), Postgres schema, import from XLSX, CSV and the OneTrust API with dedup, jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini and the simulated scoring.** | Scanning a site produces deterministic findings stored in the DB. |
-| **2. Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
-| **3. Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs. Exports. | The privacy team can answer "which sites need help" and "which issues span sites" without help. |
-| **4. Hardening** | TID/Okta sign-in and roles, accept-risk/remove workflow, rule-set versioning UI, PDF reports, extra jurisdictions as the Privacy team defines them, infra as code. | Production on AWS, with operational alarms (CloudWatch) for the platform itself. |
+| **M0 Spike (≈1 wk)** | Playwright scan of ~10 representative sites: 2–3 on OneTrust, the rest a mix of other CMPs and no CMP, from EU and CA egress. Confirm the OneTrust API and config fetch, the geo override, and that cloud IPs geolocate correctly. **Measure the blocked rate** with the realistic browser profile, and **measure real cost per site scan** (browser-minutes, bytes, evidence size) on AWS Fargate. Run a sample of the real spreadsheet + OneTrust data through dedup. | Evidence that scenario capture works without OneTrust, that the OneTrust comparison works, a measured cost per site to set frequencies (§5.7), and a list of blockers. |
+| **M1 Engine + storage** | AWS base stack (RDS, S3, SQS, ECS), Postgres schema, import from XLSX, CSV and the OneTrust API with dedup, jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini and the simulated scoring.** | Scanning a site produces deterministic findings stored in the DB. |
+| **M2 Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
+| **M3 Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs, Needs attention. **Exports: site report (PDF/CSV), issue report, table CSV, stable links.** Privacy-only removal. | The privacy team can answer "which sites need help" and "which issues span sites" without help, and can send a site owner a report they understand. |
+| **M4 Hardening** | TID/Okta sign-in and roles (Viewer, Privacy, Admin), rule-set versioning UI, extra jurisdictions as the Privacy team defines them, infra as code. | Production on AWS, with operational alarms (CloudWatch) for the platform itself. |
+
+**Not in Phase 1:** owner routing, accept-risk/exceptions, disputes,
+notifications (email/Teams/Slack), ticketing integration, proxies, and model
+features (until a vendor is approved).
+
+### Phase 2+ — future (not scheduled)
+
+- **Owner workflow** (§6.5a): owners loaded or assigned, "My sites / My
+  issues", accept risk with review dates, mark remediated with automatic
+  re-verify, and dispute → Privacy removes. Privacy oversight and revocation.
+- **Notifications:** new-issue and digest emails to owners and the Privacy
+  team (e.g. Amazon SES).
+- **Ticketing:** Jira or ServiceNow export.
+- **Proxies** for sites that block cloud IPs, if the blocked rate from M0
+  justifies it.
+- **Model features,** once a vendor is approved (§6.6).
+- **More jurisdictions,** as the Privacy team defines them.
 
 ---
 
@@ -878,7 +913,7 @@ sending to site owners or attaching to audit evidence.
   is unlikely for most. Mitigation: a realistic browser profile, the
   per-site escalation ladder (§5.5), and reporting blocked sites as
   `SCAN_BLOCKED` (never as compliant) in the admin list. With no proxies,
-  some sites may stay unscannable. Phase 0 measures how many, so the
+  some sites may stay unscannable. M0 measures how many, so the
   proxy question can be revisited with data.
 - **Banner interaction is brittle** on custom or non-OneTrust CMPs.
   Mitigation: OneTrust's stable IDs (`#onetrust-reject-all-handler`,
@@ -892,7 +927,7 @@ sending to site owners or attaching to audit evidence.
   isn't re-flagged, and a labeled test set to measure the false-positive
   rate before a model goes live.
 - **AWS IP geolocation.** `us-west-1` IPs may not geolocate to California in
-  every CMP's database. Mitigation: Phase 0 checks this; the OneTrust
+  every CMP's database. Mitigation: the M0 spike checks this; the OneTrust
   override cross-checks OneTrust sites; `GEO_METHOD_DISAGREE` flags
   mismatches.
 - **False authority.** The report states technical findings. Legal
@@ -916,11 +951,13 @@ sending to site owners or attaching to audit evidence.
 | Domains | Many domains |
 | Allowlisting / analytics filtering | Possible in some cases, unlikely in most |
 | Proxies | Not for now; unscannable sites are flagged to admins |
-| Model banner findings | Flag automatically; a human can accept the risk or remove |
+| Model banner findings | Flag automatically; only the Privacy team can remove |
 | Rules owner | Privacy team |
 | Sign-in | TID or Okta |
-| Workflow / notifications | Dashboard only for now; issues are routed to site owners to accept or remediate |
-| Who accepts or remediates? | The site owner |
+| Workflow / notifications | Phase 1: dashboard only; the Privacy team sends owners what they need. Owner workflow in a later phase |
+| Risk exceptions | None in Phase 1 |
+| Who can remove findings? | Only the Privacy team |
+| Owner data | None in the spreadsheet yet |
 | Crawl size | Configurable; 10 pages to start |
 | Scan frequency | Based on per-site cost (§5.7) |
 | Hosting | AWS |
@@ -939,23 +976,8 @@ sending to site owners or attaching to audit evidence.
    visitor in **Germany** (Frankfurt egress, `de-DE` locale). Country-level
    variants (e.g. France) can be added as separate jurisdictions without
    code changes.
-4. **TID or Okta?** Needed before Phase 4, along with whether the IdP can
+4. **TID or Okta?** Needed before M4, along with whether the IdP can
    send group claims for roles.
 5. **Primary AWS region and account:** is there a Trimble-standard region
    or account structure (e.g. AWS Organizations, Control Tower) this must
    fit into? The design assumes `us-west-1`.
-6. **Owner data:** does the site spreadsheet have a reliable owner email
-   per site, and will those emails match TID/Okta sign-ins? Sites from the
-   OneTrust import probably won't have one.
-7. **"Sent to the site owner": in the dashboard only, or also by email?**
-   The earlier answer was dashboard-only, so the design routes issues to the
-   owner's "My issues" view. If owners should also get an email (or a weekly
-   digest) when something is assigned to them, that adds a small email
-   component (e.g. Amazon SES).
-8. **Acceptance limits:** can owners accept **Critical** issues on their
-   own, or does that need Privacy team approval? The design makes this a
-   Privacy-team setting and defaults to **Privacy approval required for
-   Critical**.
-9. **Disputes:** the design has owners *dispute* a finding they think is
-   wrong, and the Privacy team confirm removal. Is that right, or should
-   owners be able to remove findings themselves?
