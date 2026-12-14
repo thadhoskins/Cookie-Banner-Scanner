@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local site lists, scan results and evidence (never commit)
+data/

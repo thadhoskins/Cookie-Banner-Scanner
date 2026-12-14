@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.8)
+# Cookie Compliance Monitor — Design (Draft v0.9)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.8):**
+**Decisions so far (v0.9):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -14,7 +14,7 @@ should be confirmed or overridden.
 | Scale | **500+ sites.** Scanners scale out horizontally; sweeps are scheduled in tiers (§5.6). |
 | OneTrust | **About 10% of sites** use OneTrust. The engine must work without OneTrust: OneTrust verification is an extra layer, not the core (§5.3a). Whether a site *should* be on OneTrust is **not part of the assessment**. |
 | Import | **Phase 1:** spreadsheet (XLSX) and CSV, deduplicated (§4.1, §4.3). **The OneTrust API import moves to Phase 2** (§4.2). |
-| First scans | **Only hosts on `trimble.com`.** **`trimble.com` and `www.trimble.com` are required**, and are scanned as **two separate sites** (§4.4). |
+| Trial (M0) | **21 sites, chosen by the product owner** across `trimble.com` and 7 other Trimble domains. **`trimble.com` and `www.trimble.com` are required**, and are scanned as **two separate sites**. For the trial, this list replaces the earlier trimble.com-only rule (§4.4). |
 | Where it runs | **Locally for now,** on a machine **in the US** with open internet access. **EU scans run over a VPN with an EU exit** (§3a). AWS comes later; its account/region setup is **unsure**. |
 | Site list source | The current list **is the OneTrust website export**, imported as a spreadsheet in Phase 1 (§4.4). |
 | Non-production and archived | **Scanned if live.** They're tagged, so dashboards can filter them (§4.4). |
@@ -348,13 +348,21 @@ environments and staff names. The design rules it led to:
   OneTrust API replaces the manual export (§4.2). Sites not in OneTrust come
   from other spreadsheets or CSVs.
 
-**First scans: `trimble.com` only.** The first scan set is every **live**
-host on `trimble.com` (67 rows in the current export, including
-non-production and archived-org hosts).
+**Trial (M0): 21 sites.** The product owner chose 19 sites: 11 on
+`trimble.com`, and 8 on 7 other Trimble domains, including EU-based sites
+that are useful for the EU pass. **`trimble.com` and `www.trimble.com` are
+added as required.** For the trial, this list replaces the earlier
+trimble.com-only rule. It includes **two `www`/apex pairs**, which test the
+pairing rule (§4.3). The list is kept in the private analysis, and it's
+loaded into the scanner from a **git-ignored local file**
+(`data/sites/trial.csv`), not committed. The estimate is about 40 minutes
+per pass with 3 browsers, so roughly 1.5 hours for the US and EU passes.
+
+**After the trial:** the first full scan is every **live** host on
+`trimble.com` (67 rows in the current export, including non-production and
+archived-org hosts), plus whatever the trial adds.
 **`trimble.com` and `www.trimble.com` are required**, and are scanned as two
-separate sites. The M0 spike uses about 10 of them. A proposed set is in the
-private analysis, and **the final spike list is being narrowed by the
-product owner**.
+separate sites in every scan set.
 
 ---
 
@@ -1017,7 +1025,7 @@ Built in milestones:
 
 | Milestone | Scope | Exit criteria |
 |---|---|---|
-| **M0 Spike (≈1 wk), local** | Playwright scan of **10 `trimble.com` hosts** (including the required `trimble.com` and `www.trimble.com`; §4.4), run **locally** as a **US sweep** and an **EU sweep over VPN**, with the OneTrust override as a cross-check, and the **egress check** verified before each sweep (§3a). Confirm the published OneTrust config fetch and the geo override. **Measure the blocked rate** with the realistic browser profile, and **measure browser-minutes, bytes and evidence size per site** (inputs to the cost model in §5.7). Run the **full current export** through import + dedup. | Evidence that scenario capture works with and without OneTrust, the CMP each spike host uses, measured per-site time and size, a dedup preview of the real list, and a list of blockers. |
+| **M0 Spike (≈1 wk), local** | Playwright scan of the **21-site trial list** (including the required `trimble.com` and `www.trimble.com`; §4.4), run **locally** as a **US sweep** and an **EU sweep over VPN**, with the OneTrust override as a cross-check, and the **egress check** verified before each sweep (§3a). Confirm the published OneTrust config fetch and the geo override. **Measure the blocked rate** with the realistic browser profile, and **measure browser-minutes, bytes and evidence size per site** (inputs to the cost model in §5.7). Run the **full current export** through import + dedup. | Evidence that scenario capture works with and without OneTrust, the CMP each spike host uses, measured per-site time and size, a dedup preview of the real list, and a list of blockers. |
 | **M1 Engine + storage (local)** | Local stack (§3a), Postgres schema, import from XLSX and CSV with dedup (path-scoped sites, `www` pairs, environment and ownership flags), jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini, the simulated scoring, and the AI Studio scaffolding** (`@google/genai`, `metadata.json`, the AI Studio entries in `.env.example`, the AI Studio comments in `vite.config.ts`). | Scanning a site produces deterministic findings stored in the DB, and all live `trimble.com` hosts scan unattended in both sweeps. |
 | **M2 Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
 | **M3 Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs, Needs attention. **Exports: site report (PDF/CSV), issue report, table CSV, stable links.** Privacy-only removal. | The privacy team can answer "which sites need help" and "which issues span sites" without help, and can send a site owner a report they understand. |
@@ -1090,7 +1098,8 @@ features (until a vendor is approved).
 | Where it runs | Locally, on a US machine; EU via VPN |
 | Site list source | The OneTrust website export |
 | Non-production / archived hosts | Scan if live |
-| Non-Trimble rows | Remove from the list |
+| Non-Trimble rows | Remove from the list (also dropped from the trial list) |
+| Trial list | 21 sites: the product owner's 19 plus `trimble.com` and `www.trimble.com` |
 | AWS setup | Unsure; deferred |
 | Starting rule set | Privacy review in Phase 2; Phase 1 uses the initial catalog |
 | Should non-OneTrust sites be on OneTrust? | Irrelevant to the assessment |
@@ -1114,39 +1123,37 @@ features (until a vendor is approved).
 
 *To start the M0 spike*
 
-1. **Spike list:** the product owner is narrowing the ~10 `trimble.com`
-   hosts (including the required `trimble.com` and `www.trimble.com`).
-2. **Is the US machine in California?** If yes, US-CA results from the US
+1. **Is the US machine in California?** If yes, US-CA results from the US
    sweep are real egress. If not, US-CA uses the OneTrust override for
    OneTrust sites and shows "not testable locally" for the others, unless
    the VPN also has a California exit.
-3. **VPN exit country:** which EU country does the VPN exit in, and can it
+2. **VPN exit country:** which EU country does the VPN exit in, and can it
    be chosen? Germany is preferred.
 
 *About the list*
 
-4. **The other sites:** the OneTrust export has 184 rows, and the design
+3. **The other sites:** the OneTrust export has 184 rows, and the design
    was sized for 500+. Where will the sites that aren't in OneTrust come
    from, and when?
 
 *Before AI features and full sweeps (M2)*
 
-5. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
+4. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
    (if any) is approved? On AWS, Amazon Bedrock is the obvious route. Model
    features stay off until this is answered. No keys exist today.
-6. **Consent-log pollution:** do the OneTrust admins mind each scan's
+5. **Consent-log pollution:** do the OneTrust admins mind each scan's
    Accept/Reject clicks being recorded as consent receipts (§5.5)?
-7. **Analytics heads-up:** who tells site/analytics teams to expect about
+6. **Analytics heads-up:** who tells site/analytics teams to expect about
     80–100 scanner pageviews per site per scan, and the marker header they
     can filter on (§5.5)?
 
 *Before AWS / hardening (later)*
 
-8. **AWS region and account setup:** unsure; needed before the AWS move.
+7. **AWS region and account setup:** unsure; needed before the AWS move.
     Is CDK or Terraform the standard?
-9. **TID or Okta?** And can the IdP send group claims for roles?
+8. **TID or Okta?** And can the IdP send group claims for roles?
 
 *Unknown for now (defaults in place)*
 
-10. **Next jurisdictions:** the design ships **EU** and **US-CA**.
-11. **EU granularity:** "EU" is any EU/EEA country the VPN exit geolocates to, with Germany preferred (`de-DE` locale).
+9. **Next jurisdictions:** the design ships **EU** and **US-CA**.
+10. **EU granularity:** "EU" is any EU/EEA country the VPN exit geolocates to, with Germany preferred (`de-DE` locale).
