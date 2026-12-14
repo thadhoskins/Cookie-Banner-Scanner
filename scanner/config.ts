@@ -1,0 +1,112 @@
+import "dotenv/config";
+import path from "node:path";
+import type { Category, Jurisdiction, PassDef } from "./types";
+
+const EU_EEA = [
+  "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE",
+  "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
+  "IS", "LI", "NO",
+];
+
+/** Rule-set version recorded on every scan (bump when checks/severities change). */
+export const RULE_SET_VERSION = "initial-2026-12";
+
+export const JURISDICTIONS: Jurisdiction[] = [
+  {
+    id: "EU",
+    name: "EU / EEA (GDPR + ePrivacy)",
+    regime: "opt-in",
+    scenarios: ["S0", "S1", "S2"],
+    geo: { country: "DE", countries: EU_EEA },
+    otGeo: { country: "DE", continent: "EU" },
+    locale: "de-DE",
+    timezoneId: "Europe/Berlin",
+    acceptLanguage: "de-DE,de;q=0.9,en;q=0.8",
+    enabled: true,
+  },
+  {
+    id: "US-CA",
+    name: "California (CCPA/CPRA)",
+    regime: "opt-out",
+    scenarios: ["S0", "S1", "S2", "S3"],
+    geo: { country: "US", state: "CA" },
+    otGeo: { country: "US", state: "CA", stateName: "California", continent: "NA" },
+    locale: "en-US",
+    timezoneId: "America/Los_Angeles",
+    acceptLanguage: "en-US,en;q=0.9",
+    enabled: true,
+  },
+  {
+    id: "US-TX",
+    name: "Texas (US baseline)",
+    // "reference" = recorded for comparison, no compliance status.
+    // Set JURISDICTION_US_TX_REGIME=opt-out to treat Texas (TDPSA) as a
+    // jurisdiction with its own status.
+    regime: process.env.JURISDICTION_US_TX_REGIME === "opt-out" ? "opt-out" : "reference",
+    scenarios: ["S0", "S1", "S2", "S3"],
+    geo: { country: "US", state: "TX" },
+    otGeo: { country: "US", state: "TX", stateName: "Texas", continent: "NA" },
+    locale: "en-US",
+    timezoneId: "America/Chicago",
+    acceptLanguage: "en-US,en;q=0.9",
+    enabled: true,
+  },
+];
+
+export const PASSES: PassDef[] = [
+  { id: "texas", label: "1. Texas pass", network: "Normal connection (Texas)", jurisdiction: "US-TX", geoMethod: "egress" },
+  { id: "california", label: "2. California pass", network: "VPN with a California exit", jurisdiction: "US-CA", geoMethod: "vpn" },
+  { id: "eu", label: "3. EU pass", network: "VPN with an EU exit (expected: Germany)", jurisdiction: "EU", geoMethod: "vpn" },
+];
+
+export function jurisdiction(id: string): Jurisdiction {
+  const j = JURISDICTIONS.find((x) => x.id === id);
+  if (!j) throw new Error(`Unknown jurisdiction ${id}`);
+  return j;
+}
+
+export function pass(id: string): PassDef {
+  const p = PASSES.find((x) => x.id === id);
+  if (!p) throw new Error(`Unknown pass "${id}". Use one of: ${PASSES.map((x) => x.id).join(", ")}`);
+  return p;
+}
+
+/** Categories that need consent before being set in opt-in regimes. */
+export const NON_ESSENTIAL: Category[] = ["analytics", "marketing", "personalization"];
+
+/** Categories that "Do not sell or share" / GPC must stop in opt-out regimes. */
+export const SALE_SHARE: Category[] = ["marketing"];
+
+function bool(v: string | undefined, d: boolean) {
+  if (v === undefined || v === "") return d;
+  return /^(1|true|yes|on)$/i.test(v);
+}
+
+export const SETTINGS = {
+  dataDir: path.resolve(process.env.DATA_DIR || "./data"),
+  browserChannel: process.env.BROWSER_CHANNEL || "chromium",
+  headful: bool(process.env.HEADFUL, false),
+  concurrency: Math.max(1, Number(process.env.SCAN_CONCURRENCY || 3)),
+  perOriginConcurrency: 1,
+  maxPages: Math.max(1, Number(process.env.MAX_PAGES || 10)),
+  maxDepth: 2,
+  settleMs: Number(process.env.SETTLE_MS || 3000),
+  navTimeoutMs: Number(process.env.NAV_TIMEOUT_MS || 45000),
+  markerHeader: bool(process.env.SCANNER_MARKER_HEADER, true),
+  markerHeaderName: "X-Trimble-Compliance-Scan",
+  egressRecheckEvery: 50,
+  crawlListMaxAgeDays: 7,
+  /** Extra Chromium args (tests use host-resolver rules). */
+  extraArgs: (process.env.CHROMIUM_EXTRA_ARGS || "").split(/\s+(?=--)/).map((s) => s.trim()).filter(Boolean),
+  /** Hosts treated as OneTrust infrastructure (tests add fixture hosts). */
+  oneTrustCdnHosts: ["cdn.cookielaw.org", "cdn-ukwest.onetrust.com", "optanon.blob.core.windows.net",
+    ...(process.env.OT_CDN_HOSTS || "").split(",").filter(Boolean)],
+  oneTrustGeoHosts: ["geolocation.onetrust.com", ...(process.env.OT_GEO_HOSTS || "").split(",").filter(Boolean)],
+  /** Egress-check services; tests point these at fixtures. */
+  egressServices: (process.env.EGRESS_SERVICES ||
+    "onetrust=https://geolocation.onetrust.com/cookieconsentpub/v1/geo/location,ipinfo=https://ipinfo.io/json")
+    .split(",").filter(Boolean).map((s) => { const i = s.indexOf("="); return { name: s.slice(0, i), url: s.slice(i + 1) }; }),
+  skipEgressCheck: bool(process.env.SKIP_EGRESS_CHECK, false),
+};
+
+export const CHROME_MAJOR_FALLBACK = "143";

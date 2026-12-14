@@ -1,6 +1,0 @@
-{
-  "name": "Cookie Consent & Privacy Scanner",
-  "description": "A professional data privacy utility that scans websites to detect cookie consent banners, analyze dropped cookies, and audit GDPR, CCPA, and ePrivacy compliance.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

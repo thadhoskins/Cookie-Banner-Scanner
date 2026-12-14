@@ -1,0 +1,70 @@
+import { chromium, type Browser, type BrowserContext } from "playwright";
+import { CHROME_MAJOR_FALLBACK, SETTINGS } from "./config";
+import type { Jurisdiction, Site } from "./types";
+
+let browserPromise: Promise<Browser> | null = null;
+let userAgent: string | null = null;
+
+/** One shared browser per process; each scenario gets its own fresh context. */
+export async function getBrowser(): Promise<Browser> {
+  if (!browserPromise) {
+    const channel = SETTINGS.browserChannel === "bundled" ? undefined : SETTINGS.browserChannel;
+    browserPromise = chromium.launch({
+      channel,
+      headless: !SETTINGS.headful,
+      args: ["--disable-blink-features=AutomationControlled", ...SETTINGS.extraArgs],
+    }).catch((e) => { browserPromise = null; throw e; });
+  }
+  return browserPromise;
+}
+
+export async function closeBrowser() {
+  if (browserPromise) {
+    const b = await browserPromise.catch(() => null);
+    browserPromise = null;
+    await b?.close().catch(() => undefined);
+  }
+}
+
+/** A normal desktop Chrome user agent (no "HeadlessChrome"). */
+async function realisticUserAgent(browser: Browser): Promise<string> {
+  if (userAgent) return userAgent;
+  const major = browser.version().split(".")[0] || CHROME_MAJOR_FALLBACK;
+  const platform = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7"
+    : process.platform === "win32" ? "Windows NT 10.0; Win64; x64" : "X11; Linux x86_64";
+  userAgent = `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  return userAgent;
+}
+
+export interface ContextOptions { gpc?: boolean }
+
+export async function newScanContext(site: Site, j: Jurisdiction, opts: ContextOptions = {}): Promise<BrowserContext> {
+  const browser = await getBrowser();
+  const ctx = await browser.newContext({
+    userAgent: await realisticUserAgent(browser),
+    viewport: { width: 1366, height: 900 },
+    locale: j.locale,
+    timezoneId: j.timezoneId,
+    ignoreHTTPSErrors: false,
+    extraHTTPHeaders: {
+      "Accept-Language": j.acceptLanguage,
+      ...(opts.gpc ? { "Sec-GPC": "1" } : {}),
+    },
+  });
+  ctx.setDefaultNavigationTimeout(SETTINGS.navTimeoutMs);
+  ctx.setDefaultTimeout(10_000);
+  await ctx.addInitScript(({ gpc }) => {
+    try { Object.defineProperty(Navigator.prototype, "webdriver", { get: () => undefined, configurable: true }); } catch { /* ignore */ }
+    if (gpc) {
+      try { Object.defineProperty(Navigator.prototype, "globalPrivacyControl", { get: () => true, configurable: true }); } catch { /* ignore */ }
+    }
+  }, { gpc: !!opts.gpc });
+  if (SETTINGS.markerHeader) {
+    // Only on the site's own host, so third parties never see it (and no CORS preflights).
+    const host = site.host;
+    await ctx.route((url) => url.host === host, (route) =>
+      route.continue({ headers: { ...route.request().headers(), [SETTINGS.markerHeaderName.toLowerCase()]: "1" } }),
+    );
+  }
+  return ctx;
+}

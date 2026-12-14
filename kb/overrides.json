@@ -1,0 +1,26 @@
+{
+  "_comment": "Entries here take precedence over the Open Cookie Database. Owned by the Privacy team. 'w': true = name prefix match.",
+  "cookies": [
+    { "n": "OptanonConsent", "c": "necessary", "p": "OneTrust", "why": "Stores the visitor's consent choice" },
+    { "n": "OptanonAlertBoxClosed", "c": "necessary", "p": "OneTrust", "why": "Stores the visitor's consent choice" },
+    { "n": "eupubconsent-v2", "c": "necessary", "p": "OneTrust (IAB TCF)", "why": "TCF consent string" },
+    { "n": "euconsent-v2", "c": "necessary", "p": "IAB TCF", "why": "TCF consent string" },
+    { "n": "usprivacy", "c": "necessary", "p": "IAB CCPA", "why": "US privacy string" },
+    { "n": "CookieConsent", "c": "necessary", "p": "Cookiebot", "why": "Stores the visitor's consent choice" },
+    { "n": "CookieConsentBulkTicket", "c": "necessary", "p": "Cookiebot", "why": "Stores the visitor's consent choice" },
+    { "n": "uc_settings", "c": "necessary", "p": "Usercentrics", "why": "Stores the visitor's consent choice" },
+    { "n": "uc_user_interaction", "c": "necessary", "p": "Usercentrics", "why": "Stores the visitor's consent choice" },
+    { "n": "notice_behavior", "c": "necessary", "p": "TrustArc", "why": "Consent banner behaviour" },
+    { "n": "notice_gdpr_prefs", "c": "necessary", "p": "TrustArc", "why": "Stores the visitor's consent choice" },
+    { "n": "notice_preferences", "c": "necessary", "p": "TrustArc", "why": "Stores the visitor's consent choice" },
+    { "n": "cmapi_cookie_privacy", "c": "necessary", "p": "TrustArc", "why": "Stores the visitor's consent choice" },
+    { "n": "cmapi_gtm_bl", "c": "necessary", "p": "TrustArc", "why": "Stores the visitor's consent choice" },
+    { "n": "TAconsentID", "c": "necessary", "p": "TrustArc", "why": "Stores the visitor's consent choice" },
+    { "n": "didomi_token", "c": "necessary", "p": "Didomi", "why": "Stores the visitor's consent choice" },
+    { "n": "osano_consentmanager", "c": "necessary", "p": "Osano", "why": "Stores the visitor's consent choice" },
+    { "n": "osano_consentmanager_uuid", "c": "necessary", "p": "Osano", "why": "Stores the visitor's consent choice" },
+    { "n": "cookieyes-consent", "c": "necessary", "p": "CookieYes", "why": "Stores the visitor's consent choice" },
+    { "n": "_hjSessionUser_", "w": true, "c": "analytics", "p": "Hotjar", "why": "Hotjar user id; analytics in practice" },
+    { "n": "_hjSession_", "w": true, "c": "analytics", "p": "Hotjar", "why": "Hotjar session; analytics in practice" }
+  ]
+}

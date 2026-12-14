@@ -1,0 +1,254 @@
+import { NON_ESSENTIAL, SALE_SHARE } from "./config";
+import { categoryForOneTrustGroup } from "./kb";
+import type { Category, Finding, Jurisdiction, ObservedCookie, ObservedRequest, ScenarioId, ScenarioResult, Severity, SiteScan, SiteStatus } from "./types";
+
+/** Check catalogue: id → title + default severity. The dashboard reads titles from here. */
+export const CHECKS: Record<string, { title: string; severity: Severity; help: string }> = {
+  BANNER_MISSING: { title: "No consent banner", severity: "high", help: "Non-essential cookies or trackers were seen, but no consent banner was shown." },
+  PRECONSENT_NONESSENTIAL_COOKIE: { title: "Non-essential cookie before consent", severity: "high", help: "Cookie set before the visitor made any choice." },
+  PRECONSENT_TRACKER_REQUEST: { title: "Tracker request before consent", severity: "high", help: "A tracking service was contacted before the visitor made any choice." },
+  CONSENT_MODE_DEFAULT_GRANTED: { title: "Google Consent Mode granted by default", severity: "high", help: "Google requests sent before consent say storage is granted (gcs not G100)." },
+  NO_REJECT_FIRST_LAYER: { title: "No reject button on the banner", severity: "medium", help: "Rejecting needs a second layer (settings), while accepting takes one click." },
+  REJECT_PATH_UNKNOWN: { title: "Could not find a way to reject", severity: "medium", help: "The scanner found no reject or opt-out control. Check by hand; add a reject selector for the site if needed." },
+  COOKIE_AFTER_REJECT: { title: "Cookie set after reject / opt-out", severity: "high", help: "A cookie that needs consent was set or refreshed after the visitor rejected." },
+  TRACKER_AFTER_REJECT: { title: "Tracker request after reject / opt-out", severity: "high", help: "A tracking service was contacted after the visitor rejected." },
+  REJECT_NOT_PERSISTED: { title: "Reject choice not remembered", severity: "medium", help: "The banner came back after reloading the page." },
+  GPC_NOT_HONORED: { title: "Global Privacy Control not honored", severity: "high", help: "With the GPC signal on, sale/share cookies or trackers still ran." },
+  DNSS_LINK_MISSING: { title: "No “Do Not Sell or Share” link", severity: "high", help: "The site uses sale/share (advertising) tracking but has no opt-out link." },
+  PRIVACY_POLICY_LINK_MISSING: { title: "No privacy policy link", severity: "low", help: "No privacy policy link was found on the start page." },
+  EXCESSIVE_COOKIE_LIFETIME: { title: "Consent cookie lifetime over 13 months", severity: "low", help: "A non-essential cookie lasts more than 395 days." },
+  GEO_RULE_MISMATCH: { title: "Wrong OneTrust geolocation rule", severity: "high", help: "OneTrust served a rule whose type does not fit this jurisdiction." },
+  ONETRUST_GROUP_NOT_ENFORCED: { title: "Cookie not blocked by its OneTrust category", severity: "medium", help: "OneTrust lists the cookie in a category that was off, but the cookie was set anyway." },
+  MISCATEGORIZED_COOKIE: { title: "Cookie possibly in the wrong OneTrust category", severity: "medium", help: "OneTrust's category is less strict than the cookie knowledge base suggests." },
+  COOKIE_NOT_IN_ONETRUST: { title: "Cookie missing from OneTrust", severity: "low", help: "The cookie is not in OneTrust's cookie list, so OneTrust cannot categorise or block it." },
+  UNCLASSIFIED_COOKIE: { title: "Unclassified cookie", severity: "low", help: "Not in the cookie knowledge base or in OneTrust. Privacy team to classify." },
+  GEO_METHOD_DISAGREE: { title: "Real location and OneTrust override disagree", severity: "low", help: "The OneTrust rule served on real egress differs from the one served with the geolocation override." },
+  REDIRECTS_OFF_SITE: { title: "Redirects to another host", severity: "info", help: "The start URL redirects to a different host, so only the start page was scanned." },
+  SCAN_BLOCKED: { title: "Scan blocked", severity: "info", help: "Bot protection or an error page stopped the scan. Admins: consider allowlisting the scanner." },
+  SCAN_ERROR: { title: "Scan error", severity: "info", help: "Part of the scan failed." },
+  SITE_NOT_LIVE: { title: "Site not live", severity: "info", help: "The site did not resolve, or showed a not-found or parked page." },
+};
+
+const SEV_ORDER: Severity[] = ["critical", "high", "medium", "low", "info"];
+
+/** Effective category: OneTrust's category when the site's OneTrust lists the cookie, else the knowledge base. */
+export function effectiveCategory(c: ObservedCookie, groupNames?: Record<string, string>): Category {
+  if (c.otCategory) {
+    const cat = categoryForOneTrustGroup(c.otCategory, groupNames?.[c.otCategory]);
+    if (cat !== "unknown") {
+      // Never let a less strict OneTrust category hide a known tracker cookie.
+      if (cat === "necessary" || cat === "functional") return NON_ESSENTIAL.includes(c.kbCategory) ? c.kbCategory : cat;
+      return cat;
+    }
+  }
+  return c.kbCategory;
+}
+
+function denied(r: ObservedRequest): boolean {
+  return r.consentMode?.gcs === "G100";
+}
+
+function sevFor(cat: Category, high: Severity = "high"): Severity {
+  return cat === "marketing" ? high : "medium";
+}
+
+export interface CheckInput {
+  jurisdiction: Jurisdiction;
+  scenarios: Partial<Record<ScenarioId, ScenarioResult>>;
+  overrideRuleId?: string;
+  redirectedTo?: string;
+}
+
+export function runChecks(input: CheckInput): Finding[] {
+  const { jurisdiction: j, scenarios: S } = input;
+  const out: Finding[] = [];
+  const add = (checkId: string, subject: string, message: string, evidence: Record<string, unknown>, scenario?: ScenarioId, severity?: Severity) => {
+    out.push({ checkId, severity: severity ?? CHECKS[checkId].severity, subject, scenario, message, evidence, source: "rule" });
+  };
+  const s0 = S.S0, s1 = S.S1, s2 = S.S2, s3 = S.S3;
+  if (!s0) return out;
+  const ot = s0.cmp.onetrust ?? s1?.cmp.onetrust ?? s2?.cmp.onetrust;
+  const groupNames = ot?.groupNames;
+  const optIn = j.regime === "opt-in";
+  const scope: Category[] = optIn ? NON_ESSENTIAL : SALE_SHARE;
+  const cat = (c: ObservedCookie) => effectiveCategory(c, groupNames);
+
+  if (input.redirectedTo) add("REDIRECTS_OFF_SITE", "-", `Start page redirects to ${input.redirectedTo}.`, { finalUrl: input.redirectedTo });
+
+  const allCookies = [s0, s2, s3, s1].filter(Boolean).flatMap((s) => s!.cookies);
+  const trackerReqs = (s?: ScenarioResult) => (s?.requests ?? []).filter((r) => r.tracker && !r.loader && scope.includes(r.tracker.category));
+  const scopeCookies = (s?: ScenarioResult) => (s?.cookies ?? []).filter((c) => scope.includes(cat(c)));
+  const anyInScope = allCookies.some((c) => scope.includes(cat(c))) || [s0, s2].some((s) => trackerReqs(s).length > 0);
+
+  const byName = <T extends { name: string }>(list: T[]) => {
+    const m = new Map<string, T[]>();
+    for (const x of list) m.set(x.name, [...(m.get(x.name) || []), x]);
+    return m;
+  };
+  const byVendor = (list: ObservedRequest[]) => {
+    const m = new Map<string, ObservedRequest[]>();
+    for (const r of list) m.set(r.tracker!.vendor, [...(m.get(r.tracker!.vendor) || []), r]);
+    return m;
+  };
+  const cookieEv = (list: ObservedCookie[]) => ({
+    domains: [...new Set(list.map((c) => c.domain))], category: cat(list[0]), kbCategory: list[0].kbCategory,
+    kbPlatform: list[0].kbPlatform, otGroup: list[0].otCategory, firstSeenPage: list[0].firstSeenPage, expiresDays: list[0].expiresDays,
+  });
+  const reqEv = (list: ObservedRequest[]) => ({
+    category: list[0].tracker!.category, hosts: [...new Set(list.map((r) => r.host))], urls: list.slice(0, 5).map((r) => r.url),
+    pages: [...new Set(list.map((r) => r.page))].slice(0, 5), consentMode: list.find((r) => r.consentMode)?.consentMode,
+  });
+
+  // --- Before any choice (S0)
+  if (optIn) {
+    if (!s0.cmp.bannerShown && anyInScope) {
+      add("BANNER_MISSING", "-", "No consent banner was shown, but cookies or trackers that need consent were found.", { cmp: s0.cmp.vendor }, "S0");
+    }
+    for (const [name, list] of byName(scopeCookies(s0))) {
+      add("PRECONSENT_NONESSENTIAL_COOKIE", name, `${name} (${cat(list[0])}) was set before any choice.`, cookieEv(list), "S0", sevFor(cat(list[0])));
+    }
+    for (const [vendor, list] of byVendor(trackerReqs(s0))) {
+      const cookieless = list.every(denied);
+      add("PRECONSENT_TRACKER_REQUEST", vendor,
+        cookieless ? `${vendor} was contacted before any choice, with Consent Mode denied (cookieless ping).` : `${vendor} was contacted before any choice.`,
+        reqEv(list), "S0", cookieless ? "low" : sevFor(list[0].tracker!.category));
+    }
+    const granted = s0.requests.filter((r) => r.consentMode?.gcs && /^G1[01]{2}$/.test(r.consentMode.gcs) && r.consentMode.gcs !== "G100");
+    if (granted.length) {
+      add("CONSENT_MODE_DEFAULT_GRANTED", "Google", `Google requests before consent had gcs=${granted[0].consentMode!.gcs}.`,
+        { gcs: [...new Set(granted.map((r) => r.consentMode!.gcs))], urls: granted.slice(0, 5).map((r) => r.url) }, "S0");
+    }
+  }
+
+  // --- Reject / opt-out path (S1)
+  if (s1 && !s1.blocked) {
+    const cmp = s1.cmp;
+    const hasDnss = s0.links.dnss.length > 0;
+    if (cmp.bannerShown || optIn) {
+      if (cmp.bannerShown && !cmp.rejectFound) {
+        add("REJECT_PATH_UNKNOWN", "-", "A banner was shown but the scanner found no reject control.", { cmp: cmp.vendor, clickResult: cmp.clickResult }, "S1");
+      } else if (cmp.bannerShown && cmp.rejectFound && cmp.rejectMethod?.startsWith("preference-center") && optIn) {
+        add("NO_REJECT_FIRST_LAYER", "-", "Reject is only available in the settings layer.", { method: cmp.rejectMethod }, "S1");
+      }
+    }
+    if (!optIn && !cmp.rejectFound && !hasDnss && anyInScope) {
+      add("DNSS_LINK_MISSING", "-", "Advertising (sale/share) tracking was found, but no “Do Not Sell or Share” link or opt-out control.", { links: s0.links }, "S0");
+    }
+    if (cmp.clicked === "reject") {
+      for (const [name, list] of byName(scopeCookies(s1).filter((c) => c.setAfterAction))) {
+        add("COOKIE_AFTER_REJECT", name, `${name} (${cat(list[0])}) was set after ${optIn ? "reject" : "opt-out"}.`, cookieEv(list), "S1", "high");
+      }
+      for (const [vendor, list] of byVendor(trackerReqs(s1).filter((r) => r.afterAction && !denied(r)))) {
+        add("TRACKER_AFTER_REJECT", vendor, `${vendor} was contacted after ${optIn ? "reject" : "opt-out"}.`, reqEv(list), "S1", "high");
+      }
+      if (cmp.bannerReappearedAfterReload) {
+        add("REJECT_NOT_PERSISTED", "-", "The banner came back after reject and reload.", { method: cmp.rejectMethod }, "S1");
+      }
+    }
+  }
+
+  // --- GPC (S3), opt-out regimes
+  if (!optIn && s3 && !s3.blocked) {
+    const ck = scopeCookies(s3);
+    const rq = trackerReqs(s3).filter((r) => !denied(r));
+    if (ck.length || rq.length) {
+      add("GPC_NOT_HONORED", "-", `With GPC on: ${ck.length} sale/share cookie(s), ${byVendor(rq).size} advertising vendor(s).`,
+        { cookies: [...new Set(ck.map((c) => c.name))], vendors: [...byVendor(rq).keys()], activeGroups: s3.cmp.onetrust?.activeGroups }, "S3");
+    } else if (ot && ot.gpcEnabledInRule === false && anyInScope) {
+      add("GPC_NOT_HONORED", "OneTrust rule", "The OneTrust rule served here has GPC turned off.", { ruleId: ot.ruleId, ruleName: ot.ruleName }, "S3", "medium");
+    }
+  }
+
+  // --- Cookie lifetime (EU)
+  if (optIn) {
+    const long = [s2, s0].filter(Boolean).flatMap((s) => s!.cookies).filter((c) => NON_ESSENTIAL.includes(cat(c)) && (c.expiresDays ?? 0) > 395);
+    for (const [name, list] of byName(long)) {
+      add("EXCESSIVE_COOKIE_LIFETIME", name, `${name} lasts ${list[0].expiresDays} days.`, cookieEv(list), list[0] && s2?.cookies.includes(list[0]) ? "S2" : "S0");
+    }
+  }
+
+  if (s0.links.privacy.length === 0) add("PRIVACY_POLICY_LINK_MISSING", "-", "No privacy policy link on the start page.", {}, "S0");
+
+  // --- OneTrust configuration checks
+  if (ot) {
+    if (ot.ruleType) {
+      const t = ot.ruleType.toUpperCase();
+      const okEU = /GDPR|IAB|TCF|OPT.?IN|EU/.test(t);
+      const okUS = /CCPA|CPRA|US|GPP|OPT.?OUT|GDPR|IAB|TCF|OPT.?IN/.test(t);
+      const mismatch = optIn ? !okEU : j.regime === "opt-out" ? !okUS : false;
+      if (mismatch) add("GEO_RULE_MISMATCH", ot.ruleName || ot.ruleId || "-", `OneTrust served rule “${ot.ruleName ?? ot.ruleId}” (type ${ot.ruleType}) for ${j.id}.`,
+        { ruleId: ot.ruleId, ruleName: ot.ruleName, ruleType: ot.ruleType, geo: ot.geoResponse }, "S0");
+    }
+    if (input.overrideRuleId && ot.ruleId && input.overrideRuleId.toLowerCase() !== ot.ruleId.toLowerCase()) {
+      add("GEO_METHOD_DISAGREE", "-", `Real location got rule ${ot.ruleId}; the geolocation override got ${input.overrideRuleId}.`,
+        { realRule: ot.ruleId, overrideRule: input.overrideRuleId }, "S0");
+    }
+    const flagged = new Set(out.filter((f) => ["PRECONSENT_NONESSENTIAL_COOKIE", "COOKIE_AFTER_REJECT"].includes(f.checkId)).map((f) => `${f.scenario}|${f.subject}`));
+    for (const s of [s0, s1]) {
+      if (!s || s.blocked) continue;
+      const active = s.scenario === "S1" ? activeFromConsent(s) : s.cmp.onetrust?.activeGroups;
+      if (!active?.length) continue;
+      const list = s.cookies.filter((c) => c.otCategory && !active.includes(c.otCategory) && (s.scenario === "S0" || c.setAfterAction));
+      for (const [name, l] of byName(list)) {
+        if (flagged.has(`${s.scenario}|${name}`)) continue;
+        add("ONETRUST_GROUP_NOT_ENFORCED", name, `${name} is in OneTrust group ${l[0].otCategory} (${groupNames?.[l[0].otCategory!] ?? "?"}), which was off, but it was set.`,
+          { ...cookieEv(l), activeGroups: active }, s.scenario);
+      }
+    }
+    if (ot.cookieGroups && Object.keys(ot.cookieGroups).length) {
+      const seen = byName(allCookies);
+      for (const [name, list] of seen) {
+        const c = list[0];
+        if (!c.otCategory) {
+          if (c.kbCategory === "necessary") continue;
+          add("COOKIE_NOT_IN_ONETRUST", name, `${name} is not in OneTrust's cookie list.`, cookieEv(list), undefined,
+            NON_ESSENTIAL.includes(c.kbCategory) ? "medium" : "low");
+          continue;
+        }
+        const otCat = categoryForOneTrustGroup(c.otCategory, groupNames?.[c.otCategory]);
+        const rank = (x: Category) => ({ necessary: 0, functional: 1, unknown: 1, analytics: 2, personalization: 2, marketing: 3 }[x]);
+        if (c.kbCategory !== "unknown" && rank(otCat) < rank(c.kbCategory) && NON_ESSENTIAL.includes(c.kbCategory)) {
+          add("MISCATEGORIZED_COOKIE", name, `${name} is in OneTrust “${groupNames?.[c.otCategory] ?? c.otCategory}” but the knowledge base says ${c.kbCategory}${c.kbPlatform ? ` (${c.kbPlatform})` : ""}.`,
+            cookieEv(list));
+        }
+      }
+    }
+  }
+  for (const [name, list] of byName(allCookies)) {
+    if (cat(list[0]) === "unknown" && !list[0].otCategory) {
+      if (ot?.cookieGroups && Object.keys(ot.cookieGroups).length) continue; // already reported as COOKIE_NOT_IN_ONETRUST
+      add("UNCLASSIFIED_COOKIE", name, `${name} is not in the knowledge base.`, cookieEv(list));
+    }
+  }
+
+  return dedupe(out);
+}
+
+function activeFromConsent(s: ScenarioResult): string[] | undefined {
+  const g = s.cmp.onetrust?.consentGroups;
+  if (g) return Object.entries(g).filter(([, v]) => v === "1").map(([k]) => k);
+  return s.cmp.onetrust?.activeGroups;
+}
+
+function dedupe(list: Finding[]): Finding[] {
+  const m = new Map<string, Finding>();
+  for (const f of list) {
+    const k = `${f.checkId}|${f.subject}|${f.scenario ?? ""}`;
+    const prev = m.get(k);
+    if (!prev || SEV_ORDER.indexOf(f.severity) < SEV_ORDER.indexOf(prev.severity)) m.set(k, f);
+  }
+  return [...m.values()].sort((a, b) => SEV_ORDER.indexOf(a.severity) - SEV_ORDER.indexOf(b.severity) || a.checkId.localeCompare(b.checkId) || a.subject.localeCompare(b.subject));
+}
+
+/** Status for one site × jurisdiction. */
+export function statusFor(scan: Pick<SiteScan, "live" | "findings" | "scenarios" | "error">, j: Jurisdiction): SiteStatus {
+  if (!scan.live.live) return "not-live";
+  const s0 = scan.scenarios.find((s) => s.scenario === "S0");
+  if (!s0 || s0.blocked) return "not-testable";
+  if (j.regime === "reference") return "reference";
+  if (scan.error && scan.scenarios.length < j.scenarios.length) return "unknown";
+  const sev = new Set(scan.findings.map((f) => f.severity));
+  if (sev.has("critical") || sev.has("high")) return "non-compliant";
+  if (sev.has("medium")) return "at-risk";
+  return "compliant";
+}

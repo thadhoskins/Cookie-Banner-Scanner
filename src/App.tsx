@@ -1,1387 +1,739 @@
-import React, { useState, useEffect } from "react";
-import { 
-  Shield, 
-  Search, 
-  AlertTriangle, 
-  CheckCircle, 
-  XCircle, 
-  ExternalLink, 
-  Clock, 
-  Filter, 
-  HelpCircle, 
-  RotateCcw, 
-  FileText, 
-  Lock, 
-  Eye, 
-  Database,
-  Terminal,
-  Activity,
-  AlertCircle,
-  Building,
-  Check,
-  Flame,
-  ArrowRight,
-  ChevronDown,
-  ChevronUp,
-  Trash2,
-  Share2
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Download, ExternalLink, Globe, HelpCircle,
+  Play, RefreshCw, Square, Upload, XCircle,
 } from "lucide-react";
 
-interface CookieItem {
-  name: string;
-  value: string;
-  domain: string;
-  path: string;
-  expiry: string;
-  secure: boolean;
-  httpOnly: boolean;
-  sameSite: string;
-  classification: "strictly_necessary" | "performance" | "functional" | "targeting" | "unknown";
-  purpose: string;
-  source: "http_header" | "predicted_script";
+// ------------------------------------------------------------------ types (mirror scanner/types.ts)
+
+type Status = "compliant" | "at-risk" | "non-compliant" | "unknown" | "not-live" | "not-testable" | "reference";
+type Severity = "critical" | "high" | "medium" | "low" | "info";
+interface Site { id: string; url: string; host: string; name: string; businessUnit: string; ownerNames: string[]; environment: string; archivedOrg: boolean; trimbleOwned: boolean; pairedWith?: string; excludePaths: string[] }
+interface Summary { status: Status; counts: Partial<Record<Severity, number>>; runId: string; passId: string; finishedAt: string; cmpVendor: string; pages: number; liveReason?: string; blocked?: string }
+interface Jurisdiction { id: string; name: string; regime: string; scenarios: string[] }
+interface Pass { id: string; label: string; network: string; jurisdiction: string }
+interface Meta { jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string }>; ruleSetVersion: string; settings: { maxPages: number; concurrency: number }; activeRun: string | null; kb: Record<string, number> }
+interface FlatFinding { siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string }
+interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string }
+interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
+interface Req { url: string; host: string; party: string; tracker?: { vendor: string; category: string }; loader?: boolean; afterAction?: boolean; consentMode?: { gcs?: string }; page: string }
+interface Scenario { scenario: string; pages: string[]; pageErrors: { url: string; error: string }[]; cookies: Cookie[]; requests: Req[]; cmp: any; links: { dnss: string[]; privacy: string[] }; screenshots: string[]; blocked?: { kind: string; detail: string }; durationMs: number }
+interface SiteScan { runId: string; siteId: string; siteUrl: string; jurisdiction: string; passId: string; geoMethod: string; egress?: any; live: { live: boolean; reason?: string; finalUrl?: string; status?: number }; scenarios: Scenario[]; findings: Finding[]; status: Status; cmpVendor: string; startedAt: string; finishedAt: string; error?: string; overrideCheck?: { ruleId?: string }; ruleSetVersion: string }
+interface Run { id: string; passId: string; jurisdiction: string; startedAt: string; finishedAt?: string; state: string; pauseReason?: string; siteIds: string[]; completed: string[]; failed: string[]; progress: { siteId: string; step: string }[]; log?: string[]; logTail?: string[]; egress?: any }
+
+// ------------------------------------------------------------------ helpers
+
+async function api<T>(url: string, init?: RequestInit): Promise<T> {
+  const r = await fetch(url, init);
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+  return body as T;
 }
 
-interface ScriptItem {
-  name: string;
-  type: string;
-  description: string;
+function useLoad<T>(url: string | null, deps: unknown[] = []) {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (!url) return;
+    let live = true;
+    api<T>(url).then((d) => { if (live) { setData(d); setError(null); } }).catch((e) => live && setError(String(e.message)));
+    return () => { live = false; };
+  }, [url, n, ...deps]);
+  return { data, error, reload: useCallback(() => setN((x) => x + 1), []) };
 }
 
-interface RecommendationItem {
-  category: string;
-  severity: "critical" | "warning" | "info";
-  issue: string;
-  fix: string;
+function useHashRoute(): [string[], (to: string) => void] {
+  const parse = () => (window.location.hash.replace(/^#\/?/, "") || "overview").split("/").map(decodeURIComponent);
+  const [route, setRoute] = useState(parse);
+  useEffect(() => {
+    const f = () => setRoute(parse());
+    window.addEventListener("hashchange", f);
+    return () => window.removeEventListener("hashchange", f);
+  }, []);
+  return [route, (to) => { window.location.hash = "/" + to; }];
 }
 
-interface CookieDelta {
-  name: string;
-  type: "added" | "removed" | "changed";
-  details: string;
-}
+const fmtDate = (s?: string) => (s ? new Date(s).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "—");
 
-interface ComparisonResult {
-  previousScanTime: string | null;
-  hasChanges: boolean;
-  bannerChanged: boolean;
-  bannerDetails: string | null;
-  gdprScoreChanged: boolean;
-  gdprScoreDetails: string | null;
-  cookieChanges: CookieDelta[];
-}
-
-interface ScanResult {
-  url: string;
-  domain: string;
-  scannedAt: string;
-  statusCode: number;
-  bannerDetected?: boolean;
-  bannerType?: string;
-  bannerDetails?: {
-    title: string;
-    description: string;
-    hasAcceptAll: boolean;
-    hasRejectAll: boolean;
-    hasPreferenceCenter: boolean;
-  };
-  cookies?: CookieItem[];
-  complianceScores?: {
-    gdpr: number;
-    ccpa: number;
-    eprivacy: number;
-    overallRating: string;
-  };
-  complianceChecklist?: {
-    explicitConsentBeforeCookies: boolean;
-    clearCookiePolicyLink: boolean;
-    granularConsentOptions: boolean;
-    easyToWithdrawConsent: boolean;
-    noPreCheckedBoxes: boolean;
-  };
-  scriptsFound?: ScriptItem[];
-  securityHeaders?: {
-    csp: boolean;
-    hsts: boolean;
-    xContentTypeOptions: boolean;
-    referrerPolicy: boolean;
-  };
-  recommendations?: RecommendationItem[];
-  privacyComplianceStatement?: string;
-  comparison?: any;
-  regions?: {
-    US: ScanResult;
-    EU: ScanResult;
-    CA: ScanResult;
-  };
-}
-
-// Default fallback data for instant preview state
-const TRIMBLE_DEFAULT_DATA: ScanResult = {
-  url: "https://www.trimble.com",
-  domain: "www.trimble.com",
-  scannedAt: new Date().toISOString(),
-  statusCode: 200,
-  bannerDetected: true,
-  bannerType: "OneTrust",
-  bannerDetails: {
-    title: "Your Privacy, Your Choice",
-    description: "Trimble uses cookies and similar technologies to optimize your experience, analyze website traffic, and deliver personalized advertisements. Click 'Accept All' to consent to these uses, or adjust your choices via the Cookie Settings page.",
-    hasAcceptAll: true,
-    hasRejectAll: true,
-    hasPreferenceCenter: true
-  },
-  cookies: [
-    {
-      name: "OptanonConsent",
-      value: "isIABGlobal=false&dat...",
-      domain: ".trimble.com",
-      path: "/",
-      expiry: "1 Year",
-      secure: true,
-      httpOnly: false,
-      sameSite: "Lax",
-      classification: "strictly_necessary",
-      purpose: "Stores the user's cookie consent choices and categories enabled for OneTrust CMP.",
-      source: "predicted_script"
-    },
-    {
-      name: "OptanonAlertBoxClosed",
-      value: "2026-07-28T08:00:00.000Z",
-      domain: ".trimble.com",
-      path: "/",
-      expiry: "1 Year",
-      secure: true,
-      httpOnly: false,
-      sameSite: "Lax",
-      classification: "strictly_necessary",
-      purpose: "Saves consent acknowledgment to prevent the cookie banner from showing on subsequent page loads.",
-      source: "predicted_script"
-    },
-    {
-      name: "_ga",
-      value: "GA1.1.482015938.1751...",
-      domain: ".trimble.com",
-      path: "/",
-      expiry: "2 Years",
-      secure: false,
-      httpOnly: false,
-      sameSite: "Lax",
-      classification: "performance",
-      purpose: "Used by Google Analytics to distinguish users and compile aggregate web stats.",
-      source: "predicted_script"
-    },
-    {
-      name: "_gid",
-      value: "GA1.1.189502845.1751...",
-      domain: ".trimble.com",
-      path: "/",
-      expiry: "24 Hours",
-      secure: false,
-      httpOnly: false,
-      sameSite: "Lax",
-      classification: "performance",
-      purpose: "Used by Google Analytics to group user sessions together.",
-      source: "predicted_script"
-    },
-    {
-      name: "_fbp",
-      value: "fb.1.175177692138.48...",
-      domain: ".trimble.com",
-      path: "/",
-      expiry: "3 Months",
-      secure: true,
-      httpOnly: false,
-      sameSite: "Lax",
-      classification: "targeting",
-      purpose: "Used by Meta Pixel to deliver advertising products, measure conversion, and build remarketing profiles.",
-      source: "predicted_script"
-    },
-    {
-      name: "hubspotutk",
-      value: "3b1859c2e0cf2730a0a8...",
-      domain: ".trimble.com",
-      path: "/",
-      expiry: "6 Months",
-      secure: true,
-      httpOnly: false,
-      sameSite: "Lax",
-      classification: "targeting",
-      purpose: "Set by HubSpot marketing systems to track visitors during their sessions and link to lead forms.",
-      source: "predicted_script"
-    }
-  ],
-  complianceScores: {
-    gdpr: 85,
-    ccpa: 95,
-    eprivacy: 80,
-    overallRating: "B"
-  },
-  complianceChecklist: {
-    explicitConsentBeforeCookies: false,
-    clearCookiePolicyLink: true,
-    granularConsentOptions: true,
-    easyToWithdrawConsent: true,
-    noPreCheckedBoxes: true
-  },
-  scriptsFound: [
-    {
-      name: "OneTrust Consent Management",
-      type: "consent",
-      description: "Serves as the Cookie Consent Banner. Coordinates consent states across other marketing and analytics scripts."
-    },
-    {
-      name: "Google Tag Manager",
-      type: "essential",
-      description: "Loads containers containing analytics and conversion pixel integrations."
-    },
-    {
-      name: "Google Analytics (gtag.js)",
-      type: "analytics",
-      description: "Registers traffic analytics, visitor click paths, and session statistics."
-    },
-    {
-      name: "Meta Pixel",
-      type: "marketing",
-      description: "Allows retargeting campaigns on Facebook and Instagram and tracks marketing conversion."
-    },
-    {
-      name: "HubSpot Analytics",
-      type: "marketing",
-      description: "Maps user behavior with lead lists and triggers inbound newsletter integrations."
-    }
-  ],
-  securityHeaders: {
-    csp: false,
-    hsts: true,
-    xContentTypeOptions: true,
-    referrerPolicy: true
-  },
-  recommendations: [
-    {
-      category: "Consent Mechanics",
-      severity: "warning",
-      issue: "Certain tracking scripts (e.g. Google Analytics) drop tracking parameters prior to user consent interaction.",
-      fix: "Update Google Tag Manager triggers to use 'OneTrust Active Groups' instead of the standard 'All Pages' trigger. This ensures cookies are only dropped after explicit opt-in."
-    },
-    {
-      category: "Transparency",
-      severity: "info",
-      issue: "The cookie notice lacks an instant 'Reject All' button directly on the primary layer in specific jurisdictions.",
-      fix: "Configure OneTrust Template settings to display 'Reject All' with equivalent weight and style directly alongside 'Accept All' for visitors located in the European Economic Area (EEA)."
-    },
-    {
-      category: "Security",
-      severity: "warning",
-      issue: "The server does not publish a Content-Security-Policy (CSP) header.",
-      fix: "Publish a Content-Security-Policy HTTP header restricting script execution only to authorized hostnames, minimizing the risk of Cross-Site Scripting (XSS) and data exfiltration."
-    }
-  ],
-  privacyComplianceStatement: "Trimble.com maintains robust technical frameworks for data privacy. It relies on OneTrust's Consent Management Platform (CMP), enabling granular privacy preference toggles, cookies classification, and CCPA opt-out flows. For complete safety, users can easily revoke consent via the persistent floating widget."
+// Status palette: good / warning / critical; non-compliance states are neutral. Always icon + label.
+const STATUS: Record<Status, { label: string; cls: string; dot: string; Icon: typeof CheckCircle2 }> = {
+  "compliant": { label: "Compliant", cls: "bg-[#0aac23]/10 text-[#006c10] ring-[#0aac23]/30", dot: "#0aac23", Icon: CheckCircle2 },
+  "at-risk": { label: "At risk", cls: "bg-[#fbb315]/15 text-[#7a5200] ring-[#fbb315]/50", dot: "#fbb315", Icon: AlertTriangle },
+  "non-compliant": { label: "Non-compliant", cls: "bg-[#dc3c3d]/10 text-[#a12324] ring-[#dc3c3d]/30", dot: "#dc3c3d", Icon: XCircle },
+  "not-testable": { label: "Not testable", cls: "bg-zinc-100 text-zinc-700 ring-zinc-300", dot: "#8a8a8a", Icon: Ban },
+  "not-live": { label: "Not live", cls: "bg-zinc-100 text-zinc-500 ring-zinc-200", dot: "#c2c2c2", Icon: CircleDashed },
+  "unknown": { label: "Unknown", cls: "bg-zinc-100 text-zinc-600 ring-zinc-300", dot: "#a3a3a3", Icon: HelpCircle },
+  "reference": { label: "Reference", cls: "bg-sky-50 text-sky-800 ring-sky-200", dot: "#6aa6d6", Icon: Globe },
 };
+const STATUS_ORDER: Status[] = ["non-compliant", "at-risk", "compliant", "not-testable", "unknown", "not-live", "reference"];
+const SEV: Record<Severity, string> = {
+  critical: "bg-[#dc3c3d] text-white", high: "bg-[#dc3c3d] text-white", medium: "bg-[#fbb315] text-[#0b0b0b]",
+  low: "bg-zinc-200 text-zinc-800", info: "bg-zinc-100 text-zinc-600",
+};
+const SEV_ORDER: Severity[] = ["critical", "high", "medium", "low", "info"];
+
+function StatusBadge({ status }: { status?: Status }) {
+  if (!status) return <span className="text-zinc-400 text-xs">not scanned</span>;
+  const s = STATUS[status];
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ring-1 whitespace-nowrap ${s.cls}`}>
+      <s.Icon size={12} aria-hidden /> {s.label}
+    </span>
+  );
+}
+const SevBadge = ({ s }: { s: Severity }) => <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${SEV[s]}`}>{s}</span>;
+
+function Card({ title, children, right }: { title?: ReactNode; children: ReactNode; right?: ReactNode }) {
+  return (
+    <section className="rounded-lg border border-zinc-200 bg-white">
+      {title && <header className="flex items-center justify-between border-b border-zinc-100 px-4 py-2.5"><h2 className="text-sm font-semibold text-zinc-800">{title}</h2>{right}</header>}
+      <div className="p-4">{children}</div>
+    </section>
+  );
+}
+
+function Th({ label, k, sort, setSort, className = "" }: { label: string; k: string; sort: [string, number]; setSort: (s: [string, number]) => void; className?: string }) {
+  const on = sort[0] === k;
+  return (
+    <th className={`px-3 py-2 text-left text-xs font-semibold text-zinc-600 cursor-pointer select-none whitespace-nowrap ${className}`}
+      onClick={() => setSort([k, on ? -sort[1] : 1])} aria-sort={on ? (sort[1] > 0 ? "ascending" : "descending") : "none"}>
+      {label}{on ? (sort[1] > 0 ? " ▲" : " ▼") : ""}
+    </th>
+  );
+}
+
+const Select = ({ value, onChange, options, label }: { value: string; onChange: (v: string) => void; options: [string, string][]; label: string }) => (
+  <label className="flex items-center gap-1.5 text-xs text-zinc-600">
+    {label}
+    <select className="rounded border border-zinc-300 bg-white px-2 py-1 text-sm text-zinc-800" value={value} onChange={(e) => onChange(e.target.value)}>
+      {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+    </select>
+  </label>
+);
+
+// ------------------------------------------------------------------ app
 
 export default function App() {
-  const [urlInput, setUrlInput] = useState("trimble.com");
-  const [isScanning, setIsScanning] = useState(false);
-  const [scanStep, setScanStep] = useState(0);
-  const [scanResult, setScanResult] = useState<ScanResult | null>(TRIMBLE_DEFAULT_DATA);
-  const [activeRegion, setActiveRegion] = useState<"US" | "EU" | "CA">("US");
-
-  // Derive active regional scan results on-the-fly with perfect backward-compatibility
-  const activeResult = React.useMemo(() => {
-    if (!scanResult) return null;
-    if (scanResult.regions) {
-      return scanResult.regions[activeRegion];
-    }
-    
-    // On-the-fly wrap flat data (like default Trimble static data) into simulated regions for instant preview!
-    if (activeRegion === "US") {
-      return scanResult;
-    } else if (activeRegion === "EU") {
-      const filteredCookies = scanResult.cookies?.filter(c => 
-        c.classification === "strictly_necessary" || c.name.includes("OptanonConsent")
-      ) || [];
-      return {
-        ...scanResult,
-        cookies: filteredCookies,
-        complianceScores: {
-          gdpr: 95,
-          ccpa: 95,
-          eprivacy: 90,
-          overallRating: "A"
-        },
-        complianceChecklist: {
-          explicitConsentBeforeCookies: true,
-          clearCookiePolicyLink: true,
-          granularConsentOptions: true,
-          easyToWithdrawConsent: true,
-          noPreCheckedBoxes: true
-        },
-        privacyComplianceStatement: "EU/GDPR compliant. Consent banner successfully blocks all non-essential and marketing trackers prior to explicit user choice."
-      };
-    } else {
-      // California (CA) CCPA/CPRA
-      return {
-        ...scanResult,
-        complianceScores: {
-          gdpr: 80,
-          ccpa: 98,
-          eprivacy: 75,
-          overallRating: "A"
-        },
-        complianceChecklist: {
-          explicitConsentBeforeCookies: false, // CCPA focuses on opt-out notice
-          clearCookiePolicyLink: true,
-          granularConsentOptions: true,
-          easyToWithdrawConsent: true,
-          noPreCheckedBoxes: true
-        },
-        privacyComplianceStatement: "California (CCPA/CPRA) compliant. Notice of Collection is clearly specified with an operational opt-out interface."
-      };
-    }
-  }, [scanResult, activeRegion]);
-
-  const regionalComparison = React.useMemo(() => {
-    if (!scanResult) return null;
-    if (scanResult.regions && scanResult.comparison) {
-      return scanResult.comparison[activeRegion] || null;
-    }
-    return scanResult.comparison || null;
-  }, [scanResult, activeRegion]);
-  
-  // Tab control
-  const [activeTab, setActiveTab] = useState<"auditor" | "history_catalog">("auditor");
-  
-  // Server-side persistent history storage
-  const [historyCatalog, setHistoryCatalog] = useState<any[]>([]);
-  const [expandedDomain, setExpandedDomain] = useState<string | null>(null);
-  const [domainRuns, setDomainRuns] = useState<any[]>([]);
-  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
-
-  const [cookieFilter, setCookieFilter] = useState<string>("all");
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [apiKeyStatus, setApiKeyStatus] = useState<{ hasApiKey: boolean; message: string }>({
-    hasApiKey: true,
-    message: "Verifying connection..."
-  });
-
-  // Verify server-side API Key availability & fetch history catalog on mount
-  useEffect(() => {
-    fetch("/api/status")
-      .then(res => res.json())
-      .then(data => {
-        setApiKeyStatus({
-          hasApiKey: data.hasApiKey,
-          message: data.message
-        });
-      })
-      .catch(() => {
-        setApiKeyStatus({
-          hasApiKey: false,
-          message: "Unable to contact compliance auditor server."
-        });
-      });
-
-    fetchHistoryCatalog();
-  }, []);
-
-  const fetchHistoryCatalog = async () => {
-    setIsLoadingHistory(true);
-    try {
-      const res = await fetch("/api/history");
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        setHistoryCatalog(data);
-      }
-    } catch (err) {
-      console.error("Error fetching scan history:", err);
-    } finally {
-      setIsLoadingHistory(false);
-    }
-  };
-
-  const fetchDomainRuns = async (domain: string) => {
-    if (expandedDomain === domain) {
-      setExpandedDomain(null);
-      setDomainRuns([]);
-      return;
-    }
-    try {
-      const res = await fetch(`/api/history/domain/${domain}`);
-      const data = await res.json();
-      if (Array.isArray(data)) {
-        setDomainRuns(data);
-        setExpandedDomain(domain);
-      }
-    } catch (err) {
-      console.error(`Error loading history for domain ${domain}:`, err);
-    }
-  };
-
-  const deleteDomainHistory = async (domain: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!window.confirm(`Are you sure you want to permanently erase all scanned history for ${domain}? This compliance action directly enforces the Right to Erasure (GDPR Article 17).`)) {
-      return;
-    }
-    try {
-      const res = await fetch(`/api/history/domain/${domain}`, {
-        method: "DELETE"
-      });
-      if (res.ok) {
-        fetchHistoryCatalog();
-        if (scanResult && scanResult.domain === domain) {
-          // Keep active view unchanged but clear any prior comparison indicator
-          setScanResult(prev => prev ? { ...prev, comparison: undefined } : null);
-        }
-        if (expandedDomain === domain) {
-          setExpandedDomain(null);
-          setDomainRuns([]);
-        }
-      } else {
-        const data = await res.json();
-        alert(data.error || "Failed to erase domain audit records.");
-      }
-    } catch (err) {
-      console.error("Error purging domain database:", err);
-    }
-  };
-
-  const loadHistoricRun = (run: any) => {
-    setScanResult(run);
-    setUrlInput(run.domain);
-    setActiveTab("auditor");
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  };
-
-  // Sync scan progress stages
-  useEffect(() => {
-    let interval: any;
-    if (isScanning) {
-      setScanStep(0);
-      interval = setInterval(() => {
-        setScanStep(prev => {
-          if (prev < 5) return prev + 1;
-          return prev;
-        });
-      }, 1400);
-    } else {
-      clearInterval(interval);
-    }
-    return () => clearInterval(interval);
-  }, [isScanning]);
-
-  const runScan = async (targetUrl: string) => {
-    if (!targetUrl.trim()) return;
-    
-    setIsScanning(true);
-    setErrorMessage(null);
-    setScanStep(0);
-    setActiveTab("auditor");
-
-    try {
-      const response = await fetch("/api/scan", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ url: targetUrl })
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || data.details || "Failed to scan target website.");
-      }
-
-      setScanResult(data);
-      fetchHistoryCatalog(); // Instantly refresh history registries list
-    } catch (err: any) {
-      console.error(err);
-      setErrorMessage(err.message || "An error occurred during compliance scanning. Please try again.");
-    } finally {
-      setIsScanning(false);
-    }
-  };
-
-  const handlePresetClick = (preset: string) => {
-    setUrlInput(preset);
-    runScan(preset);
-  };
-
-  const getCookieClassificationBadge = (classification: string) => {
-    switch (classification) {
-      case "strictly_necessary":
-        return <span className="bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-sm text-[11px] font-bold tracking-tight">Essential</span>;
-      case "performance":
-        return <span className="bg-blue-100 text-blue-700 px-2.5 py-0.5 rounded-sm text-[11px] font-bold tracking-tight">Analytics</span>;
-      case "functional":
-        return <span className="bg-slate-100 text-slate-700 px-2.5 py-0.5 rounded-sm text-[11px] font-bold tracking-tight">Functional</span>;
-      case "targeting":
-        return <span className="bg-orange-100 text-orange-700 px-2.5 py-0.5 rounded-sm text-[11px] font-bold tracking-tight">Marketing</span>;
-      default:
-        return <span className="bg-slate-100 text-slate-600 px-2.5 py-0.5 rounded-sm text-[11px] font-bold tracking-tight">Unknown</span>;
-    }
-  };
-
-  const getSeverityBadge = (severity: "critical" | "warning" | "info") => {
-    switch (severity) {
-      case "critical":
-        return <span className="px-2 py-0.5 text-[9px] font-bold bg-red-100 text-red-800 rounded-sm uppercase tracking-widest border border-red-200">Critical</span>;
-      case "warning":
-        return <span className="px-2 py-0.5 text-[9px] font-bold bg-amber-100 text-amber-800 rounded-sm uppercase tracking-widest border border-amber-200">Warning</span>;
-      case "info":
-        return <span className="px-2 py-0.5 text-[9px] font-bold bg-slate-100 text-slate-700 rounded-sm uppercase tracking-widest border border-slate-200">Info</span>;
-    }
-  };
-
-  const filteredCookies = activeResult?.cookies?.filter(cookie => {
-    if (cookieFilter === "all") return true;
-    return cookie.classification === cookieFilter;
-  }) || [];
-
-  const getRatingColor = (rating: string) => {
-    switch (rating) {
-      case "A": return "text-emerald-600 border-emerald-500 bg-emerald-50";
-      case "B": return "text-indigo-600 border-indigo-600 bg-indigo-50/50";
-      case "C": return "text-amber-600 border-amber-500 bg-amber-50";
-      case "D": return "text-orange-600 border-orange-500 bg-orange-50";
-      default: return "text-red-600 border-red-500 bg-red-50";
-    }
-  };
-
-  const gdprScore = activeResult?.complianceScores?.gdpr ?? 90;
-  const scoreStyle = {
-    clipPath: gdprScore >= 80 
-      ? "polygon(50% 50%, 50% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%, 15% 0%)" 
-      : "polygon(50% 50%, 50% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 50%)"
-  };
-
+  const [route, go] = useHashRoute();
+  const meta = useLoad<Meta>("/api/meta", [route[0]]);
+  const nav: [string, string][] = [["overview", "Overview"], ["sites", "Sites"], ["issues", "Issues"], ["runs", "Scans"], ["import", "Site list"]];
   return (
-    <div id="app-root" className="min-h-screen bg-slate-50 text-slate-900 font-sans flex flex-col overflow-x-hidden">
-      
-      {/* Top informational header banner describing simulator active mode if offline */}
-      {!apiKeyStatus.hasApiKey && (
-        <div id="api-key-warning" className="bg-slate-900 text-indigo-200 px-8 py-2.5 text-xs font-bold uppercase tracking-wider flex items-center justify-between shadow-sm z-50 shrink-0 border-b border-indigo-950">
-          <div className="flex items-center gap-2">
-            <Shield size={14} className="text-indigo-400 shrink-0 animate-pulse" />
-            <span>Sandbox Mode Active: Simulator generating persistent comparison parameters. Drop your GEMINI_API_KEY into Secrets for live audits.</span>
+    <div className="min-h-screen bg-zinc-50 text-zinc-900">
+      <header className="border-b border-zinc-200 bg-white">
+        <div className="mx-auto flex max-w-7xl items-center gap-6 px-6 py-3">
+          <div className="font-semibold">Cookie Compliance Monitor</div>
+          <nav className="flex gap-1">
+            {nav.map(([k, l]) => (
+              <a key={k} href={`#/${k}`} className={`rounded px-3 py-1.5 text-sm ${route[0] === k || (k === "sites" && route[0] === "site") ? "bg-zinc-900 text-white" : "text-zinc-600 hover:bg-zinc-100"}`}>{l}</a>
+            ))}
+          </nav>
+          <div className="ml-auto text-xs text-zinc-500">
+            {meta.data?.activeRun && <a href="#/runs" className="mr-3 inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
+            Rules {meta.data?.ruleSetVersion}
           </div>
-          <span className="text-[10px] bg-indigo-950 text-indigo-300 px-2 py-0.5 rounded border border-indigo-900">Right to Erasure Enabled</span>
+        </div>
+      </header>
+      <main className="mx-auto max-w-7xl px-6 py-6">
+        {!meta.data ? <p className="text-sm text-zinc-500">{meta.error ?? "Loading…"}</p> :
+          route[0] === "sites" ? <SitesView meta={meta.data} go={go} /> :
+          route[0] === "site" ? <SiteView meta={meta.data} id={route[1]} initialJ={route[2]} /> :
+          route[0] === "issues" ? <IssuesView meta={meta.data} /> :
+          route[0] === "runs" ? <RunsView meta={meta.data} /> :
+          route[0] === "import" ? <ImportView /> :
+          <Overview meta={meta.data} go={go} />}
+      </main>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ overview
+
+function SegBar({ counts, total }: { counts: Partial<Record<Status, number>>; total: number }) {
+  const parts = STATUS_ORDER.filter((s) => (counts[s] ?? 0) > 0);
+  return (
+    <div className="flex h-2 w-full gap-[2px] overflow-hidden rounded-full bg-zinc-100" role="img"
+      aria-label={parts.map((s) => `${STATUS[s].label} ${counts[s]}`).join(", ")}>
+      {parts.map((s) => (
+        <div key={s} title={`${STATUS[s].label}: ${counts[s]} (${Math.round(((counts[s] ?? 0) / total) * 100)}%)`}
+          style={{ width: `${((counts[s] ?? 0) / total) * 100}%`, background: STATUS[s].dot }} />
+      ))}
+    </div>
+  );
+}
+
+function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
+  const res = useLoad<{ sites: { site: Site; results: Record<string, Summary> }[] }>("/api/results");
+  const fnd = useLoad<FlatFinding[]>("/api/findings");
+  if (!res.data || !fnd.data) return <p className="text-sm text-zinc-500">{res.error ?? fnd.error ?? "Loading…"}</p>;
+  const sites = res.data.sites;
+  if (!sites.length) {
+    return <Card title="Get started"><p className="text-sm text-zinc-700">No sites yet. Load the site list on the <a className="text-sky-700 underline" href="#/import">Site list</a> page, or run <code className="rounded bg-zinc-100 px-1">npm run import -- data/sites/trial.csv</code>. Then start a pass on the <a className="text-sky-700 underline" href="#/runs">Scans</a> page.</p></Card>;
+  }
+  const scored = new Set(meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id));
+  const issueGroups = new Map<string, Set<string>>();
+  for (const f of fnd.data) {
+    if (!scored.has(f.jurisdiction) || f.severity === "info") continue;
+    const s = issueGroups.get(f.checkId) || new Set();
+    s.add(f.siteId);
+    issueGroups.set(f.checkId, s);
+  }
+  const topIssues = [...issueGroups.entries()].sort((a, b) => b[1].size - a[1].size).slice(0, 8);
+  const blocked = sites.filter((s) => Object.values(s.results).some((r) => r.status === "not-testable"));
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-4 md:grid-cols-3">
+        {meta.jurisdictions.map((j) => {
+          const counts: Partial<Record<Status, number>> = {};
+          let n = 0;
+          for (const s of sites) { const r = s.results[j.id]; if (r) { counts[r.status] = (counts[r.status] ?? 0) + 1; n++; } }
+          const issues = (counts["non-compliant"] ?? 0) + (counts["at-risk"] ?? 0);
+          return (
+            <Card key={j.id} title={j.name} right={<span className="text-xs text-zinc-500">{j.regime}</span>}>
+              {n === 0 ? <p className="text-sm text-zinc-500">No scans yet. Run the {meta.passes.find((p) => p.jurisdiction === j.id)?.label ?? ""}.</p> : (
+                <div className="space-y-3">
+                  <div>
+                    <div className="text-xs text-zinc-500">{j.regime === "reference" ? "Sites scanned (for comparison, not scored)" : "Sites needing attention"}</div>
+                    <div className="text-3xl font-semibold">{j.regime === "reference" ? n : issues}<span className="ml-1 text-base font-normal text-zinc-500">/ {n}</span></div>
+                  </div>
+                  <SegBar counts={counts} total={n} />
+                  <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-600">
+                    {STATUS_ORDER.filter((s) => counts[s]).map((s) => (
+                      <li key={s} className="flex items-center gap-1"><span className="inline-block h-2 w-2 rounded-full" style={{ background: STATUS[s].dot }} />{STATUS[s].label} <span className="tabular-nums font-medium text-zinc-800">{counts[s]}</span></li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </Card>
+          );
+        })}
+      </div>
+      <div className="grid gap-4 md:grid-cols-2">
+        <Card title="Issues across the most sites" right={<a href="#/issues" className="text-xs text-sky-700">All issues →</a>}>
+          {topIssues.length === 0 ? <p className="text-sm text-zinc-500">No issues found in scored jurisdictions.</p> : (
+            <table className="w-full text-sm">
+              <tbody>
+                {topIssues.map(([id, s]) => (
+                  <tr key={id} className="border-b border-zinc-100 last:border-0 cursor-pointer hover:bg-zinc-50" onClick={() => go(`issues/${id}`)}>
+                    <td className="py-1.5"><SevBadge s={meta.checks[id]?.severity ?? "info"} /></td>
+                    <td className="py-1.5 pl-2">{meta.checks[id]?.title ?? id}</td>
+                    <td className="py-1.5 text-right tabular-nums text-zinc-700">{s.size} site{s.size === 1 ? "" : "s"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </Card>
+        <Card title="Sites the scanner could not test">
+          {blocked.length === 0 ? <p className="text-sm text-zinc-500">None.</p> : (
+            <ul className="space-y-1 text-sm">
+              {blocked.map((s) => (
+                <li key={s.site.id}><a className="text-sky-700" href={`#/site/${s.site.id}`}>{s.site.name}</a>
+                  <span className="ml-2 text-xs text-zinc-500">{Object.entries(s.results).filter(([, r]) => r.status === "not-testable").map(([j, r]) => `${j}: ${r.blocked ?? "blocked"}`).join(" · ")}</span></li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-3 text-xs text-zinc-500">Admins: these sites may need the scanner allowlisted. The scanner never solves CAPTCHAs.</p>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ sites table
+
+function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
+  const res = useLoad<{ sites: { site: Site; results: Record<string, Summary> }[] }>("/api/results");
+  const [q, setQ] = useState("");
+  const [bu, setBu] = useState("");
+  const [env, setEnv] = useState("");
+  const [cmp, setCmp] = useState("");
+  const [st, setSt] = useState("");
+  const [stJ, setStJ] = useState("");
+  const [sort, setSort] = useState<[string, number]>(["worst", 1]);
+  const rows = res.data?.sites ?? [];
+  const bus = [...new Set(rows.map((r) => r.site.businessUnit).filter(Boolean))].sort();
+  const cmps = [...new Set(rows.flatMap((r) => Object.values(r.results).map((x) => x.cmpVendor)))].sort();
+  const worst = (r: { results: Record<string, Summary> }) => {
+    const ss = Object.values(r.results).filter((x) => x.status !== "reference").map((x) => STATUS_ORDER.indexOf(x.status));
+    return ss.length ? Math.min(...ss) : 99;
+  };
+  const sevCount = (r: { results: Record<string, Summary> }, s: Severity) => meta.jurisdictions.filter((j) => j.regime !== "reference").reduce((n, j) => n + (r.results[j.id]?.counts[s] ?? 0), 0);
+  const filtered = useMemo(() => rows.filter((r) => {
+    if (q && !`${r.site.url} ${r.site.name} ${r.site.businessUnit} ${r.site.ownerNames.join(" ")}`.toLowerCase().includes(q.toLowerCase())) return false;
+    if (bu && r.site.businessUnit !== bu) return false;
+    if (env && r.site.environment !== env) return false;
+    if (cmp && !Object.values(r.results).some((x) => x.cmpVendor === cmp)) return false;
+    if (st) {
+      const js = stJ ? [stJ] : meta.jurisdictions.map((j) => j.id);
+      if (st === "not-scanned" ? !js.some((j) => !r.results[j]) : !js.some((j) => r.results[j]?.status === st)) return false;
+    }
+    return true;
+  }).sort((a, b) => {
+    const [k, d] = sort;
+    const v = (r: typeof a): string | number => k === "site" ? r.site.name : k === "bu" ? r.site.businessUnit : k === "env" ? r.site.environment
+      : k === "cmp" ? (Object.values(r.results)[0]?.cmpVendor ?? "") : k === "high" ? -sevCount(r, "high") : k === "medium" ? -sevCount(r, "medium")
+      : k === "worst" ? worst(r) : k === "last" ? -Math.max(0, ...Object.values(r.results).map((x) => Date.parse(x.finishedAt)))
+      : STATUS_ORDER.indexOf(r.results[k]?.status ?? ("zz" as Status)) >>> 0;
+    const A = v(a), B = v(b);
+    return (A < B ? -1 : A > B ? 1 : a.site.name.localeCompare(b.site.name)) * d;
+  }), [rows, q, bu, env, cmp, st, stJ, sort]);
+
+  if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
+  return (
+    <Card title={`Sites (${filtered.length} of ${rows.length})`}>
+      <div className="mb-3 flex flex-wrap items-center gap-3">
+        <input className="w-64 rounded border border-zinc-300 px-2 py-1 text-sm" placeholder="Search site, organization, owner" value={q} onChange={(e) => setQ(e.target.value)} />
+        <Select label="Organization" value={bu} onChange={setBu} options={[["", "All"], ...bus.map((b) => [b, b] as [string, string])]} />
+        <Select label="Environment" value={env} onChange={setEnv} options={[["", "All"], ["production", "Production"], ["non-production", "Non-production"]]} />
+        <Select label="CMP" value={cmp} onChange={setCmp} options={[["", "All"], ...cmps.map((c) => [c, c] as [string, string])]} />
+        <Select label="Status" value={st} onChange={setSt} options={[["", "Any"], ...STATUS_ORDER.map((s) => [s, STATUS[s].label] as [string, string]), ["not-scanned", "Not scanned"]]} />
+        <Select label="in" value={stJ} onChange={setStJ} options={[["", "any jurisdiction"], ...meta.jurisdictions.map((j) => [j.id, j.id] as [string, string])]} />
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="border-b border-zinc-200 bg-zinc-50">
+            <tr>
+              <Th label="Site" k="site" sort={sort} setSort={setSort} />
+              <Th label="Organization" k="bu" sort={sort} setSort={setSort} />
+              <Th label="Env" k="env" sort={sort} setSort={setSort} />
+              <Th label="CMP" k="cmp" sort={sort} setSort={setSort} />
+              {meta.jurisdictions.map((j) => <Th key={j.id} label={j.id} k={j.id} sort={sort} setSort={setSort} />)}
+              <Th label="High" k="high" sort={sort} setSort={setSort} className="text-right" />
+              <Th label="Medium" k="medium" sort={sort} setSort={setSort} className="text-right" />
+              <Th label="Last scan" k="last" sort={sort} setSort={setSort} />
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.map((r) => {
+              const last = Object.values(r.results).map((x) => x.finishedAt).sort().pop();
+              return (
+                <tr key={r.site.id} className="border-b border-zinc-100 hover:bg-zinc-50 cursor-pointer" onClick={() => go(`site/${r.site.id}`)}>
+                  <td className="px-3 py-2"><div className="font-medium">{r.site.name}</div>{r.site.archivedOrg && <span className="text-[11px] text-zinc-500">archived org</span>}</td>
+                  <td className="px-3 py-2 text-zinc-600">{r.site.businessUnit || "—"}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-600">{r.site.environment === "production" ? "prod" : "non-prod"}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-600">{[...new Set(Object.values(r.results).map((x) => x.cmpVendor))].join(", ") || "—"}</td>
+                  {meta.jurisdictions.map((j) => <td key={j.id} className="px-3 py-2"><StatusBadge status={r.results[j.id]?.status} /></td>)}
+                  <td className="px-3 py-2 text-right tabular-nums">{sevCount(r, "high") || ""}</td>
+                  <td className="px-3 py-2 text-right tabular-nums">{sevCount(r, "medium") || ""}</td>
+                  <td className="px-3 py-2 text-xs text-zinc-500 whitespace-nowrap">{fmtDate(last)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="mt-3 text-xs text-zinc-500">High / Medium count findings in scored jurisdictions only ({meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id).join(", ")}).</p>
+    </Card>
+  );
+}
+
+// ------------------------------------------------------------------ site detail
+
+function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: string }) {
+  const res = useLoad<{ sites: { site: Site; results: Record<string, Summary> }[] }>("/api/results");
+  const hist = useLoad<{ runId: string; jurisdiction: string; status: Status; findings: number; finishedAt: string }[]>(`/api/sites/${encodeURIComponent(id)}/history`);
+  const row = res.data?.sites.find((s) => s.site.id === id);
+  const avail = meta.jurisdictions.filter((j) => row?.results[j.id]);
+  const [j, setJ] = useState<string | null>(initialJ ?? null);
+  const cur = j && row?.results[j] ? j : avail[0]?.id;
+  const [runOverride, setRunOverride] = useState<string | null>(null);
+  const runId = runOverride ?? (cur ? row?.results[cur]?.runId : undefined);
+  const scan = useLoad<SiteScan>(runId ? `/api/scans/${runId}/${encodeURIComponent(id)}` : null);
+  if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
+  if (!row) return <p className="text-sm text-zinc-500">Site not found. <a className="text-sky-700" href="#/sites">Back to sites</a></p>;
+  const s = row.site;
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <a href="#/sites" className="text-xs text-sky-700">← Sites</a>
+          <h1 className="text-xl font-semibold">{s.name}</h1>
+          <a href={s.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-sm text-sky-700">{s.url} <ExternalLink size={12} /></a>
+          <div className="mt-1 text-xs text-zinc-600">
+            {s.businessUnit || "No organization"} · {s.environment} {s.archivedOrg && "· archived organization"} · Owners: {s.ownerNames.join(", ") || "none listed"}
+            {s.pairedWith && <> · Paired with <a className="text-sky-700" href={`#/site/${s.pairedWith}`}>{s.pairedWith}</a></>}
+            {s.excludePaths.length > 0 && <> · Excludes {s.excludePaths.join(", ")}</>}
+          </div>
+        </div>
+        <div className="flex gap-2">
+          {meta.jurisdictions.map((x) => (
+            <button key={x.id} disabled={!row.results[x.id]} onClick={() => { setJ(x.id); setRunOverride(null); }}
+              className={`rounded-lg border px-3 py-2 text-left disabled:opacity-40 ${cur === x.id ? "border-zinc-900 bg-white shadow-sm" : "border-zinc-200 bg-white"}`}>
+              <div className="text-xs font-semibold">{x.id}</div>
+              <StatusBadge status={row.results[x.id]?.status} />
+            </button>
+          ))}
+        </div>
+      </div>
+      {!cur ? <Card><p className="text-sm text-zinc-500">Not scanned yet.</p></Card> :
+        !scan.data ? <p className="text-sm text-zinc-500">{scan.error ?? "Loading scan…"}</p> :
+        <ScanDetail meta={meta} scan={scan.data} />}
+      {hist.data && hist.data.length > 0 && (
+        <Card title="History">
+          <table className="text-sm">
+            <tbody>
+              {hist.data.map((h) => (
+                <tr key={h.runId} className={`cursor-pointer hover:bg-zinc-50 ${h.runId === runId ? "font-medium" : ""}`} onClick={() => { setJ(h.jurisdiction); setRunOverride(h.runId); }}>
+                  <td className="py-1 pr-4 text-zinc-600">{fmtDate(h.finishedAt)}</td><td className="pr-4">{h.jurisdiction}</td>
+                  <td className="pr-4"><StatusBadge status={h.status} /></td><td className="text-xs text-zinc-500">{h.findings} finding(s) · run {h.runId}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function Evidence({ ev }: { ev: Record<string, unknown> }) {
+  const [open, setOpen] = useState(false);
+  if (!ev || Object.keys(ev).length === 0) return null;
+  return (
+    <div>
+      <button className="inline-flex items-center text-xs text-sky-700" onClick={() => setOpen(!open)}>{open ? <ChevronDown size={12} /> : <ChevronRight size={12} />} Evidence</button>
+      {open && <pre className="mt-1 max-h-64 overflow-auto rounded bg-zinc-50 p-2 text-[11px] text-zinc-700">{JSON.stringify(ev, null, 2)}</pre>}
+    </div>
+  );
+}
+
+const SCENARIO_NAMES: Record<string, string> = { S0: "No choice made", S1: "Rejected / opted out", S2: "Accepted", S3: "GPC signal on" };
+
+function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
+  const [tab, setTab] = useState<"findings" | "scenarios" | "cookies" | "trackers">("findings");
+  const real = scan.findings.filter((f) => f.severity !== "info");
+  const info = scan.findings.filter((f) => f.severity === "info");
+  const cookieRows = useMemo(() => {
+    const m = new Map<string, { c: Cookie; in: Record<string, boolean>; after: boolean }>();
+    for (const s of scan.scenarios) for (const c of s.cookies) {
+      const k = `${c.name}|${c.domain}`;
+      const r = m.get(k) || { c, in: {}, after: false };
+      r.in[s.scenario] = true;
+      if (s.scenario === "S1" && c.setAfterAction) r.after = true;
+      m.set(k, r);
+    }
+    return [...m.values()].sort((a, b) => a.c.name.localeCompare(b.c.name));
+  }, [scan]);
+  const trackerRows = useMemo(() => {
+    const m = new Map<string, { vendor: string; category: string; hosts: Set<string>; in: Record<string, boolean>; afterReject: boolean; loader: boolean; gcs: Set<string> }>();
+    for (const s of scan.scenarios) for (const r of s.requests) {
+      if (!r.tracker) continue;
+      const x = m.get(r.tracker.vendor) || { vendor: r.tracker.vendor, category: r.tracker.category, hosts: new Set(), in: {}, afterReject: false, loader: !!r.loader, gcs: new Set() };
+      x.hosts.add(r.host); x.in[s.scenario] = true;
+      if (s.scenario === "S1" && r.afterAction) x.afterReject = true;
+      if (r.consentMode?.gcs) x.gcs.add(`${s.scenario}:${r.consentMode.gcs}`);
+      m.set(r.tracker.vendor, x);
+    }
+    return [...m.values()].sort((a, b) => a.vendor.localeCompare(b.vendor));
+  }, [scan]);
+  const sids = scan.scenarios.map((s) => s.scenario);
+  const ot = scan.scenarios.find((s) => s.cmp.onetrust)?.cmp.onetrust;
+  return (
+    <Card title={<span>{scan.jurisdiction} · {meta.passes.find((p) => p.id === scan.passId)?.label} <span className="font-normal text-zinc-500">· {fmtDate(scan.finishedAt)}</span></span>}
+      right={<StatusBadge status={scan.status} />}>
+      <div className="mb-3 grid gap-x-6 gap-y-1 text-xs text-zinc-600 md:grid-cols-3">
+        <div>Location: {scan.egress ? `${scan.egress.country ?? "?"}${scan.egress.region ? "-" + scan.egress.region : ""} (${scan.geoMethod})` : scan.geoMethod}</div>
+        <div>CMP: {scan.cmpVendor}{ot?.ruleName ? ` · OneTrust rule “${ot.ruleName}”${ot.ruleType ? ` (${ot.ruleType})` : ""}` : ""}</div>
+        <div>Pages: {scan.scenarios[0]?.pages.length ?? 0} · Rules {scan.ruleSetVersion}</div>
+        {!scan.live.live && <div className="text-zinc-800">Not live: {scan.live.reason}</div>}
+        {scan.error && <div className="text-[#a12324]">Error: {scan.error}</div>}
+      </div>
+      <div className="mb-3 flex gap-1 border-b border-zinc-200">
+        {([["findings", `Findings (${real.length})`], ["scenarios", "Scenarios"], ["cookies", `Cookies (${cookieRows.length})`], ["trackers", `Trackers (${trackerRows.length})`]] as const).map(([k, l]) => (
+          <button key={k} onClick={() => setTab(k)} className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${tab === k ? "border-zinc-900 font-medium" : "border-transparent text-zinc-500"}`}>{l}</button>
+        ))}
+      </div>
+      {tab === "findings" && (
+        <div className="space-y-2">
+          {real.length === 0 && <p className="text-sm text-zinc-500">No findings.</p>}
+          {[...real, ...info].map((f, i) => (
+            <div key={i} className="rounded border border-zinc-100 p-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <SevBadge s={f.severity} />
+                <span className="font-medium">{meta.checks[f.checkId]?.title ?? f.checkId}</span>
+                {f.subject !== "-" && <code className="rounded bg-zinc-100 px-1 text-xs">{f.subject}</code>}
+                {f.scenario && <span className="text-xs text-zinc-500">{f.scenario} · {SCENARIO_NAMES[f.scenario]}</span>}
+                {f.source === "model" && <span className="text-xs text-violet-700">model-assisted</span>}
+              </div>
+              <p className="mt-1 text-sm text-zinc-700">{f.message}</p>
+              <p className="text-xs text-zinc-500">{meta.checks[f.checkId]?.help}</p>
+              <Evidence ev={f.evidence} />
+            </div>
+          ))}
         </div>
       )}
-
-      {/* Main Structural Layout framework centering visual balance */}
-      <div className="w-full max-w-[1400px] mx-auto min-h-screen bg-white shadow-xl border-x border-slate-200 flex flex-col">
-        
-        {/* Header containing brand logo, URL entry box and core buttons */}
-        <header className="h-20 sm:h-16 border-b border-slate-200 flex flex-col sm:flex-row items-center justify-between px-8 gap-4 sm:gap-0 shrink-0 bg-white">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 bg-indigo-600 flex items-center justify-center rounded-sm shrink-0">
-              <div className="w-4 h-4 border-2 border-white rotate-45"></div>
-            </div>
-            <div className="flex flex-col">
-              <h1 className="font-bold text-lg tracking-tight uppercase leading-none text-slate-900">
-                GuardRail <span className="font-normal text-slate-400">v2.4</span>
-              </h1>
-              <span className="text-[9px] text-slate-400 font-bold uppercase tracking-widest mt-0.5">Privacy Compliance Engine</span>
-            </div>
-          </div>
-
-          {/* Search container in header */}
-          <div className="flex-1 max-w-xl mx-4 sm:mx-12 w-full">
-            <div className="bg-slate-100 px-3 py-1.5 rounded-md flex items-center border border-slate-200 focus-within:border-slate-400 transition-all">
-              <span className="text-[10px] font-bold text-slate-400 mr-2 uppercase shrink-0">HTTPS://</span>
-              <input
-                id="url-input-box"
-                type="text"
-                className="text-sm text-slate-700 bg-transparent border-none outline-none focus:ring-0 w-full font-mono"
-                placeholder="domain.com (e.g., trimble.com)"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && runScan(urlInput)}
-                disabled={isScanning}
-              />
-              <div className="ml-auto flex gap-1.5 items-center pl-2 shrink-0">
-                {isScanning ? (
-                  <div className="w-2.5 h-2.5 rounded-full bg-indigo-600 animate-ping"></div>
-                ) : (
-                  <button 
-                    onClick={() => runScan(urlInput)} 
-                    disabled={!urlInput.trim()} 
-                    className="text-indigo-600 hover:text-indigo-800 transition-colors p-1 cursor-pointer"
-                    title="Execute Audit Scrape"
-                  >
-                    <ArrowRight size={14} className="stroke-[2.5]" />
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-4 shrink-0">
-            {scanResult && (
-              <div className="text-right text-[9px] uppercase font-bold tracking-widest text-slate-400 hidden lg:block">
-                Active Scan At<br />
-                <span className="text-slate-900 font-mono">{new Date(scanResult.scannedAt).toLocaleDateString()} · {new Date(scanResult.scannedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-              </div>
-            )}
-            <button 
-              onClick={() => handlePresetClick("trimble.com")}
-              className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2 text-[11px] font-bold uppercase tracking-widest rounded-sm transition-all shadow-sm shrink-0 cursor-pointer"
-            >
-              Force Trimble Scan
-            </button>
-          </div>
-        </header>
-
-        {/* Tab Selection Row for toggling Auditor/History list */}
-        <section className="bg-white border-b border-slate-200 px-8 flex items-center gap-6 shrink-0 text-xs">
-          <button
-            onClick={() => setActiveTab("auditor")}
-            className={`h-11 font-bold uppercase tracking-wider border-b-2 transition-all flex items-center gap-2 px-1 cursor-pointer ${activeTab === "auditor" ? "border-indigo-600 text-indigo-600" : "border-transparent text-slate-500 hover:text-slate-800"}`}
-          >
-            <Activity size={14} />
-            <span>Active Scan Auditor</span>
-          </button>
-          <button
-            onClick={() => setActiveTab("history_catalog")}
-            className={`h-11 font-bold uppercase tracking-wider border-b-2 transition-all flex items-center gap-2 px-1 cursor-pointer ${activeTab === "history_catalog" ? "border-indigo-600 text-indigo-600" : "border-transparent text-slate-500 hover:text-slate-800"}`}
-          >
-            <Clock size={14} />
-            <span>Scans History Catalog</span>
-            <span className="bg-indigo-50 text-indigo-600 font-mono text-[9px] px-1.5 py-0.5 rounded-full font-black">{historyCatalog.length}</span>
-          </button>
-        </section>
-
-        {/* Quick Presets row */}
-        <section id="preset-selector-row" className="bg-slate-50 border-b border-slate-200 px-8 py-2.5 flex flex-wrap items-center justify-between gap-4 text-xs">
-          <div className="flex items-center gap-3">
-            <span className="font-bold uppercase tracking-wider text-slate-400 text-[10px]">Compliance sandboxes:</span>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => handlePresetClick("trimble.com")}
-                disabled={isScanning}
-                className="px-2.5 py-1 bg-white border border-slate-200 hover:border-slate-300 text-slate-700 rounded-sm font-bold text-[11px] uppercase transition-all cursor-pointer flex items-center gap-1 shadow-sm"
-              >
-                <Building size={11} className="text-indigo-600" />
-                <span>trimble.com</span>
-              </button>
-              <button
-                onClick={() => handlePresetClick("google.com")}
-                disabled={isScanning}
-                className="px-2.5 py-1 bg-white border border-slate-200 hover:border-slate-300 text-slate-700 rounded-sm font-bold text-[11px] uppercase transition-all cursor-pointer shadow-sm"
-              >
-                google.com
-              </button>
-              <button
-                onClick={() => handlePresetClick("wikipedia.org")}
-                disabled={isScanning}
-                className="px-2.5 py-1 bg-white border border-slate-200 hover:border-slate-300 text-slate-700 rounded-sm font-bold text-[11px] uppercase transition-all cursor-pointer shadow-sm"
-              >
-                wikipedia.org
-              </button>
-            </div>
-          </div>
-
-          <div className="text-slate-400 text-[10px] uppercase font-bold tracking-wider flex items-center gap-1.5">
-            <Lock size={12} className="text-indigo-600" />
-            <span>Server-side persistent logging & comparison enabled</span>
-          </div>
-        </section>
-
-        {activeTab === "auditor" ? (
-          /* TAB 1: ACTIVE SCANS AUDITOR & DEEPDIVE VIEW */
-          <div className="flex-1 flex flex-col min-h-0 bg-slate-50">
-            {/* REGIONAL GEO-TABS BAR */}
-            {scanResult && !isScanning && (
-              <section id="regional-tab-row" className="bg-white border-b border-slate-200 px-8 py-3.5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 text-xs shrink-0">
-                <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full md:w-auto">
-                  <span className="font-bold uppercase tracking-widest text-slate-400 text-[10px] whitespace-nowrap">Audit Jurisdiction:</span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {[
-                      { id: "US", name: "United States", badge: "US Federal / COPPA", flag: "🇺🇸" },
-                      { id: "EU", name: "European Union", badge: "EU / GDPR & ePrivacy", flag: "🇪🇺" },
-                      { id: "CA", name: "California", badge: "California / CCPA & CPRA", flag: "🐻" }
-                    ].map((region) => {
-                      const isSel = activeRegion === region.id;
-                      return (
-                        <button
-                          key={region.id}
-                          id={`geo-tab-${region.id.toLowerCase()}`}
-                          onClick={() => setActiveRegion(region.id as any)}
-                          className={`px-3.5 py-1.5 rounded border font-black text-[11px] uppercase tracking-wider transition-all flex items-center gap-2 shadow-sm cursor-pointer ${
-                            isSel 
-                              ? "bg-indigo-600 border-indigo-700 text-white ring-2 ring-indigo-500/15" 
-                              : "bg-white border-slate-200 hover:border-slate-300 text-slate-700 hover:bg-slate-50"
-                          }`}
-                        >
-                          <span className="text-sm leading-none">{region.flag}</span>
-                          <span>{region.name}</span>
-                          <span className={`text-[8.5px] px-1.5 py-0.5 rounded-sm font-bold ${isSel ? "bg-indigo-700 text-indigo-100" : "bg-slate-100 text-slate-500"}`}>
-                            {region.id}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="text-[10px] bg-slate-50 border border-slate-200 px-3 py-1.5 rounded flex items-center gap-2 font-mono text-slate-500 w-full md:w-auto max-w-xl">
-                  <span className="font-black text-slate-900 uppercase shrink-0">Policy Rule:</span>
-                  <span className="truncate">
-                    {activeRegion === "US" && "US Federal & general state guidelines (COPPA/FTC). Immediate cookie drops permitted with explicit policy transparency."}
-                    {activeRegion === "EU" && "Strict GDPR/ePrivacy mandate. Non-essential cookie drop is strictly prohibited prior to active user consent."}
-                    {activeRegion === "CA" && "California CCPA/CPRA regulations. Comprehensive opt-out support, including Global Privacy Control (GPC) signals & DNS/S links."}
-                  </span>
-                </div>
-              </section>
-            )}
-
-            <div className="flex-1 flex flex-col lg:flex-row min-h-0">
-            
-            {/* Left Sidebar: Banner state, CCPA/GDPR Gauges, and Compliance statement */}
-            <aside className="w-full lg:w-80 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 p-8 flex flex-col gap-8 shrink-0">
-              
-              {/* Banner Details Block */}
-              <section className="space-y-4">
-                <h2 className="text-[10px] uppercase font-bold tracking-[0.2em] text-slate-400">Banner Detection</h2>
-                
-                {isScanning ? (
-                  <div className="p-6 bg-slate-50 border border-slate-200 rounded-md animate-pulse space-y-2">
-                    <div className="flex items-center gap-2">
-                      <div className="h-2.5 w-2.5 bg-indigo-500 rounded-full animate-ping"></div>
-                      <span className="text-xs font-bold text-slate-600">DOM Traversal...</span>
-                    </div>
-                    <div className="h-2 bg-slate-200 rounded w-5/6"></div>
-                  </div>
-                ) : activeResult?.bannerDetected ? (
-                  <div className="p-6 bg-emerald-50 border border-emerald-100 rounded-md space-y-2">
-                    <div className="flex items-center gap-3">
-                      <div className="w-4 h-4 bg-emerald-500 rounded-full flex items-center justify-center text-white text-[10px] font-black">✓</div>
-                      <span className="text-sm font-bold text-emerald-900">Banner Encountered</span>
-                    </div>
-                    <p className="text-xs text-emerald-700 leading-relaxed">
-                      Active consent layer detected. Provider: <strong className="font-bold">{activeResult.bannerType}</strong>.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="p-6 bg-amber-50 border border-amber-100 rounded-md space-y-2">
-                    <div className="flex items-center gap-3">
-                      <div className="w-4 h-4 bg-amber-500 rounded-full flex items-center justify-center text-white text-[10px] font-black">!</div>
-                      <span className="text-sm font-bold text-amber-900">Unregulated Tracker</span>
-                    </div>
-                    <p className="text-xs text-amber-700 leading-relaxed">
-                      No active consent banner found in markup. Non-exempt scripts might drop telemetry tags instantly.
-                    </p>
-                  </div>
-                )}
-              </section>
-
-              {/* Compliance Scores Radial */}
-              <section className="space-y-4">
-                <h2 className="text-[10px] uppercase font-bold tracking-[0.2em] text-slate-400">Compliance Dial</h2>
-                
-                {activeResult ? (
-                  <div className="flex flex-col items-center justify-center p-2">
-                    <div className="relative w-40 h-40 border-4 border-slate-100 rounded-full flex items-center justify-center shadow-inner">
-                      <div 
-                        className="absolute inset-[-4px] border-4 border-indigo-600 rounded-full" 
-                        style={scoreStyle}
-                      ></div>
-                      <div className="text-center z-10 bg-white rounded-full w-[140px] h-[140px] flex flex-col items-center justify-center">
-                        <span className="text-5xl font-black tracking-tighter text-slate-900">{activeResult.complianceScores?.gdpr ?? 90}%</span>
-                        <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest mt-1">GDPR rating</p>
-                      </div>
-                    </div>
-                    
-                    <div className="grid grid-cols-2 gap-4 w-full text-center mt-6 pt-4 border-t border-slate-100">
-                      <div>
-                        <span className="text-xs text-slate-400 uppercase font-bold tracking-wider">CCPA notice</span>
-                        <p className="text-sm font-black text-slate-800">{activeResult.complianceScores?.ccpa ?? 90}%</p>
-                      </div>
-                      <div>
-                        <span className="text-xs text-slate-400 uppercase font-bold tracking-wider">ePrivacy</span>
-                        <p className="text-sm font-black text-slate-800">{activeResult.complianceScores?.eprivacy ?? 90}%</p>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="h-40 border-2 border-dashed border-slate-200 rounded-md flex items-center justify-center text-slate-400 text-xs font-bold">
-                    Awaiting scan...
-                  </div>
-                )}
-              </section>
-
-              {/* Regulatory Conformity Seal */}
-              <section className="mt-auto hidden lg:block">
-                <div className="bg-slate-900 p-6 text-white rounded-sm relative overflow-hidden">
-                  <div className="absolute right-[-10px] bottom-[-10px] opacity-10">
-                    <Shield size={80} className="text-white" />
-                  </div>
-                  <h3 className="text-xs font-bold uppercase tracking-widest mb-2.5 flex items-center gap-1.5 text-indigo-400">
-                    <Shield size={12} />
-                    <span>Conformity Seal</span>
-                  </h3>
-                  <p className="text-[10px] leading-relaxed text-slate-400">
-                    Calculated in strict compliance with GDPR Art. 17 right-to-erase safeguards and ePrivacy Directive guidelines.
-                  </p>
-                </div>
-              </section>
-            </aside>
-
-            {/* Central Area: Comparison, Table list, and Reconstructed Banner */}
-            <section className="flex-1 p-8 overflow-y-auto flex flex-col space-y-6 min-h-0">
-              
-              {/* Scan loading progress panel */}
-              {isScanning && (
-                <div className="bg-white border border-slate-200 rounded-md p-6 shadow-sm space-y-4">
-                  <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-                    <div className="flex items-center gap-2">
-                      <Activity size={16} className="text-indigo-600 animate-pulse" />
-                      <span className="text-sm font-bold uppercase tracking-wider text-slate-700">Audit in progress</span>
-                    </div>
-                    <span className="text-xs font-mono text-slate-400">Scraping {urlInput}...</span>
-                  </div>
-                  
-                  <div className="w-full bg-slate-100 h-1 rounded-full overflow-hidden">
-                    <div 
-                      className="bg-indigo-600 h-full transition-all duration-1000 ease-out"
-                      style={{ width: `${((scanStep + 1) / 6) * 100}%` }}
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2 pt-2">
-                    {[
-                      "TLS handshakes & response code collection",
-                      "Scraping document structure and security headers",
-                      "Extracting cookie descriptors and tracking files",
-                      "Analyzing scripts tree for consent compliance triggers",
-                      "Generating deep compare delta reports against server storage",
-                      "Running legal regulatory check (Gemini Flash AI)"
-                    ].map((text, idx) => (
-                      <div key={idx} className="flex items-center gap-2 text-xs">
-                        {scanStep > idx ? (
-                          <span className="text-emerald-500 font-bold shrink-0">✓</span>
-                        ) : scanStep === idx ? (
-                          <div className="w-2 h-2 rounded-full bg-indigo-600 animate-ping shrink-0" />
-                        ) : (
-                          <div className="w-2 h-2 rounded-full bg-slate-200 shrink-0" />
-                        )}
-                        <span className={scanStep >= idx ? "text-slate-800 font-semibold" : "text-slate-400"}>{text}</span>
-                      </div>
-                    ))}
-                  </div>
+      {tab === "scenarios" && (
+        <div className="grid gap-3 md:grid-cols-2">
+          {scan.scenarios.map((s) => (
+            <div key={s.scenario} className="rounded border border-zinc-200 p-3 text-sm">
+              <div className="font-medium">{s.scenario} · {SCENARIO_NAMES[s.scenario]}</div>
+              <ul className="mt-1 space-y-0.5 text-xs text-zinc-700">
+                <li>Banner: {s.cmp.bannerShown ? `shown (${s.cmp.vendor})` : `not shown${s.cmp.vendor !== "none" ? ` (${s.cmp.vendor} present)` : ""}`}</li>
+                {s.scenario === "S1" && <li>Reject: {s.cmp.rejectMethod ?? s.cmp.clickResult ?? "not attempted"}{s.cmp.bannerReappearedAfterReload ? " · banner came back after reload" : ""}</li>}
+                {s.scenario === "S2" && <li>Accept: {s.cmp.acceptMethod ?? s.cmp.clickResult ?? "not attempted"}</li>}
+                {s.cmp.onetrust?.activeGroups && <li>OneTrust active groups: {s.cmp.onetrust.activeGroups.join(", ")}</li>}
+                {s.cmp.onetrust?.consentGroups && <li>OptanonConsent groups: {Object.entries(s.cmp.onetrust.consentGroups).map(([k, v]) => `${k}:${v}`).join(", ")}</li>}
+                <li>Pages visited: {s.pages.length}{s.pageErrors.length ? ` · ${s.pageErrors.length} failed` : ""} · {s.cookies.length} cookies · {s.requests.filter((r) => r.tracker).length} tracker requests · {Math.round(s.durationMs / 1000)}s</li>
+                {s.scenario === "S0" && <li>Privacy links: {s.links.privacy.length ? s.links.privacy.slice(0, 2).join(" | ") : "none"}{" · "}Opt-out links: {s.links.dnss.length ? s.links.dnss.slice(0, 2).join(" | ") : "none"}</li>}
+                {s.blocked && <li className="text-[#a12324]">Blocked: {s.blocked.detail}</li>}
+              </ul>
+              {s.screenshots.length > 0 && (
+                <div className="mt-2 flex gap-2">
+                  {s.screenshots.map((k) => <a key={k} href={`/evidence/${k}`} target="_blank" rel="noreferrer"><img src={`/evidence/${k}`} alt={`Screenshot ${k}`} className="h-24 rounded border border-zinc-200" /></a>)}
                 </div>
               )}
-
-              {/* Error Box */}
-              {errorMessage && !isScanning && (
-                <div className="bg-red-50 border border-red-100 rounded-md p-5 flex items-start gap-3">
-                  <XCircle size={18} className="text-red-600 shrink-0 mt-0.5" />
-                  <div className="space-y-1">
-                    <h4 className="font-bold text-red-900 text-sm">Scan could not be executed</h4>
-                    <p className="text-xs text-red-800 leading-relaxed">{errorMessage}</p>
-                    <p className="text-[10px] text-slate-500 mt-2">
-                      Please note: Certain secure firewalls block headless scraping requests. You can test the sandbox <button onClick={() => handlePresetClick("trimble.com")} className="text-indigo-600 underline font-bold cursor-pointer">trimble.com</button> which operates instantaneously.
-                    </p>
-                  </div>
-                </div>
-              )}
-
-              {scanResult && !isScanning && (
-                <>
-                  {/* COMPARISON DELTA BANNER: Highlighting additions, deletions, score shifts */}
-                  {regionalComparison && regionalComparison.hasChanges && (
-                    <div className="bg-slate-900 text-white p-6 rounded-md shadow-sm border-l-4 border-indigo-500 space-y-4">
-                      <div className="flex items-center justify-between border-b border-white/10 pb-2">
-                        <div className="flex items-center gap-2">
-                          <Activity size={14} className="text-indigo-400 animate-pulse" />
-                          <span className="text-[10px] tracking-wider uppercase font-bold text-slate-300">HISTORICAL SCAN COMPARE REPORT ({activeRegion})</span>
-                        </div>
-                        <span className="text-[9px] font-mono text-slate-400 uppercase">
-                          Last Scanned: {new Date(regionalComparison.previousScanTime || "").toLocaleString()}
-                        </span>
-                      </div>
-                      
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-                        <div className="space-y-3">
-                          {regionalComparison.bannerChanged && (
-                            <div className="bg-white/5 p-3 rounded border border-white/10 flex items-start gap-2.5">
-                              <span className="text-amber-400 font-bold shrink-0 mt-0.5">●</span>
-                              <div>
-                                <p className="font-black text-white uppercase text-[9px] tracking-wider">Cookie Banner Modified</p>
-                                <p className="text-slate-300 text-[11px] mt-1 leading-normal">{regionalComparison.bannerDetails}</p>
-                              </div>
-                            </div>
-                          )}
-                          
-                          {regionalComparison.gdprScoreChanged && (
-                            <div className="bg-white/5 p-3 rounded border border-white/10 flex items-start gap-2.5">
-                              <span className="text-indigo-400 font-bold shrink-0 mt-0.5">●</span>
-                              <div>
-                                <p className="font-black text-white uppercase text-[9px] tracking-wider">Compliance Rating Fluctuated</p>
-                                <p className="text-slate-300 text-[11px] mt-1 leading-normal">{regionalComparison.gdprScoreDetails}</p>
-                              </div>
-                            </div>
-                          )}
-
-                          {!regionalComparison.bannerChanged && !regionalComparison.gdprScoreChanged && (
-                            <p className="text-slate-400 italic text-[11px] mt-2">
-                              No core structural rating shifts detected. General compliance rating remains stable.
-                            </p>
-                          )}
-                        </div>
-
-                        <div className="space-y-2">
-                          <p className="font-black uppercase text-[9px] tracking-wider text-slate-400">Cookie Inventory Modifications</p>
-                          <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1 text-[11px]">
-                            {regionalComparison.cookieChanges && regionalComparison.cookieChanges.length > 0 ? (
-                              regionalComparison.cookieChanges.map((change: any, cidx: number) => (
-                                <div key={cidx} className="flex items-center justify-between bg-white/5 p-2 rounded border border-white/5 gap-2">
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <span className={`px-1.5 py-0.5 text-[8px] font-black uppercase tracking-wider rounded shrink-0 ${
-                                      change.type === 'added' ? 'bg-emerald-500/20 text-emerald-300' :
-                                      change.type === 'removed' ? 'bg-red-500/20 text-red-300' : 'bg-amber-500/20 text-amber-300'
-                                    }`}>
-                                      {change.type}
-                                    </span>
-                                    <span className="font-mono text-slate-200 truncate">{change.name}</span>
-                                  </div>
-                                  <span className="text-[10px] text-slate-400 text-right shrink-0">{change.details}</span>
-                                </div>
-                              ))
-                            ) : (
-                              <p className="text-slate-500 italic text-[11px]">No cookies added or deleted since last scan.</p>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Active inventory label bar */}
-                  <div className="flex flex-col sm:flex-row justify-between sm:items-end gap-4">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[10px] bg-indigo-100 text-indigo-800 font-bold px-2 py-0.5 rounded-sm uppercase tracking-wider">DOMAIN AUDIT REPORT</span>
-                        <span className="text-xs font-mono text-slate-400">Scanned Hostname: {scanResult.domain}</span>
-                      </div>
-                      <h2 className="text-3xl font-light text-slate-900 leading-tight">
-                        Discovered Cookies <span className="text-indigo-600 font-black">[{activeResult?.cookies?.length ?? 0}]</span>
-                      </h2>
-                    </div>
-
-                    {/* Filter Pills */}
-                    <div className="flex flex-wrap gap-1 bg-white border border-slate-200 p-1 rounded-md text-xs">
-                      {[
-                        { key: "all", label: "All Cookies" },
-                        { key: "strictly_necessary", label: "Essential" },
-                        { key: "performance", label: "Analytics" },
-                        { key: "targeting", label: "Marketing" }
-                      ].map((tabInfo) => (
-                        <button
-                          key={tabInfo.key}
-                          onClick={() => setCookieFilter(tabInfo.key)}
-                          className={`px-3 py-1 rounded-sm font-bold transition-all cursor-pointer uppercase text-[10px] tracking-wider ${cookieFilter === tabInfo.key ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"}`}
-                        >
-                          {tabInfo.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Cookies Inventory Table */}
-                  <div className="bg-white border border-slate-200 rounded-md overflow-hidden flex flex-col shadow-sm">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left border-collapse">
-                        <thead>
-                          <tr className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase font-bold text-slate-400 tracking-wider">
-                            <th className="px-6 py-4">Cookie Identifier</th>
-                            <th className="px-6 py-4">Source Channel</th>
-                            <th className="px-6 py-4">Classification</th>
-                            <th className="px-6 py-4">Purpose Definition</th>
-                            <th className="px-6 py-4 text-right">Duration</th>
-                          </tr>
-                        </thead>
-                        <tbody className="text-xs divide-y divide-slate-100">
-                          {filteredCookies.map((cookie, idx) => (
-                            <tr key={idx} className="hover:bg-slate-50 transition-colors">
-                              <td className="px-6 py-4 space-y-1">
-                                <div className="font-mono font-bold text-slate-900 text-sm break-all">{cookie.name}</div>
-                                <div className="flex gap-2 text-[9px] text-slate-400 font-mono">
-                                  <span>{cookie.domain}</span>
-                                  {cookie.secure && <span className="text-emerald-600 font-black text-[8px]">SECURE</span>}
-                                  {cookie.httpOnly && <span className="text-indigo-600 font-black text-[8px]">HTTP_ONLY</span>}
-                                </div>
-                              </td>
-                              <td className="px-6 py-4">
-                                {cookie.source === "http_header" ? (
-                                  <span className="text-[10px] uppercase font-bold tracking-widest text-indigo-700 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-sm">HTTP Header</span>
-                                ) : (
-                                  <span className="text-[10px] uppercase font-bold tracking-widest text-cyan-700 bg-cyan-50 border border-cyan-100 px-2 py-0.5 rounded-sm">Predicted Script</span>
-                                )}
-                              </td>
-                              <td className="px-6 py-4">
-                                {getCookieClassificationBadge(cookie.classification)}
-                              </td>
-                              <td className="px-6 py-4 text-slate-500 max-w-xs leading-normal">
-                                {cookie.purpose}
-                              </td>
-                              <td className="px-6 py-4 text-right text-slate-600 font-bold font-mono whitespace-nowrap">
-                                {cookie.expiry}
-                              </td>
-                            </tr>
-                          ))}
-
-                          {filteredCookies.length === 0 && (
-                            <tr>
-                              <td colSpan={5} className="py-12 text-center text-slate-400 font-bold bg-slate-50/50 uppercase tracking-wider text-[11px]">
-                                No cookies matching this category discovered.
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    <div className="border-t border-slate-100 p-4 bg-slate-50 flex justify-between items-center text-[10px] text-slate-400 font-bold uppercase tracking-wider">
-                      <span>Inventory Length: {filteredCookies.length} detected files</span>
-                      <span>GDPR Compliant Audited List</span>
-                    </div>
-                  </div>
-
-                  {/* DOM Consent Banner Mockup */}
-                  <div className="bg-white border border-slate-200 rounded-md p-6 shadow-sm space-y-4">
-                    <div className="flex justify-between items-center border-b border-slate-100 pb-3">
-                      <div className="space-y-0.5">
-                        <span className="text-[9px] font-bold uppercase tracking-widest text-indigo-600">DOM RECONSTRUCTION</span>
-                        <h3 className="font-bold text-slate-900 text-sm">Discovered Banner Interface</h3>
-                      </div>
-                      {activeResult?.bannerDetected && (
-                        <span className="text-[9px] font-bold uppercase tracking-widest bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-sm font-black">
-                          {activeResult.bannerType} Active
-                        </span>
-                      )}
-                    </div>
-
-                    {activeResult?.bannerDetected && activeResult.bannerDetails ? (
-                      <div className="bg-slate-50 border border-slate-200 rounded-sm p-5 space-y-4 relative">
-                        <div className="space-y-1.5 max-w-3xl">
-                          <h4 className="font-bold text-slate-900 text-base flex items-center gap-2">
-                            <div className="w-2 h-2 rounded-full bg-indigo-600"></div>
-                            {activeResult.bannerDetails.title}
-                          </h4>
-                          <p className="text-xs text-slate-600 leading-relaxed">
-                            {activeResult.bannerDetails.description}
-                          </p>
-                        </div>
-
-                        {/* Interactive checkboxes demo */}
-                        <div className="border-t border-slate-200 pt-3 flex flex-wrap gap-x-6 gap-y-2 text-xs">
-                          <label className="flex items-center gap-2 text-slate-700 font-bold">
-                            <input type="checkbox" checked disabled className="rounded border-slate-300 text-indigo-600" />
-                            <span>Strictly Necessary (Always Enabled)</span>
-                          </label>
-                          <label className="flex items-center gap-2 text-slate-600 font-medium">
-                            <input type="checkbox" defaultChecked={activeResult.complianceChecklist?.noPreCheckedBoxes ? false : true} className="rounded border-slate-300 text-indigo-600" />
-                            <span>Performance & Traffic Analytics</span>
-                          </label>
-                          <label className="flex items-center gap-2 text-slate-600 font-medium">
-                            <input type="checkbox" defaultChecked={activeResult.complianceChecklist?.noPreCheckedBoxes ? false : true} className="rounded border-slate-300 text-indigo-600" />
-                            <span>Targeting & Remarketing</span>
-                          </label>
-                        </div>
-
-                        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-slate-200">
-                          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                            Preference center link validated
-                          </span>
-
-                          <div className="flex items-center gap-2">
-                            {activeResult.bannerDetails.hasRejectAll && (
-                              <button className="px-4 py-2 bg-white hover:bg-slate-100 text-slate-700 font-bold text-[10px] uppercase tracking-wider rounded-sm border border-slate-300 shadow-sm transition-all cursor-pointer">
-                                Reject All
-                              </button>
-                            )}
-                            {activeResult.bannerDetails.hasAcceptAll && (
-                              <button className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-[10px] uppercase tracking-wider rounded-sm border border-slate-950 shadow-sm transition-all cursor-pointer">
-                                Accept All
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="border border-dashed border-slate-200 p-8 text-center text-slate-400 text-xs uppercase tracking-widest font-bold bg-slate-50">
-                        No cookie consent overlay discovered. Default tracking cookies are dropped directly on visit in this region.
-                      </div>
-                    )}
-                  </div>
-                </>
-              )}
-            </section>
-
-             {/* Right Sidebar: Tech summary and warnings */}
-             <aside className="w-full lg:w-72 bg-white border-t lg:border-t-0 lg:border-l border-slate-200 p-8 flex flex-col gap-8 shrink-0">
-               
-               <section className="space-y-4">
-                 <h2 className="text-[10px] uppercase font-bold tracking-[0.2em] text-slate-400">Scan Metrics</h2>
-                 
-                 {activeResult ? (
-                   <div className="space-y-4">
-                     <div className="space-y-1">
-                       <div className="flex justify-between items-center text-xs">
-                         <span className="text-slate-500">Contacted Hosts</span>
-                         <span className="font-bold">{activeResult.cookies && activeResult.cookies.length > 3 ? "06" : "01"}</span>
-                       </div>
-                       <div className="w-full bg-slate-100 h-1">
-                         <div className="bg-indigo-600 h-full w-[60%]"></div>
-                       </div>
-                     </div>
-
-                     <div className="space-y-1">
-                       <div className="flex justify-between items-center text-xs">
-                         <span className="text-slate-500">Discovered Trackers</span>
-                         <span className="font-bold">{activeResult.scriptsFound ? activeResult.scriptsFound.length : 0}</span>
-                       </div>
-                       <div className="w-full bg-slate-100 h-1">
-                         <div className="bg-indigo-600 h-full" style={{ width: `${((activeResult.scriptsFound ? activeResult.scriptsFound.length : 0) / 8) * 100}%` }}></div>
-                       </div>
-                     </div>
-
-                     <div className="space-y-1">
-                       <div className="flex justify-between items-center text-xs">
-                         <span className="text-slate-500">Secure Protocol</span>
-                         <span className="font-bold text-emerald-600">HTTPS Active</span>
-                       </div>
-                       <div className="w-full bg-slate-100 h-1">
-                         <div className="bg-emerald-500 h-full w-full"></div>
-                       </div>
-                     </div>
-                   </div>
-                 ) : (
-                   <p className="text-xs text-slate-400 italic">No scrape statistics.</p>
-                 )}
-               </section>
-
-               {/* Security Headers */}
-               {activeResult && activeResult.securityHeaders && (
-                 <section className="space-y-4">
-                   <h2 className="text-[10px] uppercase font-bold tracking-[0.2em] text-slate-400">HTTP Security</h2>
-                   
-                   <div className="grid grid-cols-2 gap-2 text-[11px]">
-                     <div className={`p-2 border.5 rounded-sm ${activeResult.securityHeaders.csp ? "bg-emerald-50 border-emerald-100 text-emerald-900" : "bg-red-50 border-red-100 text-red-900"}`}>
-                       <div className="font-bold">CSP</div>
-                       <div className="text-[9px] text-slate-500">{activeResult.securityHeaders.csp ? "Enabled" : "Missing"}</div>
-                     </div>
-                     <div className={`p-2 border.5 rounded-sm ${activeResult.securityHeaders.hsts ? "bg-emerald-50 border-emerald-100 text-emerald-900" : "bg-red-50 border-red-100 text-red-900"}`}>
-                       <div className="font-bold">HSTS</div>
-                       <div className="text-[9px] text-slate-500">{activeResult.securityHeaders.hsts ? "Active" : "Missing"}</div>
-                     </div>
-                     <div className={`p-2 border.5 rounded-sm ${activeResult.securityHeaders.xContentTypeOptions ? "bg-emerald-50 border-emerald-100 text-emerald-900" : "bg-red-50 border-red-100 text-red-900"}`}>
-                       <div className="font-bold">X-Content</div>
-                       <div className="text-[9px] text-slate-500">{activeResult.securityHeaders.xContentTypeOptions ? "nosniff" : "Missing"}</div>
-                     </div>
-                     <div className={`p-2 border.5 rounded-sm ${activeResult.securityHeaders.referrerPolicy ? "bg-emerald-50 border-emerald-100 text-emerald-900" : "bg-red-50 border-red-100 text-red-900"}`}>
-                       <div className="font-bold">Referrer</div>
-                       <div className="text-[9px] text-slate-500">{activeResult.securityHeaders.referrerPolicy ? "Enabled" : "Missing"}</div>
-                     </div>
-                   </div>
-                 </section>
-               )}
-
-               {/* Actionable Remedies */}
-               <section className="space-y-4">
-                 <h2 className="text-[10px] uppercase font-bold tracking-[0.2em] text-slate-400">Remediation Steps</h2>
-                 
-                 {activeResult && activeResult.recommendations && activeResult.recommendations.length > 0 ? (
-                   <div className="space-y-3">
-                     {activeResult.recommendations.map((rec, ridx) => (
-                       <div key={ridx} className="p-3 border border-slate-200 bg-slate-50/50 rounded-sm flex gap-3">
-                         <div className={`w-1 shrink-0 rounded-full ${rec.severity === 'critical' ? 'bg-red-500' : 'bg-amber-500'}`}></div>
-                         <div className="space-y-1 min-w-0">
-                           <p className="text-[10px] font-black uppercase tracking-wider text-slate-700 truncate">{rec.category}</p>
-                           <p className="text-[10px] text-slate-500 leading-snug">{rec.issue}</p>
-                           <p className="text-[9px] text-indigo-600 font-semibold leading-tight pt-1">{rec.fix}</p>
-                         </div>
-                       </div>
-                     ))}
-                   </div>
-                 ) : (
-                   <div className="p-3 border border-slate-100 rounded text-center text-xs text-slate-400 uppercase tracking-widest font-bold">
-                     Zero vulnerabilities
-                   </div>
-                 )}
-               </section>
-             </aside>
-          </div>
+              {s.pageErrors.length > 0 && <details className="mt-1 text-xs text-zinc-500"><summary>Page errors</summary>{s.pageErrors.map((e, i) => <div key={i}>{e.url}: {e.error}</div>)}</details>}
+            </div>
+          ))}
         </div>
-        ) : (
-          /* TAB 2: SCANS HISTORY CATALOG */
-          <div className="flex-1 p-8 bg-slate-50 space-y-6">
-            <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-4">
-              <div className="space-y-1">
-                <span className="text-[10px] bg-indigo-100 text-indigo-800 font-bold px-2 py-0.5 rounded-sm uppercase tracking-wider">DATABASE ARCHIVE</span>
-                <h2 className="text-3xl font-light text-slate-900 leading-tight">
-                  Audit History <span className="text-indigo-600 font-black">Registry</span>
-                </h2>
-                <p className="text-xs text-slate-500">
-                  Secure local log files matching scanned target hostnames. Complies with strict Right to Erasure rules.
-                </p>
-              </div>
+      )}
+      {tab === "cookies" && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1.5">Name</th><th className="px-2">Domain</th><th className="px-2">Category (KB)</th><th className="px-2">OneTrust group</th><th className="px-2">Expires</th>{sids.map((x) => <th key={x} className="px-2 text-center">{x}</th>)}<th className="px-2">After reject</th><th className="px-2">Value shape</th></tr></thead>
+            <tbody>
+              {cookieRows.map(({ c, in: inS, after }) => (
+                <tr key={c.name + c.domain} className="border-b border-zinc-100">
+                  <td className="px-2 py-1 font-mono">{c.name}</td><td className="px-2">{c.domain} <span className="text-zinc-400">{c.party}</span></td>
+                  <td className="px-2">{c.kbCategory}{c.kbPlatform ? ` · ${c.kbPlatform}` : ""}</td>
+                  <td className="px-2">{c.otCategory ? `${c.otCategory}${ot?.groupNames?.[c.otCategory] ? ` · ${ot.groupNames[c.otCategory]}` : ""}` : ot?.cookieGroups ? <span className="text-zinc-400">not listed</span> : ""}</td>
+                  <td className="px-2 tabular-nums">{c.expiresDays === null ? "session" : `${c.expiresDays} d`}</td>
+                  {sids.map((x) => <td key={x} className="px-2 text-center">{inS[x] ? "●" : ""}</td>)}
+                  <td className="px-2">{after ? "set/refreshed" : ""}</td><td className="px-2 text-zinc-500">{c.valueShape}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="mt-2 text-xs text-zinc-500">Cookie values are never stored; only their shape and a hash.</p>
+        </div>
+      )}
+      {tab === "trackers" && (
+        <table className="w-full text-xs">
+          <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1.5">Vendor</th><th className="px-2">Category</th><th className="px-2">Hosts</th>{sids.map((x) => <th key={x} className="px-2 text-center">{x}</th>)}<th className="px-2">After reject</th><th className="px-2">Consent Mode</th></tr></thead>
+          <tbody>
+            {trackerRows.map((t) => (
+              <tr key={t.vendor} className="border-b border-zinc-100">
+                <td className="px-2 py-1">{t.vendor}{t.loader && <span className="ml-1 text-zinc-400">(tag loader)</span>}</td><td className="px-2">{t.category}</td>
+                <td className="px-2 text-zinc-600">{[...t.hosts].join(", ")}</td>
+                {sids.map((x) => <td key={x} className="px-2 text-center">{t.in[x] ? "●" : ""}</td>)}
+                <td className="px-2">{t.afterReject ? "yes" : ""}</td><td className="px-2 text-zinc-600">{[...t.gcs].join(" ")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
 
-              <button 
-                onClick={fetchHistoryCatalog}
-                className="px-4 py-2 bg-white hover:bg-slate-100 border border-slate-200 rounded text-xs font-bold uppercase tracking-wider transition-colors cursor-pointer flex items-center gap-2 self-start sm:self-center"
-              >
-                <RotateCcw size={13} />
-                <span>Refresh Registry</span>
+// ------------------------------------------------------------------ issues
+
+function IssuesView({ meta }: { meta: Meta }) {
+  const fnd = useLoad<FlatFinding[]>("/api/findings");
+  const scoredIds = meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id);
+  const [jf, setJf] = useState("scored");
+  const [sev, setSev] = useState("");
+  const [bu, setBu] = useState("");
+  const [showInfo, setShowInfo] = useState(false);
+  const initial = window.location.hash.split("/")[2];
+  const [open, setOpen] = useState<string | null>(initial ?? null);
+  if (!fnd.data) return <p className="text-sm text-zinc-500">{fnd.error ?? "Loading…"}</p>;
+  const bus = [...new Set(fnd.data.map((f) => f.businessUnit).filter(Boolean))].sort();
+  const list = fnd.data.filter((f) => (jf === "scored" ? scoredIds.includes(f.jurisdiction) : jf === "" || f.jurisdiction === jf)
+    && (!sev || f.severity === sev) && (!bu || f.businessUnit === bu) && (showInfo || f.severity !== "info"));
+  const groups = new Map<string, FlatFinding[]>();
+  for (const f of list) groups.set(f.checkId, [...(groups.get(f.checkId) || []), f]);
+  const sorted = [...groups.entries()].map(([id, l]) => ({ id, l, sites: new Set(l.map((x) => x.siteId)).size, sev: SEV_ORDER.indexOf(l.reduce((a, b) => (SEV_ORDER.indexOf(b.severity) < SEV_ORDER.indexOf(a) ? b.severity : a), "info" as Severity)) }))
+    .sort((a, b) => a.sev - b.sev || b.sites - a.sites);
+  return (
+    <Card title="Issues by check" right={<a href="/api/export/findings.csv" className="inline-flex items-center gap-1 text-xs text-sky-700"><Download size={12} /> Export all findings (CSV)</a>}>
+      <div className="mb-3 flex flex-wrap items-center gap-3">
+        <Select label="Jurisdiction" value={jf} onChange={setJf} options={[["scored", `Scored (${scoredIds.join(", ")})`], ["", "All"], ...meta.jurisdictions.map((j) => [j.id, j.id] as [string, string])]} />
+        <Select label="Severity" value={sev} onChange={setSev} options={[["", "All"], ...SEV_ORDER.map((s) => [s, s] as [string, string])]} />
+        <Select label="Organization" value={bu} onChange={setBu} options={[["", "All"], ...bus.map((b) => [b, b] as [string, string])]} />
+        <label className="flex items-center gap-1 text-xs text-zinc-600"><input type="checkbox" checked={showInfo} onChange={(e) => setShowInfo(e.target.checked)} /> Include scan status (blocked, not live)</label>
+      </div>
+      {sorted.length === 0 && <p className="text-sm text-zinc-500">No findings match.</p>}
+      <div className="divide-y divide-zinc-100">
+        {sorted.map(({ id, l, sites }) => {
+          const bySubject = new Map<string, FlatFinding[]>();
+          for (const f of l) bySubject.set(f.subject, [...(bySubject.get(f.subject) || []), f]);
+          const subjects = [...bySubject.entries()].sort((a, b) => new Set(b[1].map((x) => x.siteId)).size - new Set(a[1].map((x) => x.siteId)).size);
+          return (
+            <div key={id} className="py-2">
+              <button className="flex w-full items-center gap-2 text-left" onClick={() => setOpen(open === id ? null : id)}>
+                {open === id ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                <SevBadge s={meta.checks[id]?.severity ?? "info"} />
+                <span className="font-medium">{meta.checks[id]?.title ?? id}</span>
+                <span className="ml-auto text-sm tabular-nums text-zinc-700">{sites} site{sites === 1 ? "" : "s"} · {l.length} finding{l.length === 1 ? "" : "s"}</span>
               </button>
+              {open === id && (
+                <div className="ml-6 mt-2">
+                  <p className="mb-2 text-xs text-zinc-500">{meta.checks[id]?.help}</p>
+                  <table className="w-full text-xs">
+                    <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1">Subject</th><th className="px-2">Sites</th><th className="px-2">Where</th></tr></thead>
+                    <tbody>
+                      {subjects.map(([subj, fs]) => (
+                        <tr key={subj} className="border-b border-zinc-100 align-top">
+                          <td className="px-2 py-1 font-mono">{subj}</td>
+                          <td className="px-2 tabular-nums">{new Set(fs.map((x) => x.siteId)).size}</td>
+                          <td className="px-2">{fs.map((f, i) => <a key={i} href={`#/site/${f.siteId}/${f.jurisdiction}`} className="mr-2 inline-block text-sky-700">{f.siteUrl.replace(/^https?:\/\//, "")} <span className="text-zinc-500">({f.jurisdiction}{f.severity !== meta.checks[id]?.severity ? `, ${f.severity}` : ""})</span></a>)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
 
-            {isLoadingHistory ? (
-              <div className="py-20 text-center text-xs uppercase tracking-widest font-bold text-slate-400 animate-pulse">
-                Querying Server Logs Storage...
-              </div>
-            ) : historyCatalog.length === 0 ? (
-              <div className="bg-white border border-slate-200 rounded-md p-12 text-center max-w-xl mx-auto space-y-4">
-                <Database size={32} className="text-slate-300 mx-auto" />
-                <h3 className="font-bold text-slate-700 text-base">No scan records saved</h3>
-                <p className="text-xs text-slate-500 leading-relaxed max-w-sm mx-auto">
-                  Scan a website using the address box above to start building your compliance database and comparison logs.
-                </p>
-                <button
-                  onClick={() => handlePresetClick("trimble.com")}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] uppercase tracking-widest rounded transition-colors cursor-pointer"
-                >
-                  Scan trimble.com now
-                </button>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {historyCatalog.map((sum) => {
-                  const isExpanded = expandedDomain === sum.domain;
-                  return (
-                    <div key={sum.domain} className="bg-white border border-slate-200 rounded-md overflow-hidden shadow-sm hover:border-slate-300 transition-all">
-                      <div 
-                        onClick={() => fetchDomainRuns(sum.domain)}
-                        className="p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-6 cursor-pointer hover:bg-slate-50/50 transition-colors"
-                      >
-                        <div className="space-y-1 flex-1 min-w-0">
-                          <h3 className="font-bold text-lg text-slate-900 flex items-center gap-2">
-                            <Building size={16} className="text-slate-400" />
-                            <span className="truncate">{sum.domain}</span>
-                          </h3>
-                          <p className="text-[10px] text-slate-400 font-mono">
-                            Target URL: <span className="text-slate-600 break-all">{sum.url}</span>
-                          </p>
-                        </div>
+// ------------------------------------------------------------------ scans (runs)
 
-                        <div className="flex flex-wrap items-center gap-4 text-xs shrink-0">
-                          <div className="bg-slate-50 p-2 rounded text-center min-w-[70px] border border-slate-100">
-                            <span className="text-[8px] uppercase text-slate-400 font-bold">GDPR Score</span>
-                            <p className="font-black text-slate-800 text-sm">{sum.gdprScore}%</p>
-                          </div>
-                          
-                          <div className="bg-slate-50 p-2 rounded text-center min-w-[70px] border border-slate-100">
-                            <span className="text-[8px] uppercase text-slate-400 font-bold">Saved Runs</span>
-                            <p className="font-black text-indigo-600 text-sm">{sum.scanCount}</p>
-                          </div>
-
-                          <div className="bg-slate-50 p-2 rounded text-center min-w-[70px] border border-slate-100">
-                            <span className="text-[8px] uppercase text-slate-400 font-bold">Cookies</span>
-                            <p className="font-black text-slate-700 text-sm">{sum.cookieCount}</p>
-                          </div>
-
-                          <div className={`px-2.5 py-1.5 rounded-sm font-bold text-[10px] uppercase border tracking-wider ${
-                            sum.bannerDetected ? "bg-emerald-50 border-emerald-100 text-emerald-800" : "bg-amber-50 border-amber-100 text-amber-800"
-                          }`}>
-                            {sum.bannerDetected ? `${sum.bannerType} Active` : "No Banner Detected"}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-3 self-end md:self-center shrink-0">
-                          <button
-                            onClick={(e) => deleteDomainHistory(sum.domain, e)}
-                            className="p-2 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
-                            title="Purge Domain Data (Right to Erasure GDPR)"
-                          >
-                            <Trash2 size={15} />
-                          </button>
-                          
-                          <div className="text-slate-400">
-                            {isExpanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Expanded Section showing previous runs logs */}
-                      {isExpanded && (
-                        <div className="border-t border-slate-100 bg-slate-50/50 p-6 space-y-4">
-                          <div className="flex justify-between items-center pb-2 border-b border-slate-200">
-                            <h4 className="text-xs font-black uppercase tracking-wider text-slate-500">Recorded Scans Catalog (Latest first)</h4>
-                            <span className="text-[10px] text-slate-400">Select any record below to load into auditor dashboard</span>
-                          </div>
-
-                          <div className="grid grid-cols-1 gap-2.5">
-                            {domainRuns.map((run, rIdx) => (
-                              <div 
-                                key={rIdx} 
-                                onClick={() => loadHistoricRun(run)}
-                                className="bg-white border border-slate-200 hover:border-indigo-400 hover:shadow-sm rounded p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 cursor-pointer transition-all"
-                              >
-                                <div className="space-y-1">
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-xs font-mono font-bold text-slate-700">
-                                      Run #{domainRuns.length - rIdx}
-                                    </span>
-                                    <span className="text-[10px] text-slate-400 font-mono">
-                                      {new Date(run.scannedAt).toLocaleString()}
-                                    </span>
-                                  </div>
-                                  <p className="text-[11px] text-slate-500">
-                                    Discovered {run.cookies ? run.cookies.length : 0} cookies and {run.scriptsFound ? run.scriptsFound.length : 0} active scripts.
-                                  </p>
-                                </div>
-
-                                <div className="flex items-center gap-4 text-xs shrink-0">
-                                  <span className="text-slate-400">GDPR: <strong className="text-slate-800 font-black">{run.complianceScores?.gdpr}%</strong></span>
-                                  <span className="text-slate-400">CCPA: <strong className="text-slate-800 font-black">{run.complianceScores?.ccpa}%</strong></span>
-                                  <span className="text-slate-400">ePrivacy: <strong className="text-slate-800 font-black">{run.complianceScores?.eprivacy}%</strong></span>
-                                  <span className="text-slate-400">Banner: <strong className="text-slate-800 font-black">{run.bannerDetected ? run.bannerType : "None"}</strong></span>
-
-                                  <span className="text-indigo-600 hover:text-indigo-800 font-bold uppercase text-[10px] tracking-wider pl-2 flex items-center gap-1">
-                                    <span>Load Run</span>
-                                    <ArrowRight size={10} />
-                                  </span>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+function RunsView({ meta }: { meta: Meta }) {
+  const runs = useLoad<Run[]>("/api/runs");
+  const [passId, setPassId] = useState(meta.passes[0].id);
+  const [maxPages, setMaxPages] = useState(String(meta.settings.maxPages));
+  const [fresh, setFresh] = useState(false);
+  const [egress, setEgress] = useState<any>(null);
+  const [checking, setChecking] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(meta.activeRun);
+  const active = useLoad<Run>(activeId ? `/api/runs/${activeId}` : null);
+  useEffect(() => {
+    if (!activeId) return;
+    const t = setInterval(() => { active.reload(); runs.reload(); }, 2000);
+    return () => clearInterval(t);
+  }, [activeId]);
+  useEffect(() => { if (active.data && active.data.state !== "running") setTimeout(() => setActiveId(null), 2500); }, [active.data?.state]);
+  const checkLoc = async () => { setChecking(true); try { setEgress(await api("/api/egress")); } catch (e: any) { setMsg(e.message); } setChecking(false); };
+  const start = async () => {
+    setMsg(null);
+    try { const r = await api<Run>("/api/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ passId, maxPages: Number(maxPages), freshCrawl: fresh }) }); setActiveId(r.id); runs.reload(); }
+    catch (e: any) { setMsg(e.message); }
+  };
+  const resume = async (id: string) => { try { const r = await api<Run>(`/api/runs/${id}/resume`, { method: "POST" }); setActiveId(r.id); } catch (e: any) { setMsg(e.message); } };
+  const cancel = async (id: string) => { try { await api(`/api/runs/${id}/cancel`, { method: "POST" }); } catch (e: any) { setMsg(e.message); } };
+  const run = active.data;
+  return (
+    <div className="space-y-4">
+      <Card title="Start a pass">
+        <ol className="mb-3 list-decimal space-y-0.5 pl-5 text-sm text-zinc-700">
+          {meta.passes.map((p) => <li key={p.id}><span className="font-medium">{p.label.replace(/^\d+\.\s*/, "")}</span> → {meta.jurisdictions.find((j) => j.id === p.jurisdiction)?.name}. Network: {p.network}.</li>)}
+        </ol>
+        <div className="flex flex-wrap items-end gap-3">
+          <Select label="Pass" value={passId} onChange={setPassId} options={meta.passes.map((p) => [p.id, p.label] as [string, string])} />
+          <label className="flex items-center gap-1.5 text-xs text-zinc-600">Pages per site <input type="number" min={1} max={50} className="w-16 rounded border border-zinc-300 px-2 py-1 text-sm" value={maxPages} onChange={(e) => setMaxPages(e.target.value)} /></label>
+          <label className="flex items-center gap-1 text-xs text-zinc-600"><input type="checkbox" checked={fresh} onChange={(e) => setFresh(e.target.checked)} /> Rediscover pages</label>
+          <button onClick={checkLoc} className="inline-flex items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm"><Globe size={14} /> {checking ? "Checking…" : "Check location"}</button>
+          <button onClick={start} disabled={!!activeId} className="inline-flex items-center gap-1 rounded bg-zinc-900 px-3 py-1.5 text-sm text-white disabled:opacity-40"><Play size={14} /> Start pass</button>
+        </div>
+        {egress && (
+          <div className="mt-3 text-sm">
+            <div className="text-zinc-700">This machine appears to be in: <b>{egress.egress.country ?? "?"}{egress.egress.region ? `-${egress.egress.region}` : ""}</b> {egress.egress.city ? `(${egress.egress.city})` : ""}</div>
+            <ul className="mt-1 text-xs">
+              {egress.passes.map((p: any) => <li key={p.passId} className={p.ok ? "text-[#006c10]" : "text-zinc-500"}>{p.ok ? "✓" : "✗"} {meta.passes.find((x) => x.id === p.passId)?.label}: {p.reason}</li>)}
+            </ul>
           </div>
         )}
+        {msg && <p className="mt-2 text-sm text-[#a12324]">{msg}</p>}
+      </Card>
+      {run && (
+        <Card title={`Run ${run.id}`} right={<span className="text-xs">{run.state}{run.state === "running" && <button onClick={() => cancel(run.id)} className="ml-2 inline-flex items-center gap-1 rounded border border-zinc-300 px-2 py-0.5"><Square size={10} /> Stop</button>}</span>}>
+          <div className="mb-2 text-sm">{run.completed.length} / {run.siteIds.length} sites done{run.failed.length ? ` · ${run.failed.length} failed` : ""}</div>
+          <div className="mb-2 h-2 w-full rounded-full bg-zinc-100"><div className="h-2 rounded-full bg-zinc-800" style={{ width: `${(run.completed.length / Math.max(1, run.siteIds.length)) * 100}%` }} /></div>
+          {run.pauseReason && <p className="mb-2 text-sm text-[#7a5200]">{run.pauseReason}</p>}
+          {run.progress.map((p) => <div key={p.siteId} className="text-xs text-zinc-600">{p.siteId}: {p.step}</div>)}
+          <pre className="mt-2 max-h-72 overflow-auto rounded bg-zinc-900 p-2 text-[11px] text-zinc-100">{(run.log ?? []).slice(-200).join("\n")}</pre>
+        </Card>
+      )}
+      <Card title="Past runs">
+        {!runs.data?.length ? <p className="text-sm text-zinc-500">No runs yet.</p> : (
+          <table className="w-full text-sm">
+            <thead className="bg-zinc-50 text-left text-xs text-zinc-600"><tr><th className="px-2 py-1.5">Started</th><th className="px-2">Pass</th><th className="px-2">State</th><th className="px-2">Sites</th><th className="px-2">Location</th><th /></tr></thead>
+            <tbody>
+              {runs.data.map((r) => (
+                <tr key={r.id} className="border-b border-zinc-100">
+                  <td className="px-2 py-1.5 text-zinc-600">{fmtDate(r.startedAt)}</td><td className="px-2">{r.passId} → {r.jurisdiction}</td>
+                  <td className="px-2">{r.state}{r.pauseReason && <div className="text-xs text-[#7a5200]">{r.pauseReason}</div>}</td>
+                  <td className="px-2 tabular-nums">{r.completed.length}/{r.siteIds.length}</td>
+                  <td className="px-2 text-xs text-zinc-600">{r.egress?.country ?? ""}{r.egress?.region ? `-${r.egress.region}` : ""}</td>
+                  <td className="px-2 text-right">
+                    {(r.state === "paused" || r.state === "cancelled" || r.state === "failed") && !activeId && <button onClick={() => resume(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Resume</button>}
+                    {r.state === "running" && r.id !== activeId && <button onClick={() => setActiveId(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Watch</button>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
+    </div>
+  );
+}
 
-        {/* Footer */}
-        <footer className="h-10 bg-slate-900 flex items-center px-8 justify-between text-white shrink-0 border-t border-slate-950">
-          <div className="flex gap-4 items-center">
-            <span className="text-[9px] uppercase tracking-widest font-bold text-slate-500">System State:</span>
-            <span className="text-[9px] text-emerald-400 uppercase font-bold flex items-center gap-1">
-              <CheckCircle size={10} />
-              <span>Durable Cloud Compliance Engine Active</span>
-            </span>
-          </div>
-          <div className="text-[9px] text-slate-500 uppercase tracking-wider hidden sm:block">
-            SECURITY COMPLIANCE AUDITOR &copy; {new Date().getFullYear()} DATA PRIVACY COMPLIANT SYSTEM
-          </div>
-        </footer>
+// ------------------------------------------------------------------ import
 
-      </div>
+function ImportView() {
+  const sites = useLoad<Site[]>("/api/sites");
+  const [csv, setCsv] = useState("");
+  const [preview, setPreview] = useState<any>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const send = async (dryRun: boolean) => {
+    setMsg(null);
+    try {
+      const r = await api<any>(`/api/import${dryRun ? "?dryRun=1" : ""}`, { method: "POST", headers: { "content-type": "text/csv" }, body: csv });
+      setPreview(r);
+      if (!dryRun) { setMsg(`Saved ${r.report.imported} site(s).`); sites.reload(); }
+    } catch (e: any) { setMsg(e.message); }
+  };
+  const r = preview?.report;
+  return (
+    <div className="space-y-4">
+      <Card title="Load a site list">
+        <p className="mb-2 text-sm text-zinc-700">CSV with a header row. Recognised columns: <code>Domain</code>/<code>url</code>, <code>Organization</code>/<code>business_unit</code>, <code>Owners</code>/<code>owner_names</code>, and optional <code>environment</code>, <code>seed_paths</code>, <code>max_pages</code>, <code>reject_selector</code>, <code>accept_selector</code>, <code>trimble_owned</code>. Loading replaces the current list. Scan results are kept.</p>
+        <div className="mb-2 flex items-center gap-2">
+          <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm"><Upload size={14} /> Choose file
+            <input type="file" accept=".csv,text/csv" className="hidden" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setCsv(await f.text()); }} />
+          </label>
+          <button onClick={() => send(true)} disabled={!csv} className="rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm disabled:opacity-40">Preview</button>
+          <button onClick={() => send(false)} disabled={!csv} className="rounded bg-zinc-900 px-3 py-1.5 text-sm text-white disabled:opacity-40">Save list</button>
+          {msg && <span className="text-sm text-zinc-700">{msg}</span>}
+        </div>
+        <textarea className="h-40 w-full rounded border border-zinc-300 p-2 font-mono text-xs" placeholder="Domain,Organization,Owners" value={csv} onChange={(e) => setCsv(e.target.value)} />
+      </Card>
+      {r && (
+        <Card title={preview.saved ? "Saved" : "Preview"}>
+          <ul className="space-y-1 text-sm text-zinc-700">
+            <li>{r.totalRows} rows → <b>{r.imported}</b> sites{r.invalid.length ? ` · ${r.invalid.length} invalid` : ""}{r.skippedEmpty ? ` · ${r.skippedEmpty} empty` : ""}</li>
+            {r.duplicates.length > 0 && <li>Exact duplicates merged: {r.duplicates.map((d: any) => d.url).join(", ")}</li>}
+            {r.removed.length > 0 && <li>On the removed list: {r.removed.map((d: any) => d.url).join(", ")}</li>}
+            {r.held.length > 0 && <li>Held (not Trimble-owned): {r.held.map((d: any) => d.url).join(", ")}</li>}
+            <li>www/apex pairs (kept separate, linked): {r.wwwPairs.length}{r.wwwPairs.filter((p: any) => p.conflict).map((p: any) => <div key={p.www} className="text-xs text-[#7a5200]">⚠ {p.apex} ↔ {p.www}: {p.conflict}</div>)}</li>
+            <li>Path-scoped sites: {r.pathScoped.length} · Non-production: {r.nonProduction.length} · Archived organization: {r.archivedOrg.length} · No owner: {r.noOwner}</li>
+            {r.invalid.length > 0 && <li className="text-[#a12324]">Invalid: {r.invalid.map((x: any) => `row ${x.row} “${x.value}”`).join(", ")}</li>}
+          </ul>
+        </Card>
+      )}
+      <Card title={`Current list (${sites.data?.length ?? 0})`}>
+        <table className="w-full text-sm">
+          <thead className="bg-zinc-50 text-left text-xs text-zinc-600"><tr><th className="px-2 py-1.5">URL</th><th className="px-2">Organization</th><th className="px-2">Owners</th><th className="px-2">Env</th><th className="px-2">Notes</th></tr></thead>
+          <tbody>
+            {(sites.data ?? []).map((s) => (
+              <tr key={s.id} className="border-b border-zinc-100">
+                <td className="px-2 py-1"><a href={`#/site/${s.id}`} className="text-sky-700">{s.url}</a></td><td className="px-2">{s.businessUnit}</td>
+                <td className="px-2 text-xs">{s.ownerNames.join(", ")}</td><td className="px-2 text-xs">{s.environment}</td>
+                <td className="px-2 text-xs text-zinc-500">{[s.pairedWith && `paired with ${s.pairedWith}`, s.excludePaths.length && `excludes ${s.excludePaths.join(", ")}`, s.archivedOrg && "archived org", !s.trimbleOwned && "not Trimble-owned (held)"].filter(Boolean).join(" · ")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Card>
     </div>
   );
 }
