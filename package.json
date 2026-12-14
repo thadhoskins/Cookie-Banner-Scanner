@@ -8,6 +8,7 @@
     "dev": "tsx server.ts",
     "scan": "tsx cli.ts scan",
     "import": "tsx cli.ts import",
+    "inventory": "tsx cli.ts inventory",
     "egress": "tsx cli.ts egress",
     "kb:update": "tsx scripts/update-kb.ts",
     "test": "node --import tsx --test tests/*.test.ts",

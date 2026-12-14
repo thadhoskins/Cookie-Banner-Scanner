@@ -1,5 +1,6 @@
 // Command-line entry point:
 //   npm run import -- data/sites/trial.csv [--dry-run]
+//   npm run inventory -- domains.csv dns.csv [--not-owned rogue.csv] [--probe] [--out data/sites/inventory.csv]
 //   npm run egress -- [--pass california]
 //   npm run scan -- --pass texas [--sites data/sites/trial.csv] [--only id1,id2] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
 //   npx tsx cli.ts report [--jurisdiction EU]
@@ -10,7 +11,7 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flag = (name: string) => argv.includes(`--${name}`);
 const opt = (name: string) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : undefined; };
-const VALUE_FLAGS = ["--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction"];
+const VALUE_FLAGS = ["--not-owned", "--out", "--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction"];
 const positional = argv.slice(1).filter((a, i, arr) => !a.startsWith("--") && !VALUE_FLAGS.includes(arr[i - 1]));
 
 if (flag("headful")) process.env.HEADFUL = "true";
@@ -37,6 +38,46 @@ async function main() {
       const file = positional[0] ?? defaultSitesFile();
       if (!file) { console.error("Usage: npm run import -- <file.csv> [--dry-run]"); process.exit(1); }
       importFile(file, !flag("dry-run"));
+      return;
+    }
+    case "inventory": {
+      const inv = await import("./scanner/inventory");
+      const notOwned = opt("not-owned");
+      if (!positional.length && !notOwned) {
+        console.error("Usage: npm run inventory -- <registrar.csv> [dns.csv ...] [--not-owned other.csv] [--probe] [--out file.csv]");
+        process.exit(1);
+      }
+      const read = (f: string) => { if (!fs.existsSync(f)) { console.error(`File not found: ${f}`); process.exit(1); } return fs.readFileSync(f, "utf8"); };
+      const registrar: import("./scanner/inventory").Candidate[] = [];
+      const dnsTexts: string[] = [];
+      const skipped: import("./scanner/inventory").SkippedRecord[] = [];
+      for (const f of positional) {
+        const text = read(f);
+        const kind = inv.detectInventoryKind(text);
+        console.log(`${f}: ${kind ?? "not recognized (needs a Domain Name column, or RecordName and Type columns)"}`);
+        if (kind === "registrar") { const r = inv.fromRegistrar(text); registrar.push(...r.candidates); skipped.push(...r.skipped); }
+        else if (kind === "dns") dnsTexts.push(text);
+        else process.exit(1);
+      }
+      // DNS records take their organization from the registered domain they belong to.
+      const { getDomain } = await import("tldts");
+      const orgByDomain = new Map(registrar.filter((c) => c.organization).map((c) => [getDomain(c.host) || c.host, c.organization]));
+      const dns = dnsTexts.flatMap((t) => { const r = inv.fromDns(t, orgByDomain); skipped.push(...r.skipped); return r.candidates; });
+      const held = notOwned ? inv.fromRegistrar(read(notOwned), { notOwned: true }).candidates : [];
+      let cands = inv.mergeCandidates(registrar, dns, held);
+      if (flag("probe")) {
+        console.log(`Checking ${cands.filter((c) => c.include).length} hosts from this machine (one request each)...`);
+        let last = 0;
+        cands = await inv.probeCandidates(cands, { onProgress: (d, t) => { if (d - last >= 50 || d === t) { last = d; console.log(`  ${d}/${t}`); } } });
+      }
+      const out = opt("out") ?? path.join(SETTINGS.dataDir, "sites", "inventory.csv");
+      fs.mkdirSync(path.dirname(out), { recursive: true });
+      fs.writeFileSync(out, inv.toSiteListCsv(cands));
+      const skippedOut = out.replace(/\.csv$/i, "") + "-skipped.csv";
+      fs.writeFileSync(skippedOut, inv.toSkippedCsv(skipped));
+      console.log("\n" + inv.summarize(cands, skipped));
+      console.log(`\nSite list: ${out}\nSkipped records: ${skippedOut}`);
+      console.log(`Review it (change include to yes or no), then: npm run import -- "${out}"`);
       return;
     }
     case "egress": {

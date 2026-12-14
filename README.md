@@ -77,6 +77,42 @@ npm run import -- data/sites/trial.csv
 
 You can also load the list from the dashboard's **Site list** page.
 
+### From the domain inventory
+
+The domain inventory lists registered domains and DNS records, not websites. The
+`inventory` command turns it into a site list you can review:
+
+1. In the spreadsheet, open each tab and choose **File → Download → Comma-separated
+   values (.csv)**. That downloads the current tab only. Save the files in `data/sites/`,
+   which git ignores. You need the registered-domains tab and the DNS-records tab. Keep any
+   list of domains held outside the company account (for example "rogue" domains) as a
+   third file.
+2. Build the list. `--probe` sends one request to each host's home page from this machine
+   to find which hosts are live, which redirect, and which don't answer:
+
+   ```bash
+   npm run inventory -- "data/sites/domains.csv" "data/sites/dns.csv" --not-owned "data/sites/rogue.csv" --probe
+   ```
+
+3. Open `data/sites/inventory.csv`. Each row has `include` (yes or no) and a `reason`.
+   Change `include` where you disagree. `inventory-skipped.csv` lists the DNS records that
+   aren't websites (mail, verification, internal addresses and so on) and why.
+4. Import it: `npm run import -- data/sites/inventory.csv`
+
+What it decides:
+- Only active domains are kept. Contact columns (registrant, admin, tech) are never read.
+- DNS records are kept only if they could be a website: A, AAAA, CNAME or alias records
+  that aren't mail, file transfer, VPN, email-sending, verification or internal-only.
+- With `--probe`: a host that redirects to another host isn't scanned; its target is
+  scanned instead, and added if it belongs to a listed domain. A target outside the
+  inventory is left out, and the reason says so. Hosts that don't resolve, refuse the
+  connection, return 404 or 5xx, or don't serve a web page are left out. A host that
+  answers 401 or 403 is kept, because it may only need sign-in.
+- Domains in `--not-owned` are listed with `trimble_owned = no` and aren't scanned until
+  ownership is confirmed.
+- `INVENTORY_ALWAYS_INCLUDE` (default `trimble.com,www.trimble.com`) keeps hosts in
+  whatever the probe says.
+
 ## Run the three passes
 
 Each pass must run from the right location. The scanner checks your public location

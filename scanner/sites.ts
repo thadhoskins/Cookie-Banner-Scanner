@@ -6,7 +6,7 @@ import type { Site } from "./types";
 
 /** Header aliases → canonical field. Matching is case/space/underscore-insensitive. */
 const HEADER_MAP: Record<string, keyof RawRow> = {
-  url: "url", domain: "url", website: "url", site: "url", host: "url",
+  url: "url", domain: "url", domainname: "url", website: "url", site: "url", host: "url",
   name: "name", sitename: "name",
   businessunit: "businessUnit", organization: "businessUnit", organisation: "businessUnit", org: "businessUnit", bu: "businessUnit", division: "businessUnit",
   owners: "owners", owner: "owners", ownernames: "owners", owneremail: "owners", owneremails: "owners",
@@ -16,11 +16,12 @@ const HEADER_MAP: Record<string, keyof RawRow> = {
   rejectselector: "rejectSelector",
   acceptselector: "acceptSelector",
   trimbleowned: "trimbleOwned", owned: "trimbleOwned",
+  include: "include", scan: "include",
 };
 
 interface RawRow {
   url?: string; name?: string; businessUnit?: string; owners?: string; environment?: string;
-  seedPaths?: string; maxPages?: string; rejectSelector?: string; acceptSelector?: string; trimbleOwned?: string;
+  seedPaths?: string; maxPages?: string; rejectSelector?: string; acceptSelector?: string; trimbleOwned?: string; include?: string;
 }
 
 const NON_PROD = /(^|[.-])(dev|develop|stage|staging|stg|uat|preprod|pre-prod|qa|sandbox|e2e|test|int)([.-]|\d|$)|\.netlify\.app$|\.azurewebsites\.net$|\.sandbox\.my\.site\.com$|\.vercel\.app$|\.herokuapp\.com$/i;
@@ -57,6 +58,8 @@ export interface ImportReport {
   totalRows: number;
   imported: number;
   skippedEmpty: number;
+  /** Rows marked include = no (for example by the inventory command). */
+  excluded: number;
   invalid: { row: number; value: string }[];
   duplicates: { url: string; rows: number[] }[];
   removed: { url: string; reason: string }[];
@@ -80,7 +83,7 @@ export function readRemovedList(): Set<string> {
 export function parseSitesCsv(text: string, removed: Set<string> = new Set()): { sites: Site[]; report: ImportReport } {
   const records: string[][] = parse(text, { bom: true, relax_column_count: true, skip_empty_lines: true, trim: true });
   const report: ImportReport = {
-    totalRows: 0, imported: 0, skippedEmpty: 0, invalid: [], duplicates: [], removed: [], held: [],
+    totalRows: 0, imported: 0, skippedEmpty: 0, excluded: 0, invalid: [], duplicates: [], removed: [], held: [],
     wwwPairs: [], pathScoped: [], sharedHosts: [], nonProduction: [], archivedOrg: [], noOwner: 0, mapping: {},
   };
   if (records.length === 0) return { sites: [], report };
@@ -105,6 +108,7 @@ export function parseSitesCsv(text: string, removed: Set<string> = new Set()): {
     const raw: RawRow = {};
     cells.forEach((c, i) => { const k = cols[i]; if (k && c && raw[k] === undefined) raw[k] = c; });
     if (!raw.url) { report.skippedEmpty++; return; }
+    if (raw.include !== undefined && /^(no|false|0|n)$/i.test(raw.include)) { report.excluded++; return; }
     const n = normalizeUrl(raw.url);
     if (!n) { report.invalid.push({ row: rowNo, value: raw.url }); return; }
     if (removed.has(n.url) || removed.has(n.host)) { report.removed.push({ url: n.url, reason: "on removed list" }); return; }
@@ -185,7 +189,7 @@ export function saveSites(sites: Site[]) {
 
 export function formatReport(r: ImportReport): string {
   const lines: string[] = [];
-  lines.push(`Rows read: ${r.totalRows}   Sites: ${r.imported}   Empty: ${r.skippedEmpty}   Invalid: ${r.invalid.length}`);
+  lines.push(`Rows read: ${r.totalRows}   Sites: ${r.imported}   Empty: ${r.skippedEmpty}   Marked include = no: ${r.excluded}   Invalid: ${r.invalid.length}`);
   lines.push(`Column mapping: ${Object.entries(r.mapping).map(([k, v]) => `${k} → ${v}`).join(", ")}`);
   if (r.invalid.length) lines.push(`Invalid rows: ${r.invalid.map((x) => `#${x.row} "${x.value}"`).join(", ")}`);
   if (r.duplicates.length) lines.push(`Exact duplicates merged: ${r.duplicates.map((d) => `${d.url} (rows ${d.rows.join(",")})`).join("; ")}`);
