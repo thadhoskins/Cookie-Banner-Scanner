@@ -1,17 +1,25 @@
-# Cookie Compliance Monitor — Design (Draft v0.2)
+# Cookie Compliance Monitor — Design (Draft v0.3)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.2):**
+**Decisions so far (v0.3):**
 
 | Topic | Decision |
 |---|---|
 | Scale | **500+ sites.** Scanners scale out horizontally; sweeps are scheduled in tiers (§5.6). |
-| OneTrust | **About 10% of sites** use OneTrust. The engine must work without OneTrust: OneTrust verification is an extra layer, not the core (§5.3a). OneTrust sites arrive **in the import**; API credentials are available if needed. The tool **deduplicates** across sources (§4.3). |
+| OneTrust | **About 10% of sites** use OneTrust. The engine must work without OneTrust: OneTrust verification is an extra layer, not the core (§5.3a). Whether a site *should* be on OneTrust is **not part of the assessment**. |
+| Import | **Three sources:** spreadsheet (XLSX), CSV, and the **OneTrust API**. The tool **deduplicates** across all three (§4.1–4.3). |
+| Pages | **Short crawl** per site, staying **inside the target domain** (§5.1a). The sites themselves span many domains. |
 | Geo | **Both methods.** Real regional servers are the main method, since the OneTrust location override only helps the 10% of sites on OneTrust (§5.2). |
 | AI | **Gemini is removed.** A model assists where it helps, but results must be **repeatable and consistent**, so model outputs are stored once and reused, never regenerated per scan (§6.6). |
+| Model vendor | ⚠ **UNRESOLVED (Q8).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
+| Site access | **Allowlisting is possible for some sites but unlikely for most.** The scanner has to load sites the way a normal browser does and detect when it's blocked (§5.5). |
+
+> ⚠ **Open blocker — model vendor (Q8).** Until a vendor is approved, the
+> model-assist features in §6.6 stay designed but disabled. Nothing in
+> phases 0–1, or the core of phases 2–3, depends on them.
 
 ---
 
@@ -103,7 +111,16 @@ list, parts of the UI styling) can be kept.
 
 ### 4.1 Import
 
-CSV/XLSX upload (and later an API sync). Proposed columns:
+Sites come from three sources, all through the same preview → confirm →
+upsert flow:
+
+| Source | How | Typical content |
+|---|---|---|
+| **Spreadsheet (XLSX)** | Upload in the UI. First sheet or a chosen sheet; columns mapped by header, with a mapping step for non-standard headers. | The master site list from web/marketing teams. |
+| **CSV** | Upload in the UI, or `POST /api/imports` for scripted loads. | Exports from other systems. |
+| **OneTrust API** | A scheduled sync (e.g. daily) plus a "Sync now" button (§4.2). | OneTrust domains, domain-script IDs, cookie categories. |
+
+Proposed columns for spreadsheet/CSV:
 
 | Column | Required | Notes |
 |---|---|---|
@@ -114,7 +131,8 @@ CSV/XLSX upload (and later an API sync). Proposed columns:
 | `jurisdictions` | | e.g. `EU;US-CA`. Defaults to the global default set. |
 | `cmp_expected` | | `onetrust`, `none`, `other`. Lets us flag "expected OneTrust, found none". |
 | `onetrust_domain_id` | | The `data-domain-script` GUID. Auto-discovered if blank. |
-| `extra_paths` | | Additional pages to scan, e.g. `/contact;/store`. |
+| `seed_paths` | | Pages that must always be included in the crawl, e.g. `/contact;/store`. |
+| `max_pages` | | Crawl page cap; defaults to the global setting (§5.1a). |
 | `tags` | | Free-form. |
 | `active` | | Paused sites keep history but aren't scanned. |
 
@@ -123,12 +141,25 @@ committing. The import is an upsert keyed on normalized URL.
 
 ### 4.2 OneTrust sites
 
-About 10% of sites are in OneTrust. They arrive **as part of the import**: a
-OneTrust domain export, or rows with `onetrust_domain_id` filled in. API
-credentials are available but **not needed for v1**. The scanner reads each
-OneTrust site's published configuration from the page itself (§5.3b). The
-API can be added later to pull cookie categories directly, or to detect
-sites added to OneTrust but missing from the list.
+About 10% of sites are in OneTrust. **OneTrust API import is in v1**:
+
+- **Credentials** (OAuth client ID/secret) are kept in the secret manager,
+  never in an import file or the repo.
+- **Sync pulls:** the list of OneTrust domains, each domain's domain-script
+  ID, the cookies OneTrust has categorized for it, and its geolocation rules
+  and templates. Exact endpoints and fields are to be confirmed in the Phase 0
+  spike.
+- **Field precedence:** OneTrust is authoritative for OneTrust fields
+  (domain-script ID, categories, rules). The spreadsheet/CSV is authoritative
+  for business fields (BU, owner, tags). Both are configurable.
+- **Fallback:** if the API is unavailable, the scanner still reads each
+  OneTrust site's published configuration from the page itself (§5.3b), so
+  scans never block on the sync.
+- **Mapping:** a OneTrust "domain" is sometimes a bare domain that covers
+  several hosts, so it can map to more than one site. Mapping uses host
+  match, plus the domain-script ID the scanner actually sees on each page.
+  Sites whose observed domain-script ID doesn't match the imported one are
+  flagged (`OT_DOMAIN_ID_MISMATCH`).
 
 ### 4.3 Deduplication
 
@@ -144,6 +175,9 @@ re-uploads), and they will overlap. Sites are deduplicated in three passes:
    check follows redirects. Entries that land on the same final origin are
    merged, with the other URLs kept as **aliases** (e.g.
    `trimble.com/geospatial` → `geospatial.trimble.com`).
+
+4. **OneTrust matching:** a OneTrust domain is matched to existing sites
+   by host, and later confirmed by the domain-script ID seen during a scan.
 
 Merges are **proposed, not silent**. The import preview shows "these 3 rows
 look like 1 site" and an admin confirms. Each field records its **source**
@@ -166,13 +200,44 @@ For each job the worker runs a set of **scenarios**. Each scenario uses a
 
 | Scenario | What it does | What it proves |
 |---|---|---|
-| `S0 first-load` | Load, wait for network idle + settle time, no interaction. | What's set **before consent**. |
-| `S1 reject` | Load, click "Reject All" (or open preferences → reject all → save), then reload and visit the extra pages. | Non-essential cookies/trackers are **blocked after opt-out**, and the choice persists. |
-| `S2 accept` | Load, click "Accept All", reload, then visit the extra pages. | Baseline inventory. Catches cookies OneTrust doesn't know about. |
-| `S3 gpc` | Load with `Sec-GPC: 1` header and `navigator.globalPrivacyControl = true`. | California (and other US states) require honoring opt-out preference signals. |
+| `S0 no-consent` | Load the landing page, wait for network idle + settle time, then browse the crawl pages **without touching the banner**. | What's set **before consent**, including on deep pages a visitor might land on from search. |
+| `S1 reject` | Load, click "Reject All" (or open preferences → reject all → save), reload, then browse the crawl pages. | Non-essential cookies/trackers are **blocked after opt-out** on every page, and the choice persists. |
+| `S2 accept` | Load, click "Accept All", reload, then browse the crawl pages. | Baseline inventory. Catches cookies OneTrust (or the KB) doesn't know about. |
+| `S3 gpc` | Browse the crawl pages with `Sec-GPC: 1` header and `navigator.globalPrivacyControl = true`. | California (and other US states) require honoring opt-out preference signals. |
 
 Which scenarios run is set **per jurisdiction** (e.g. EU: S0/S1/S2;
-US-CA: S0/S1/S2/S3).
+US-CA: S0/S1/S2/S3). Every observation records **which page** it came from.
+
+### 5.1a Short crawl
+
+Page discovery runs **separately from the scenarios**. The page list is
+built once, then reused by every scenario and jurisdiction, so all of them
+test the same pages.
+
+- **Scope — stay in the target domain [ASSUMPTION: exact host].** Only links
+  on the site's own hostname (plus its `www.` twin and its aliases from
+  §4.3) are followed. For `geospatial.trimble.com`, links to
+  `www.trimble.com` are *not* followed, because that is likely another site
+  on the list. A per-site setting can widen scope to the whole registrable
+  domain (`*.example.com`). **Third-party cookies and requests are still
+  recorded on every page.** The scope limit applies only to which pages are
+  visited, not to what is observed. (See Q2.)
+- **Size:** at most **10 pages per site** by default (configurable globally
+  and per site). The landing page plus up to 9 more, link depth ≤ 2.
+- **Choosing pages:** `seed_paths` first. Then pages most likely to carry
+  extra tags: forms (contact, demo request, quote), store/checkout entry,
+  login/portal landing, pages with video or map embeds, careers. Then
+  breadth-first, skipping near-duplicates (`/blog/post-1` and `/blog/post-2`
+  count as one template). Sources are the sitemap (`sitemap.xml`, read even
+  though `robots.txt` is ignored) and the landing page's links.
+- **Excluded:** logout/delete/unsubscribe-style links, file downloads,
+  `mailto:`/`tel:`, and anything that submits a form. The crawl only reads
+  pages and never submits or changes anything.
+- **Language variants:** if the site has locale paths (`/de/`, `/fr/`), the
+  EU scan prefers an EU-locale variant of the landing page where one exists.
+- **Stability:** the page list is refreshed weekly, not per scan, so that
+  scan-to-scan diffs reflect site changes, not crawl randomness. The list
+  used is stored with each scan.
 
 Per scenario, capture:
 
@@ -287,32 +352,59 @@ editable in the UI by privacy admins.
 ### 5.5 Site access ("ignore anti-robot signals")
 
 Since Trimble owns these sites, the scanner **ignores `robots.txt`,
-`noai`/`noindex`-style meta tags, and AI-crawler opt-outs**. Separately:
+`noai`/`noindex`-style meta tags, and AI-crawler opt-outs**.
 
-- **WAF/bot management** (Akamai, Cloudflare, etc.) may block headless
-  Chromium no matter what `robots.txt` says. That's an active block, not a
-  signal. The clean fix is an **allowlist** for the scanner's egress IPs, or
-  a secret header the WAF accepts. Evading bot detection is a poor substitute
-  and should be the fallback. (See Q7.)
-- **Identify scanner traffic** with a UA suffix and a header, e.g.
-  `X-Trimble-Compliance-Scan: 1`, so web analytics can **filter it out**.
-  Otherwise each scan inflates traffic numbers across the portfolio.
+WAF/bot management (Akamai, Cloudflare, etc.) is different: it can actively
+block a headless browser. **Allowlisting is possible for some sites but
+unlikely for most**, so the scanner has to load sites the way a normal
+browser does:
+
+- **Realistic browser by default:** full Chrome (not the stripped headless
+  shell), a standard Chrome user agent with no `HeadlessChrome` marker, no
+  `navigator.webdriver` flag, and a realistic viewport, locale and timezone
+  for the jurisdiction. Pacing is human-like, with 1–2 concurrent sessions
+  per origin. This is also the more accurate test, because some tag
+  managers and CMPs behave differently for detected bots.
+- **Per-site escalation ladder,** recorded on the site and reused:
+  1. Standard realistic profile.
+  2. Headful Chrome (under a virtual display).
+  3. A **residential/ISP proxy in the target region**, for sites that block
+     cloud-datacenter IPs. This needs a proxy vendor, which means another
+     approval and cost (Q7a).
+  4. The allowlist, where the site's team can provide one (an IP or secret
+     header the WAF accepts).
+- **Block detection:** recognize challenge and denial pages (Cloudflare
+  interstitials, Akamai "Access Denied" with a reference number, CAPTCHA
+  widgets, 403/429 with WAF headers). Record the scan as `SCAN_BLOCKED` with
+  the reason. The scanner **never tries to solve CAPTCHAs**. The blocked-site
+  rate is a dashboard KPI.
+- **Scanner marker:** a header such as `X-Trimble-Compliance-Scan: 1`, on by
+  default and switchable off per site if it triggers blocks. It lets the
+  analytics teams that *can* filter do so.
+- **Analytics pollution where filtering isn't possible:** about 2
+  jurisdictions × 4 scenarios × ~10 pages ≈ **~80–100 pageviews per site per
+  week** on the weekly tier. That's negligible for busy sites, but visible on
+  low-traffic ones. Site owners should be told, and low-traffic sites can be
+  put on a less frequent tier.
 - **Consent-log pollution:** each "Accept"/"Reject" click may be recorded as
   a consent receipt in OneTrust if consent logging is on. Check with the
   OneTrust admins whether that matters.
 
 ### 5.6 Throughput at 500+ sites
 
-**Estimate:** about 4 scenarios × ~20–30 s per scenario, plus extra pages,
-comes to **~2–3 browser-minutes per site × jurisdiction**. 500 sites × 2
-jurisdictions ≈ **35–50 browser-hours** per full sweep. Each new
-jurisdiction adds about half that again.
+**Estimate (with the 10-page crawl):** each scenario is ~20–30 s for the
+landing page plus banner, then ~9 pages × ~6–8 s, so about 1.5 min. Four
+scenarios come to **~5–6 browser-minutes per site × jurisdiction**. 500
+sites × 2 jurisdictions ≈ **80–100 browser-hours** per full sweep, plus a
+small weekly page-discovery pass. Each new jurisdiction adds about half that
+again.
 
 **Design:**
 
 - **Workers scale horizontally:** Cloud Run Jobs, N tasks per region, each
-  running ~3–4 browser contexts. At 40 concurrent contexts per region, a
-  2-jurisdiction sweep of 500 sites finishes in about **1–1.5 hours**.
+  running ~3–4 browser contexts. At 40 concurrent contexts per region, each
+  region handles its ~45 browser-hours in about **1–2 hours**. At 10
+  contexts per region, about 5 hours, which is still fine for a weekly sweep.
 - **Tiered schedule:** a full weekly sweep for everything. Sites with high
   traffic or many issues get a more frequent tier (e.g. nightly), plus
   on-demand rescans. Scheduling spreads load instead of starting
@@ -379,6 +471,7 @@ tracking work.
 | `PRIVACY_POLICY_LINK_MISSING` | all | Medium | No privacy/cookie policy link in banner or footer. |
 | `OT_SDK_OUTDATED` | OneTrust | Low | SDK version older than N releases. |
 | `REJECT_PATH_UNKNOWN` | opt-in | Info | Banner present but no reject control could be located; needs human review. |
+| `OT_DOMAIN_ID_MISMATCH` | OneTrust | Medium | Domain-script ID seen on the page differs from the one imported from OneTrust. |
 | `GEO_METHOD_DISAGREE` | OneTrust | Medium | Real-egress and override scans got different OneTrust rules for the same jurisdiction. |
 | `SCAN_BLOCKED` / `SCAN_ERROR` | all | Info | Couldn't complete. Shown as a separate "unknown" state, never as compliant. |
 
@@ -461,11 +554,27 @@ and *changed* banners. That's probably a few hundred calls a week across 500+
 sites. The initial backfill (thousands of cookies) can use the **Message
 Batches API** at roughly half the cost.
 
-**Vendor [ASSUMPTION]:** Claude (`claude-opus-5-5`) via the Anthropic
-TypeScript SDK, behind a small `ModelProvider` interface, so the vendor can be
-swapped if Trimble's approved-vendor list requires it. It supports
-structured outputs, image input (screenshots), and batch processing. Q8
-asks about the vendor and data-handling approval.
+**Vendor — ⚠ UNRESOLVED (Q8).** No vendor is chosen yet. The design
+requires:
+
+- A small **`ModelProvider` interface** (classify cookie, locate banner
+  controls, assess banner, write remediation), with one adapter per vendor.
+  Whatever is chosen must support structured (schema-constrained) output,
+  image input, and ideally a batch mode for the backfill.
+- **Every model feature is off by default** (a feature flag per use). With
+  them off, the tool still works fully:
+
+  | Use | Without a model |
+  |---|---|
+  | Unknown cookies | Classified from the Open Cookie Database where possible. The rest go to a **human review queue**, and stay `UNCLASSIFIED_COOKIE` until someone classifies them. |
+  | Banner controls (non-OneTrust) | Known-CMP click paths, plus a selector an admin enters per site. Sites with neither get `REJECT_PATH_UNKNOWN`. |
+  | Banner design assessment | Not performed. Only deterministic checks run, e.g. "is there a reject button on the first layer". |
+  | Remediation text | A static, hand-written template per check. |
+
+- One candidate, for when the decision is made: Claude (`claude-opus-5-5`)
+  through the Anthropic TypeScript SDK. It's also available through AWS
+  Bedrock, Google Vertex and Azure Foundry, if Trimble requires a particular
+  cloud.
 
 ---
 
@@ -473,7 +582,7 @@ asks about the vendor and data-handling approval.
 
 ```
 site(id, url, name, business_unit, owner_email, tags[], cmp_expected,
-     onetrust_domain_id, extra_paths[], jurisdictions[], active, created_at)
+     onetrust_domain_id, seed_paths[], max_pages, crawl_scope, jurisdictions[], active, created_at)
 
 jurisdiction(id, name, geo_json, regime, scenarios[], enabled)
 check_def(id, title, description, remediation, regulation_refs[], default_severity)
@@ -485,9 +594,9 @@ site_scan(id, run_id, site_id, jurisdiction_id, geo_method[egress|override],
           ot_config_snapshot_id, started_at, duration_ms, error)
 scenario_result(id, site_scan_id, scenario, final_url, banner_shown, consent_state_json,
                 screenshot_key, har_key)
-observed_cookie(scenario_result_id, name, domain, path, expires_at, secure, http_only,
+observed_cookie(scenario_result_id, page_url, name, domain, path, expires_at, secure, http_only,
                 same_site, party, setter, kb_category, ot_category)
-observed_request(scenario_result_id, url_host, url_path, type, tracker_vendor, consent_params_json)
+observed_request(scenario_result_id, page_url, url_host, url_path, type, tracker_vendor, consent_params_json)
 ot_config_snapshot(id, domain_id, fetched_at, hash, raw_json)
 
 finding(id, site_scan_id, check_id, subject, severity, evidence_json)
@@ -498,6 +607,9 @@ cookie_kb(id, pattern, is_regex, vendor, category, description,
           source[ocd|trimble|model|human], confidence, model_call_id, reviewed_by)
 
 site_alias(site_id, url, source)                       -- dedup (§4.3)
+crawl_list(id, site_id, version, built_at, scope[host|domain], max_pages)
+crawl_page(crawl_list_id, url, template_key, reason[seed|priority|bfs], depth)
+site_access(site_id, ladder_step, marker_header_on, proxy_required, last_block_reason)
 site_field_source(site_id, field, source_import_id)    -- per-field provenance
 import_batch(id, filename, source_kind[sites|onetrust|other], uploaded_by, at, summary_json)
 banner_profile(site_id, jurisdiction_id, fingerprint, reject_sel, accept_sel, prefs_sel,
@@ -560,19 +672,21 @@ sending to site owners or attaching to audit evidence.
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| **0. Spike (≈1 wk)** | Playwright scan of ~10 representative sites: 2–3 on OneTrust, the rest a mix of other CMPs and no CMP, from EU and CA egress. Confirm the OneTrust config fetch and geo override, check that cloud IPs geolocate correctly, and find out which sites block headless browsers. Run a sample of the real import through dedup. | Evidence that scenario capture works without OneTrust, that the OneTrust comparison works, and a list of blockers. |
-| **1. Engine + storage** | Postgres schema, multi-source import with dedup, jurisdiction config, scenario runner, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini and the simulated scoring.** | Scanning a site produces deterministic findings stored in the DB. |
-| **2. Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD. Model-assisted cookie classification and banner-control discovery, with caching, review queue and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
+| **0. Spike (≈1 wk)** | Playwright scan of ~10 representative sites: 2–3 on OneTrust, the rest a mix of other CMPs and no CMP, from EU and CA egress. Confirm the OneTrust API and config fetch, the geo override, and that cloud IPs geolocate correctly. **Measure the blocked rate** with the realistic browser profile. Run a sample of the real spreadsheet + OneTrust data through dedup. | Evidence that scenario capture works without OneTrust, that the OneTrust comparison works, and a list of blockers. |
+| **1. Engine + storage** | Postgres schema, import from XLSX, CSV and the OneTrust API with dedup, jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini and the simulated scoring.** | Scanning a site produces deterministic findings stored in the DB. |
+| **2. Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
 | **3. Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs. Exports. | The privacy team can answer "which sites need help" and "which issues span sites" without help. |
-| **4. Hardening** | SSO/roles, exceptions workflow, notifications, regional workers, PDF reports, extra jurisdictions, OneTrust API sync. | Production on Cloud Run with alerts. |
+| **4. Hardening** | SSO/roles, exceptions workflow, notifications, regional workers, PDF reports, extra jurisdictions, proxy escalation if Phase 0 shows it's needed. | Production on Cloud Run with alerts. |
 
 ---
 
 ## 11. Risks
 
-- **Bot protection** blocks the scanner on some properties. Mitigation:
-  allowlisting, and reporting those sites as `SCAN_BLOCKED` (never as
-  compliant).
+- **Bot protection** blocks the scanner on some properties, and allowlisting
+  is unlikely for most. Mitigation: a realistic browser profile, the
+  per-site escalation ladder (§5.5), and reporting blocked sites as
+  `SCAN_BLOCKED` (never as compliant). The Phase 0 spike measures the
+  blocked rate early, because it decides whether a proxy vendor is needed.
 - **Banner interaction is brittle** on custom or non-OneTrust CMPs.
   Mitigation: OneTrust's stable IDs (`#onetrust-reject-all-handler`,
   `#onetrust-accept-btn-handler`) cover most sites, with a configurable
@@ -586,25 +700,28 @@ sending to site owners or attaching to audit evidence.
 
 ## 12. Open questions
 
-**Answered in v0.2:** scale (500+), OneTrust share (~10%, delivered in the
-import, credentials available), geo method (both), AI (no Gemini; assist
-only, repeatable).
+**Answered so far:**
 
-**Scope and scale**
-1. Of the 500+ sites, are most separate domains or subdomains of
-   `trimble.com`? Subdomains share cookies on `.trimble.com`, which makes it
-   harder to attribute a cookie to one site.
-2. Homepage only, a few key pages per site, or a shallow crawl
-   (e.g. 10 pages)? A crawl multiplies the 500+ figure. Are any login-gated
-   areas in scope?
-3. **Confirm the import interpretation:** "include them in the import" means
-   the OneTrust sites come in as rows of the import (e.g. a OneTrust domain
-   export), *not* that API credentials go in the import file. Credentials
-   belong in a secret manager. What does the source list look like today:
-   one spreadsheet, several, a CMDB export?
-3a. For the ~90% not on OneTrust: should they be on OneTrust? If so,
-    "non-OneTrust CMP" or "no CMP" could itself be a tracked finding
-    (`CMP_NOT_STANDARD`), which makes migration progress visible.
+| # | Question | Answer |
+|---|---|---|
+| — | Scale | 500+ sites |
+| — | OneTrust share | ~10%; credentials available |
+| — | Geo method | Both (real egress primary) |
+| — | AI | No Gemini; assist only; must be repeatable |
+| 3 | Import sources | XLSX, CSV, and the OneTrust API, deduplicated |
+| 3a | Should non-OneTrust sites be on OneTrust? | Irrelevant to the assessment. CMP is recorded as data only, with no finding. |
+| 2 | Page coverage | Short crawl |
+| 1 | Domains | Many domains; the crawl stays inside the target domain |
+| 7 | Allowlisting / analytics filtering | Possible in some cases, unlikely in most |
+
+**Still open:**
+
+**Scope**
+2. **Crawl scope detail.** "Stay in the target domain": if a listed site is
+   `geospatial.trimble.com`, should the crawl follow links to
+   `www.trimble.com` or `support.trimble.com`? The design assumes **no**
+   (same hostname only), with a per-site switch to allow the whole domain.
+   Is a 10-page cap per site about right?
 4. Which "other jurisdictions" are likely next: UK, Switzerland, Canada
    (Quebec), Brazil, other US states with opt-out signal laws?
 5. Should "EU" be one representative country, or do we need country-level
@@ -613,22 +730,32 @@ only, repeatable).
 **Policy**
 6. Who owns the check definitions and severities: Privacy, Legal, or Web
    team? Is there an existing Trimble cookie policy or standard to encode?
-7. Can the web/security team **allowlist the scanner** in the WAF/bot
-   manager, and can analytics filter a scanner header?
-8. Is Claude (Anthropic API) an approved vendor at Trimble, or must model
-   calls go through a specific platform (AWS Bedrock, Google Vertex, Azure
-   Foundry) for data-handling reasons? The design keeps the vendor
-   swappable either way. What gets sent is cookie metadata, banner DOM
-   fragments and screenshots of public pages; no personal data.
-8a. Should model-assessed banner findings (dark patterns) count toward
-    status after human confirmation, or stay advisory only?
+7a. If the spike shows many sites blocking cloud IPs, is buying a
+    residential/ISP proxy service in the EU and California an option?
+8. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Is any model vendor
+   approved at Trimble (Anthropic directly, or through AWS Bedrock, Google
+   Vertex or Azure Foundry)? Model features stay off until this is answered.
+   What would be sent: cookie metadata, banner HTML fragments and screenshots
+   of public pages; no personal data.
+8a. **Banner-design findings (only matters once a model is approved).** A
+    model can look at a banner screenshot and spot design problems
+    regulators object to. Example: "Accept all" is a big blue button, while
+    "Reject" is small grey text hidden in a second screen. Should a problem
+    like that:
+    - (a) **affect the site's status** (e.g. turn it "At risk") once a person
+      has confirmed it, or
+    - (b) only **appear as a note** on the site page and never change
+      status?
+
+    Proposed default: (a), but only after human confirmation. Unconfirmed
+    model findings are always notes.
 
 **Operations**
 9. Who uses the dashboard, and what's the SSO provider (Entra ID / Okta /
    Google)?
 10. Do issues need a workflow (assign, accept risk, export to Jira/ServiceNow)
     or just reporting? Notifications by email, Teams, or Slack?
-11. Scan frequency: weekly sweep? Nightly for high-traffic sites?
+11. Scan frequency: is a weekly sweep plus nightly for selected sites right?
 12. Hosting: is GCP Cloud Run acceptable (the current target), or does it need
     to run in Trimble's AWS/Azure?
 13. Retention requirements for scan evidence?
