@@ -126,7 +126,16 @@ check, progress and a live log.
 npm run dev
 ```
 
-Open http://localhost:3000. It listens only on this machine.
+Open the address it prints, normally http://localhost:4300. It listens only on this machine.
+If port 4300 is busy, the server uses the next free port and prints which one. To pick a
+port yourself, set `PORT` in `.env`.
+
+The header shows **Scanning from** with the location this machine's internet traffic
+appears to come from, and which pass it matches (Texas, California or EU). Click it to
+check again after you connect or disconnect the VPN. **Scan now** in the header, and
+**Scan this site** on a site's page, start a pass from this machine. Start is disabled
+when the location matches no pass. These controls are for local trials only: they go
+away when regional scanners take over, and setting `SCANNER_MODE=cloud` hides them now.
 
 - **Overview:** status by jurisdiction, the issues across the most sites, and blocked sites.
 - **Sites:** a sortable, filterable table with one status per jurisdiction. Click a row

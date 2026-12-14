@@ -3,16 +3,17 @@ import {
   AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Download, ExternalLink, Globe, HelpCircle,
   Play, RefreshCw, Square, Upload, XCircle,
 } from "lucide-react";
+import { LocalScanProvider, LocationBadge, RunIndicator, ScanNowButton } from "./LocalScan";
 
 // ------------------------------------------------------------------ types (mirror scanner/types.ts)
 
 type Status = "compliant" | "at-risk" | "non-compliant" | "unknown" | "not-live" | "not-testable" | "reference";
 type Severity = "critical" | "high" | "medium" | "low" | "info";
-interface Site { id: string; url: string; host: string; name: string; businessUnit: string; ownerNames: string[]; environment: string; archivedOrg: boolean; trimbleOwned: boolean; pairedWith?: string; excludePaths: string[] }
+interface Site { id: string; url: string; host: string; name: string; maxPages?: number; businessUnit: string; ownerNames: string[]; environment: string; archivedOrg: boolean; trimbleOwned: boolean; pairedWith?: string; excludePaths: string[] }
 interface Summary { status: Status; counts: Partial<Record<Severity, number>>; runId: string; passId: string; finishedAt: string; cmpVendor: string; pages: number; liveReason?: string; blocked?: string }
 interface Jurisdiction { id: string; name: string; regime: string; scenarios: string[] }
 interface Pass { id: string; label: string; network: string; jurisdiction: string }
-interface Meta { jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string }>; ruleSetVersion: string; settings: { maxPages: number; concurrency: number }; activeRun: string | null; kb: Record<string, number> }
+interface Meta { jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string }>; ruleSetVersion: string; settings: { maxPages: number; concurrency: number }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean }
 interface FlatFinding { siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string }
 interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string }
 interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
@@ -117,20 +118,29 @@ const Select = ({ value, onChange, options, label }: { value: string; onChange: 
 export default function App() {
   const [route, go] = useHashRoute();
   const meta = useLoad<Meta>("/api/meta", [route[0]]);
+  const siteList = useLoad<Site[]>("/api/sites", [route[0]]);
   const nav: [string, string][] = [["overview", "Overview"], ["sites", "Sites"], ["issues", "Issues"], ["runs", "Scans"], ["import", "Site list"]];
+  const local = !!meta.data?.localMode;
   return (
+    <LocalScanProvider enabled={local} passes={meta.data?.passes ?? []} activeRunId={meta.data?.activeRun ?? null}>
     <div className="min-h-screen bg-zinc-50 text-zinc-900">
       <header className="border-b border-zinc-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center gap-6 px-6 py-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-6 gap-y-2 px-6 py-3">
           <div className="font-semibold">Cookie Compliance Monitor</div>
           <nav className="flex gap-1">
             {nav.map(([k, l]) => (
               <a key={k} href={`#/${k}`} className={`rounded px-3 py-1.5 text-sm ${route[0] === k || (k === "sites" && route[0] === "site") ? "bg-zinc-900 text-white" : "text-zinc-600 hover:bg-zinc-100"}`}>{l}</a>
             ))}
           </nav>
-          <div className="ml-auto text-xs text-zinc-500">
-            {meta.data?.activeRun && <a href="#/runs" className="mr-3 inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
-            Rules {meta.data?.ruleSetVersion}
+          <div className="ml-auto flex items-center gap-3 text-xs text-zinc-500">
+            {local ? (
+              <>
+                <LocationBadge />
+                <RunIndicator />
+                <ScanNowButton totalSites={siteList.data?.length} defaultMaxPages={meta.data!.settings.maxPages} compact />
+              </>
+            ) : meta.data?.activeRun && <a href="#/runs" className="inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
+            <span>Rules {meta.data?.ruleSetVersion}</span>
           </div>
         </div>
       </header>
@@ -144,6 +154,7 @@ export default function App() {
           <Overview meta={meta.data} go={go} />}
       </main>
     </div>
+    </LocalScanProvider>
   );
 }
 
@@ -357,7 +368,8 @@ function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: s
             {s.excludePaths.length > 0 && <> · Excludes {s.excludePaths.join(", ")}</>}
           </div>
         </div>
-        <div className="flex gap-2">
+        <div className="flex items-start gap-2">
+          {meta.localMode && <ScanNowButton siteId={s.id} siteName={s.name} defaultMaxPages={s.maxPages ?? meta.settings.maxPages} label="Scan this site" />}
           {meta.jurisdictions.map((x) => (
             <button key={x.id} disabled={!row.results[x.id]} onClick={() => { setJ(x.id); setRunOverride(null); }}
               className={`rounded-lg border px-3 py-2 text-left disabled:opacity-40 ${cur === x.id ? "border-zinc-900 bg-white shadow-sm" : "border-zinc-200 bg-white"}`}>

@@ -1,6 +1,7 @@
 // Local API + dashboard server. Binds to 127.0.0.1 only: there is no sign-in in this milestone.
 import express from "express";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { CHECKS } from "./scanner/checks";
 import { JURISDICTIONS, PASSES, RULE_SET_VERSION, SETTINGS, jurisdiction } from "./scanner/config";
@@ -11,9 +12,12 @@ import { loadSites, parseSitesCsv, readRemovedList, saveSites } from "./scanner/
 import { evidencePath, listRuns, loadLatest, loadRun, loadScan, siteHistory } from "./scanner/store";
 import type { SiteScan } from "./scanner/types";
 
-const PORT = Number(process.env.PORT || 3000);
+// 4300 by default (3000 is often taken). If the port is busy, the next free one is used.
+const PORT = Number(process.env.PORT || 4300);
+const PORT_TRIES = 20;
 const HOST = process.env.HOST || "127.0.0.1";
 const app = express();
+const httpServer = http.createServer(app);
 app.use(express.json({ limit: "5mb" }));
 app.use(express.text({ type: ["text/csv", "text/plain"], limit: "5mb" }));
 
@@ -24,6 +28,8 @@ app.get("/api/meta", (_req, res) => {
     jurisdictions: JURISDICTIONS, passes: PASSES, checks: CHECKS, ruleSetVersion: RULE_SET_VERSION, kb: KB_STATS,
     settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel },
     activeRun: active && active.run.state === "running" ? active.run.id : null,
+    // Local mode: scans run from this machine, so the dashboard shows its location and a "Scan now" button.
+    localMode: process.env.SCANNER_MODE !== "cloud",
   });
 });
 
@@ -129,9 +135,17 @@ app.post("/api/runs/:id/cancel", (req, res) => {
   res.json({ ok: true });
 });
 
-app.get("/api/egress", async (_req, res) => {
+// Where this machine's traffic appears to come from. Cached briefly so the dashboard can poll it.
+// LOCAL MODE ONLY: goes away when regional scanners run each jurisdiction (§3b of the design).
+let egressCache: { at: number; body: unknown } | null = null;
+app.get("/api/egress", async (req, res) => {
+  const fresh = req.query.refresh === "1";
+  if (!fresh && egressCache && Date.now() - egressCache.at < 60_000) return res.json(egressCache.body);
   const e = await checkEgress();
-  res.json({ egress: e, passes: PASSES.map((p) => ({ passId: p.id, ...verifyEgress(e, jurisdiction(p.jurisdiction)) })), skipped: SETTINGS.skipEgressCheck });
+  const passes = PASSES.map((p) => ({ passId: p.id, ...verifyEgress(e, jurisdiction(p.jurisdiction)) }));
+  const body = { egress: e, passes, matchedPassId: passes.find((p) => p.ok)?.passId ?? null, skipped: SETTINGS.skipEgressCheck };
+  egressCache = { at: Date.now(), body };
+  res.json(body);
 });
 
 app.use("/evidence", express.static(evidencePath(), { fallthrough: false, index: false, dotfiles: "deny" }));
@@ -141,7 +155,11 @@ app.use("/api", (_req, res) => res.status(404).json({ error: "Unknown API route"
 async function frontEnd() {
   if (process.env.NODE_ENV !== "production" && !process.argv.includes("--production")) {
     const { createServer } = await import("vite");
-    const vite = await createServer({ server: { middlewareMode: true }, appType: "spa" });
+    const vite = await createServer({
+      // Live reload shares the dashboard's port, so no second port is needed.
+      server: { middlewareMode: true, hmr: { server: httpServer } },
+      appType: "spa",
+    });
     app.use(vite.middlewares);
     app.use("*", async (req, res, next) => {
       try {
@@ -157,6 +175,25 @@ async function frontEnd() {
 }
 
 await frontEnd();
-app.listen(PORT, HOST, () => {
-  console.log(`Cookie Compliance Monitor: http://localhost:${PORT}  (data: ${SETTINGS.dataDir})`);
-});
+function listen(port: number, triesLeft: number) {
+  const onListening = () => {
+    httpServer.off("error", onError);
+    console.log(`Cookie Compliance Monitor: http://localhost:${port}  (data: ${SETTINGS.dataDir})`);
+  };
+  const onError = (err: NodeJS.ErrnoException) => {
+    httpServer.off("listening", onListening);
+    if (err.code === "EADDRINUSE" && triesLeft > 0) {
+      console.warn(`Port ${port} is in use; trying ${port + 1}.`);
+      listen(port + 1, triesLeft - 1);
+    } else {
+      console.error(err.code === "EADDRINUSE"
+        ? `Ports ${PORT}-${port} are all in use. Set PORT in .env to a free port.`
+        : `Could not start the server: ${err.message}`);
+      process.exit(1);
+    }
+  };
+  httpServer.once("error", onError);
+  httpServer.once("listening", onListening);
+  httpServer.listen(port, HOST);
+}
+listen(PORT, PORT_TRIES);

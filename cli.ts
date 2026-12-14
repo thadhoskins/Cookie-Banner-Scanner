@@ -74,7 +74,7 @@ async function main() {
       const run = await h.done;
       console.log(`\nRun ${run.id}: ${run.state}`);
       if (run.state === "paused") console.log(`Resume with: npm run scan -- --pass ${passId} --resume ${run.id}`);
-      if (run.state === "done") console.log("See results: npm run dev, then open http://localhost:" + (process.env.PORT || 3000));
+      if (run.state === "done") console.log("See results: run npm run dev and open the address it prints (default http://localhost:4300).");
       process.exit(run.state === "done" ? 0 : 2);
     }
     case "report": {
