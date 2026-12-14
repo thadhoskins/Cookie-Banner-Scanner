@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.4)
+# Cookie Compliance Monitor — Design (Draft v0.5)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.4):**
+**Decisions so far (v0.5):**
 
 | Topic | Decision |
 |---|---|
@@ -20,7 +20,8 @@ should be confirmed or overridden.
 | Model findings | **Count immediately.** A model-found banner problem flags the site by default. A human can **accept the risk** or **remove** the finding (§6.6). |
 | Rules owner | **Privacy team** owns checks, severities and jurisdictions (§6.3). |
 | Sign-in | **TID (Trimble Identity) or Okta**, via standard OIDC (§9). |
-| Workflow | **Dashboard only** for now: no notifications, no ticket integration (§9). |
+| Workflow | Issues are **routed to the site owner**, who **accepts the risk or remediates** (§6.5a). Delivery is in the dashboard for now; there's no ticket integration (§9). |
+| Crawl size | **Configurable** globally and per site; **default 10 pages** (§5.1a). |
 | Hosting | **AWS** (§3). |
 | Retention | **Indefinite** for results and evidence (§9). |
 | Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
@@ -153,7 +154,7 @@ Proposed columns for spreadsheet/CSV:
 | `url` | ✔ | Canonical start URL. Normalized; duplicates rejected. |
 | `name` | | Display name; defaults to hostname. |
 | `business_unit` | | For filtering/rollups. |
-| `owner_email` | | Who fixes issues. |
+| `owner_email` | | Site owner(s), `;`-separated. Issues for the site are routed to them (§6.5a). Must match their sign-in email. |
 | `jurisdictions` | | e.g. `EU;US-CA`. Defaults to the global default set. |
 | `cmp_expected` | | `onetrust`, `none`, `other`. Lets us flag "expected OneTrust, found none". |
 | `onetrust_domain_id` | | The `data-domain-script` GUID. Auto-discovered if blank. |
@@ -248,7 +249,7 @@ test the same pages.
   domain (`*.example.com`). **Third-party cookies and requests are still
   recorded on every page.** The scope limit applies only to which pages are
   visited, not to what is observed. (See Q2.)
-- **Size:** at most **10 pages per site** by default (configurable globally
+- **Size:** at most **10 pages per site** by default (decided; configurable globally
   and per site). The landing page plus up to 9 more, link depth ≤ 2.
 - **Choosing pages:** `seed_paths` first. Then pages most likely to carry
   extra tags: forms (contact, demo request, quote), store/checkout entry,
@@ -607,17 +608,53 @@ counted as compliant.
   - `open`: the default for **every** finding, deterministic or
     model-assessed. It counts toward status.
   - `fixed`: closed automatically when a rescan no longer finds it.
-  - `accepted-risk`: a person keeps the issue on record but stops it counting
-    toward status. Records reason, who, when and an optional review date.
-  - `removed`: a person judges the finding wrong (false positive). It's
-    hidden from status and counts, but kept for audit.
+  - `remediating`: the owner says it's fixed. A re-verify scan runs
+    automatically; the issue becomes `fixed` only if the scan confirms it,
+    and otherwise goes back to `open` with "still found after
+    remediation".
+  - `accepted-risk`: the owner keeps the issue on record but stops it
+    counting toward status. Records reason, who, when and a review date.
+  - `disputed` → `removed`: the owner says the finding is wrong (false
+    positive). The Privacy team confirms, and the finding is then hidden from
+    status and counts but kept for audit [ASSUMPTION: Privacy confirms
+    removals].
 
-  Accepting a risk or removing a finding is limited to the Privacy role
-  [ASSUMPTION]. Both decisions persist across rescans for the same
+  Who does what is described in §6.5a. Decisions persist across rescans for the same
   `site × jurisdiction × check × subject`. If a later scan finds a
   *materially different* version of it (a different cookie value pattern, a
   changed banner fingerprint), the issue reopens with a "changed since
   decision" note.
+### 6.5a Owner workflow
+
+Issues go to the **site owner**, who either **accepts the risk** or
+**remediates**.
+
+- **Routing:** each site has one or more owners (`owner_email` from the
+  import, editable in the app). A signed-in user whose email matches sees
+  **"My sites"** and **"My issues"** first. New issues land there
+  automatically, with the evidence, the check's explanation and a remediation
+  note.
+- **Owner actions on an issue:**
+  - **Accept risk:** reason (required) and a review date (default and maximum
+    set by the Privacy team, e.g. 6 or 12 months). When the date passes, the
+    issue reopens.
+  - **Mark remediated:** triggers a re-verify scan of that site and
+    jurisdiction (§6.5).
+  - **Dispute:** "this finding is wrong", with a comment. It goes to the
+    Privacy team to confirm removal or reject the dispute.
+- **Privacy team oversight:** sees every acceptance, remediation and
+  dispute across the portfolio. It can **revoke an acceptance** (the issue
+  reopens and goes back to the owner) and can set rules such as "Critical
+  issues can't be accepted without Privacy approval" (Q8).
+- **No owner:** sites with no matching owner, or with an owner who has left
+  (their email no longer signs in), go to an **"Unowned sites"** list in
+  Needs attention for admins to assign.
+- **Ownership changes:** open issues move to the new owner. Past decisions
+  keep the name of whoever made them.
+- **Aging:** each issue shows days open. The dashboard can sort and filter
+  owners and BUs by open and overdue issues, so the Privacy team can see who
+  isn't acting.
+
 - A **Portfolio issue** groups issues by `check × subject` across sites. This
   is the "spans many websites" view: *"`COOKIE_AFTER_REJECT · _fbp` — 37
   sites, 3 business units, first seen Oct 2"*. Grouping hints can also point
@@ -713,7 +750,7 @@ ot_config_snapshot(id, domain_id, fetched_at, hash, raw_json)
 
 finding(id, site_scan_id, check_id, subject, severity, evidence_json)
 issue(id, site_id, jurisdiction_id, check_id, subject, severity, source[rule|model],
-      status[open|fixed|accepted-risk|removed], first_seen_scan_id, last_seen_scan_id,
+      status[open|remediating|fixed|accepted-risk|disputed|removed], first_seen_scan_id, last_seen_scan_id,
       decision_by, decision_reason, decision_at, review_date, decided_fingerprint)
 
 cookie_kb(id, pattern, is_regex, vendor, category, description,
@@ -725,6 +762,9 @@ crawl_page(crawl_list_id, url, template_key, reason[seed|priority|bfs], depth)
 site_access(site_id, ladder_step, marker_header_on, blocked_since, last_block_reason, last_ok_scan_id)
 rule_set_version(id, created_by, created_at, reason, snapshot_json)   -- §6.3
 site_schedule(site_id, tier[daily|weekly|monthly], next_due_at)
+site_owner(site_id, email, source[import|manual], added_at)
+issue_event(id, issue_id, actor_email, action[assigned|accepted|remediated|disputed|removed|revoked|reopened|verified],
+            comment, review_date, at)               -- full audit trail of the workflow
 site_field_source(site_id, field, source_import_id)    -- per-field provenance
 import_batch(id, filename, source_kind[sites|onetrust|other], uploaded_by, at, summary_json)
 banner_profile(site_id, jurisdiction_id, fingerprint, reject_sel, accept_sel, prefs_sel,
@@ -757,16 +797,20 @@ links.
    many sites set it, the KB category versus the OneTrust category per site,
    and flags where categorization is inconsistent across sites.
 6. **Runs**: queue/progress, failures, rerun.
-7. **Needs attention** (admin/Privacy): there are no notifications, so this
-   is the action list:
+7. **My sites / My issues** (site owners): their sites' status, their open
+   issues by severity and age, and the accept / remediated / dispute actions
+   (§6.5a).
+8. **Needs attention** (admin/Privacy): the action list:
    - sites that **couldn't be scanned**, with reason, steps tried and last
      successful scan (§5.5)
    - **new Critical/High issues** since the last visit, or since a chosen date
    - **model-assessed findings** awaiting a look
    - **unknown cookies** in the review queue
    - **accepted risks** past their review date
+   - **disputes** awaiting a decision
+   - **unowned sites**
    - **import conflicts** to resolve
-8. **Settings**: site imports and the OneTrust sync (admin); jurisdictions,
+9. **Settings**: site imports and the OneTrust sync (admin); jurisdictions,
    check catalog, severities and rule-set history (Privacy); cookie KB;
    per-site frequency tiers.
 
@@ -784,15 +828,20 @@ sending to site owners or attaching to audit evidence.
   claims.
 - **Roles:**
   - **Viewer:** read everything.
-  - **Privacy:** rules, severities, jurisdictions, accept risk, remove
-    findings, cookie KB.
-  - **Admin:** imports, OneTrust sync, sites, schedules.
+  - **Site owner:** not a separate role; any user listed as an owner on a
+    site. They accept risk, mark remediated or dispute issues on **their
+    sites only**, and can request a rescan of them.
+  - **Privacy:** rules, severities, jurisdictions, acceptance policy,
+    revoking acceptances, confirming disputes/removals, cookie KB.
+  - **Admin:** imports, OneTrust sync, sites, ownership, schedules.
 
   Roles are mapped from IdP groups if the IdP can send them; otherwise
   they're assigned in the app.
-- **Workflow:** dashboard only for now. No email/Teams/Slack notifications
-  and no Jira/ServiceNow integration. The "Needs attention" view (§8)
-  replaces notifications. The data model doesn't prevent adding them later.
+- **Workflow:** issues are routed to site owners (§6.5a), **through the
+  dashboard for now**: owners see them under "My issues" when they sign in.
+  There's no Jira/ServiceNow integration. Whether owners also get an email
+  when a new issue is assigned to them is Q7. The data model supports
+  adding notifications later without changes.
 - **Scheduling:** per-site frequency tiers (§5.7), run by EventBridge
   Scheduler. On-demand rescans of a site, BU or issue. Marking an issue
   fixed triggers an automatic re-verify scan.
@@ -870,7 +919,9 @@ sending to site owners or attaching to audit evidence.
 | Model banner findings | Flag automatically; a human can accept the risk or remove |
 | Rules owner | Privacy team |
 | Sign-in | TID or Okta |
-| Workflow / notifications | Dashboard only for now |
+| Workflow / notifications | Dashboard only for now; issues are routed to site owners to accept or remediate |
+| Who accepts or remediates? | The site owner |
+| Crawl size | Configurable; 10 pages to start |
 | Scan frequency | Based on per-site cost (§5.7) |
 | Hosting | AWS |
 | Retention | Indefinite |
@@ -893,7 +944,18 @@ sending to site owners or attaching to audit evidence.
 5. **Primary AWS region and account:** is there a Trimble-standard region
    or account structure (e.g. AWS Organizations, Control Tower) this must
    fit into? The design assumes `us-west-1`.
-6. **Who can accept risk or remove findings?** The design assumes the
-   Privacy role only.
-7. **Is a 10-page crawl cap per site about right?** It's adjustable per
-   site.
+6. **Owner data:** does the site spreadsheet have a reliable owner email
+   per site, and will those emails match TID/Okta sign-ins? Sites from the
+   OneTrust import probably won't have one.
+7. **"Sent to the site owner": in the dashboard only, or also by email?**
+   The earlier answer was dashboard-only, so the design routes issues to the
+   owner's "My issues" view. If owners should also get an email (or a weekly
+   digest) when something is assigned to them, that adds a small email
+   component (e.g. Amazon SES).
+8. **Acceptance limits:** can owners accept **Critical** issues on their
+   own, or does that need Privacy team approval? The design makes this a
+   Privacy-team setting and defaults to **Privacy approval required for
+   Critical**.
+9. **Disputes:** the design has owners *dispute* a finding they think is
+   wrong, and the Privacy team confirm removal. Is that right, or should
+   owners be able to remove findings themselves?
