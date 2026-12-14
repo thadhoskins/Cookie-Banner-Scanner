@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.12)
+# Cookie Compliance Monitor — Design (Draft v0.13)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.12):**
+**Decisions so far (v0.13):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -33,7 +33,7 @@ should be confirmed or overridden.
 | Issue decisions (Phase 1) | Issues are `open` until a rescan shows them fixed. **No accept-risk.** **Only the Privacy team can remove** a finding (false positive). |
 | Owners | The current list has **owner names, not emails**, and some rows have none. Names are stored and filterable. Routing waits for a later phase. |
 | Crawl size | **Configurable** globally and per site; **default 10 pages** (§5.1a). |
-| Hosting | **AWS** (§3). |
+| Hosting | **AWS, serverless and cost-optimized** (§3): static dashboard on S3 + CloudFront, API on API Gateway + Lambda, DynamoDB + S3 storage, and regional scanners on Fargate Spot that scale to zero. About **$2–3/month idle** and **$15–20/month with weekly sweeps** of 500 sites. |
 | Retention | **Indefinite** for results and evidence (§9). |
 | Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
 
@@ -85,63 +85,197 @@ list, parts of the UI styling) can be kept.
 
 ---
 
-## 3. Architecture (AWS)
+## 3. Architecture (AWS, serverless, cost-optimized)
+
+**Goal:** near-zero cost when idle, pay only while scanning, and no servers,
+clusters or databases to run. Every part either scales to zero or is
+billed per request.
 
 ```
-                         Trimble users (TID / Okta, OIDC)
-                                       │
-  ┌──────────────────────── Primary region ─────────────────────────────┐
-  │                                                                      │
-  │   ALB (OIDC auth) ──▶ ECS Fargate: Web + API (React SPA, Express/TS) │
-  │                              │            │                          │
-  │                              ▼            ▼                          │
-  │              RDS PostgreSQL           S3 evidence bucket             │
-  │   (sites, runs, findings, issues,     (screenshots, HAR, DOM,        │
-  │    catalog, cookie KB)                 raw observations; kept        │
-  │                              ▲         indefinitely, lifecycle to    │
-  │                              │         Glacier Instant Retrieval)    │
-  │                       Ingest service ◀── SQS "scan-results"          │
-  │                                                  ▲                   │
-  │   EventBridge Scheduler ─▶ Dispatcher ─┬─▶ SQS "scan-jobs-eu" ──┐    │
-  │                                        └─▶ SQS "scan-jobs-ca" ──┼┐   │
-  │   Secrets Manager (OneTrust API, OIDC client, DB)               ││   │
-  └─────────────────────────────────────────────────────────────────┼┼───┘
-                                                                    ││
-  ┌──── eu-central-1 (Frankfurt) ────┐   ┌── us-west-1 (N. California) ─┐
-  │ ECS Fargate scan workers         │◀──┘│ ECS Fargate scan workers     │◀┘
-  │ Playwright + Chrome, public IPs  │    │ Playwright + Chrome, public  │
-  │ write evidence → S3, result → SQS│    │ IPs; same image              │
-  └──────────────────────────────────┘    └──────────────────────────────┘
+                      Trimble users (TID / Okta, OIDC + PKCE)
+                                     │
+ ┌───────────────────────── Hub region (one) ───────────────────────────────┐
+ │                                                                          │
+ │  CloudFront ──▶ S3 (React SPA)                                           │
+ │      │ /api/*                                                            │
+ │      ▼                                                                   │
+ │  API Gateway HTTP API (JWT authorizer) ──▶ Lambda: API (Express app)     │
+ │                                              │        │                  │
+ │                         DynamoDB (on-demand) ◀┘        └─▶ S3 evidence    │
+ │                         sites, runs, latest results,      (presigned     │
+ │                         issues, audit, config               URLs only)   │
+ │                              ▲                                 │         │
+ │                     Lambda: ingest ◀── SQS ◀── S3 event (scans/*.json)   │
+ │                                                                          │
+ │  EventBridge Scheduler ─▶ Lambda: dispatcher ──┬──▶ SQS jobs (EU region) │
+ │  (and "Scan now" from the API)                 └──▶ SQS jobs (CA region) │
+ │                                                  + ecs:RunTask workers   │
+ │  Athena (+ Glue table) over S3 scan JSON: history, trends, ad-hoc        │
+ └────────────────────────────────────────────────────────────────┬─┬───────┘
+                                                                  │ │
+ ┌──── eu-central-1 (Frankfurt) ──────┐  ┌── us-west-1 (N. California) ──┐
+ │ SQS scan-jobs-eu                   │  │ SQS scan-jobs-ca               │
+ │ ECS Fargate Spot (arm64) workers   │  │ ECS Fargate Spot (arm64)       │
+ │ public IP, no NAT; drain + exit    │  │ same image, same behaviour     │
+ │ → screenshots + SiteScan JSON to   │  │ → hub S3                       │
+ │   hub S3 (never the database)      │  │                                │
+ └────────────────────────────────────┘  └────────────────────────────────┘
 ```
 
-- **Scan workers** are a separate container image (Playwright + Chrome) on
-  **ECS Fargate** in the scan regions: **`eu-central-1` (Frankfurt)** for
-  the EU and **`us-west-1` (Northern California)** for California, so egress
-  IPs are physically in each jurisdiction. Whether those IPs *geolocate*
-  correctly in OneTrust's and other CMPs' databases is checked in the M0 spike.
-  New jurisdictions add a region where one fits.
-- **Workers don't talk to the database.** They pull jobs from their region's
-  **SQS** queue, write evidence and raw observations to S3, and post a
-  result message. A single **ingest service** in the primary region writes
-  to Postgres. That keeps cross-region DB connections and credentials out of
-  the workers.
-- **Workers scale to zero.** ECS service autoscaling follows queue depth, so
-  workers only run during sweeps.
-- **Public IPs, no NAT gateway** for workers: each scan downloads full pages,
-  and NAT per-GB processing charges would cost more than the compute. If some
-  site teams do offer an allowlist, a NAT gateway with a fixed Elastic IP can
-  be added for those jobs only.
-- **Primary region [ASSUMPTION]:** `us-west-1`, alongside the California
-  workers, unless Trimble has a standard region.
-- **Web + API:** ECS Fargate behind an **ALB**. The ALB handles the OIDC
-  sign-in (§9).
-- **Database:** RDS PostgreSQL. Full raw observations live in S3; Postgres
-  holds the per-scan summaries, findings and issues the dashboard queries
-  (keeps the DB small despite indefinite retention).
-- **Secrets:** AWS Secrets Manager. **Infra as code:** CDK or Terraform
-  (whichever Trimble's AWS teams use).
-- **Local dev:** Docker Compose with Postgres, LocalStack (S3/SQS) or local
-  disk, and one worker.
+### 3.1 Components and why each was chosen
+
+| Part | Service | Why (cost) |
+|---|---|---|
+| Dashboard (SPA) | **S3 + CloudFront** | Static files; the CloudFront free tier covers this traffic. ≈ $0 |
+| API | **API Gateway HTTP API + Lambda**. The existing Express app runs unchanged under the AWS Lambda Web Adapter | Billed per request ($1 per million plus Lambda time). No load balancer: saves the ~$16–20/month fixed cost of an ALB |
+| Sign-in | **HTTP API JWT authorizer** against TID or Okta; the SPA signs in with OIDC Authorization Code + PKCE | No client secret, no auth servers. Free |
+| Operational data | **DynamoDB, on-demand** (one table, §3.3) | Pennies at this size, no idle cost, no VPC. Postgres would cost $13–45+/month even when idle (RDS) or need VPC plumbing (Aurora) |
+| Evidence and full results | **S3**: one JSON per site × jurisdiction scan, plus screenshots. Lifecycle to Glacier Instant Retrieval after 90 days; kept indefinitely | ~$0.023/GB-month, then ~$0.004. Still viewable instantly |
+| History and ad-hoc analysis | **Athena** over the S3 scan JSON (Glue table with partition projection, so no crawler) | $5 per TB scanned. A query over years of scans costs cents |
+| Scheduling | **EventBridge Scheduler** → dispatcher Lambda | Free tier |
+| Job hand-off | **SQS**, one queue per scan region, plus a results queue in the hub | Cents |
+| Scanning | **ECS Fargate Spot, arm64 (Graviton)**, launched per sweep with `RunTask`. Workers drain their queue and exit | Scales to zero. Spot is up to ~70% cheaper than on-demand and Graviton about 20% cheaper; jobs are idempotent, so a Spot interruption just retries the job (§3.2) |
+| Container image | **ECR** in the hub, with cross-region replication to scan regions | ~$0.10/GB-month per region |
+| Secrets | **None needed in Phase 1** (PKCE, no DB password). Phase 2's OneTrust API key goes in SSM Parameter Store (free) or Secrets Manager ($0.40/month) | ≈ $0 |
+| Infra as code | **AWS CDK (TypeScript)**, same language as the app: `HubStack` + `ScanRegionStack(region, jurisdiction)` | — |
+| Monitoring | CloudWatch Logs (30-day retention), metrics and alarms; AWS Budgets alert | A few dollars |
+
+**No VPC NAT gateway anywhere.** Workers run in public subnets with public
+IPs; that is the main cost trap avoided (~$33/month per region, plus $0.045/GB).
+Lambdas run outside a VPC.
+
+### 3.2 Why Fargate Spot and not Lambda for the scanner
+
+Both are serverless and scale to zero. Lambda would also work, but for this
+workload Fargate is both cheaper and closer to the M0 code:
+
+| | Lambda (container image, 3 GB) | Fargate Spot (arm64, 2 vCPU / 4 GB, 3 browsers) |
+|---|---|---|
+| Time limit | **15 minutes per invocation.** A 10-page × 4-scenario job (~5–6 min typical, longer on slow sites) must be split per scenario, with state passed between steps through S3 and Step Functions | None. The M0 pass runner runs as is |
+| Packing | One browser per invocation, and memory is billed even while waiting on the network | ~3 browsers share a task |
+| Egress IP | Can change on every invocation, so the location check must run on every invocation | Stable for the task's life; the M0 location check (start, then every 50 jobs) still applies |
+| Compute per site × jurisdiction | **≈ $0.009–0.013** | **≈ $0.001–0.002** (on-demand ≈ $0.004) |
+| Weekly sweep, 500 sites × 3 jurisdictions | ≈ $60–85/month | **≈ $8/month** |
+
+The scanner image keeps a thin entry point for each. If volumes ever stay
+tiny (e.g. monthly scans of a few dozen sites), the Lambda entry point could
+replace Fargate without changing the engine.
+
+**Spot handling.** On the 2-minute Spot interruption notice, a worker stops
+taking jobs and lets its in-flight message become visible again, and another
+worker picks it up. The ECS capacity provider strategy falls back to
+on-demand Fargate if Spot capacity is short.
+
+### 3.3 Data in DynamoDB (single table) and S3
+
+S3 holds the full record of every scan, using the same layout as M0's
+`data/` folder. DynamoDB holds only what the dashboard queries:
+
+| Item | Key (PK / SK) | Holds |
+|---|---|---|
+| Site | `SITE#<id>` / `META` | Import fields, tags, pairing, schedule tier |
+| Latest result | `SITE#<id>` / `LATEST#<jurisdiction>` | Status, severity counts, CMP, run id, S3 key of the full scan |
+| Finding (current) | `SITE#<id>` / `FINDING#<jurisdiction>#<check>#<subject>` | Severity, state (open, fixed, removed), first and last seen |
+| Issue roll-up | `CHECK#<check>` / `SITE#<id>#<jurisdiction>#<subject>` | Same, written at ingest, so the portfolio Issues view is a single query |
+| Cookie index | `COOKIE#<name>` / `SITE#<id>#<jurisdiction>` | KB category, OneTrust category (portfolio cookie inventory, §8) |
+| Run | `RUN#<id>` / `META`, `JOB#<site>#<jurisdiction>` | Sweep progress, per-job state |
+| Audit | `SITE#<id>` / `EVENT#<time>` | Removals by Privacy, rescans, imports |
+| Config | `CONFIG` / `RULESET#<version>`, `JURISDICTION#<id>` | Rule sets and jurisdictions (versioned) |
+
+At 500–2,000 sites the "latest" set is a few thousand items, so the API can
+load it and filter and sort in memory, as the M0 dashboard already does.
+Trend and history questions go to Athena. The relational model in §7 is the
+logical model; this table is how it is stored. If ad-hoc SQL becomes
+important, **Aurora Serverless v2 with scale-to-zero and the RDS Data API**
+is the fallback (no VPC needed for Lambdas). It costs more when in use and
+takes about 15 seconds to resume after a pause.
+
+### 3.4 Flow of one sweep
+
+1. The scheduler (or "Scan now" in the dashboard) calls the **dispatcher**.
+   It reads the due sites and writes one job per site × jurisdiction to that
+   region's queue. Path-scoped sites that share a host go in one job group,
+   to keep the per-host limit of 1. It records the run in DynamoDB, then
+   starts `ceil(jobs / 30)` worker tasks per region, up to a configured cap
+   (default 10 tasks, about 30 browsers).
+2. Each **worker** runs the location check (§3b). It then takes jobs, runs
+   the M0 scan engine, and writes screenshots and the `SiteScan` JSON to the
+   hub bucket under `scans/<run>/<jurisdiction>/<site>.json`. When the
+   queue is empty, it exits.
+3. Each new scan JSON triggers **ingest** (S3 event → SQS → Lambda). Ingest
+   updates the latest result, opens or closes findings (an issue absent
+   from a clean rescan becomes `fixed`; Privacy-removed findings stay
+   removed for the same fingerprint), the issue roll-up, the cookie index,
+   and run progress.
+4. Failed jobs retry twice, then go to a dead-letter queue, which the
+   dashboard shows as `SCAN_ERROR`.
+
+### 3.5 Security
+
+- Workers may only **put** objects under their own jurisdiction's prefix in
+  the hub bucket, and read their own queue. They have no database access and
+  no secrets.
+- The evidence bucket is private (Block Public Access, TLS only, SSE-S3,
+  versioning on; Object Lock optional for audit). The API returns
+  short-lived presigned URLs for screenshots.
+- Roles (§9) come from the IdP's group claims in the JWT. The API checks
+  them per route; only Privacy can remove findings.
+- **Data residency:** EU evidence (screenshots of public pages, cookie names
+  with hashed values) is stored in the hub region. If Trimble policy needs
+  EU evidence kept in the EU, add an EU evidence bucket. The API presigns
+  from whichever bucket holds the scan, at no extra cost.
+
+### 3.6 Monthly cost estimate
+
+Approximate AWS list prices (us-east-1 / us-west-2 class regions). Per-job
+time, memory and evidence size are **estimates until the cloud spike
+measures them** (§3b). Check final numbers in the AWS Pricing Calculator.
+Assumptions: 500 sites, 3 jurisdictions (EU, US-CA, US-TX reference), about
+5.5 browser-minutes and 2 MB of evidence per site × jurisdiction.
+
+| | Idle month | Monthly sweep (1,500 jobs) | Weekly sweep (~6,500 jobs) |
+|---|---|---|---|
+| Scan compute (Fargate Spot arm64) | $0 | ≈ $2 | ≈ $8 |
+| Worker public IPv4 ($0.005/h while running) | $0 | ≈ $0.25 | ≈ $1 |
+| S3 evidence (adds 3 / 13 GB/month; year-1 average) | — | ≈ $0.50 | ≈ $1.50 |
+| DynamoDB on-demand | ≈ $0.25 | ≈ $0.50 | ≈ $1 |
+| Lambda (API, dispatcher, ingest), API Gateway, SQS, Scheduler | ≈ $0 (free tier) | ≈ $0 | ≈ $1 |
+| CloudFront + S3 site | ≈ $0 | ≈ $0 | ≈ $0 |
+| CloudWatch Logs (30 days) + alarms | ≈ $1 | ≈ $1–2 | ≈ $2–3 |
+| ECR (image in 3 regions) | ≈ $0.50 | ≈ $0.50 | ≈ $0.50 |
+| Route 53 zone (if not using Trimble DNS) | $0.50 | $0.50 | $0.50 |
+| **Total** | **≈ $2–3** | **≈ $5–7** | **≈ $15–20** |
+
+Compared with the earlier always-on design (ALB + RDS + Fargate web tasks,
+about $150–300/month fixed), the fixed cost drops to a few dollars. Scan
+volume becomes the only real driver. A daily tier for 50 chosen sites adds
+about $5/month.
+
+**Optional extras and what they cost:**
+- **Fixed egress IP** for sites that will allowlist the scanner: a NAT
+  gateway in that region (~$33/month + $0.045/GB). The cheaper option is a
+  small NAT instance (t4g.nano + Elastic IP, ~$4–5/month), at the cost of
+  some upkeep. Build it only when a site team asks, and route only those
+  jobs through it.
+- **AWS WAF** in front of CloudFront (~$5+/month) only if the security team
+  requires it; sign-in already protects the API.
+- **Lambda Insights, X-Ray, KMS customer keys**: off by default (each adds
+  cost).
+
+### 3.7 Code changes from M0 (small)
+
+The M0 code was built with these seams in mind:
+
+| M0 part | Cloud version |
+|---|---|
+| `scanner/store.ts` (JSON files) | `Store` interface: `FileStore` (local, unchanged) and `AwsStore` (S3 + DynamoDB) |
+| `scanner/pass.ts` (in-process queue) | `worker.ts`: pull from SQS, same egress check and per-host rule, drain and exit, Spot-aware |
+| `server.ts` | Same Express routes, run in Lambda via the Lambda Web Adapter; evidence through presigned URLs; role checks from JWT claims |
+| — | New: `dispatcher` and `ingest` Lambdas, CDK app |
+| Browser flags | Add `--disable-dev-shm-usage` in containers; use the Chromium channel (Google Chrome isn't available for Linux arm64) |
+
+Local mode (`npm run scan`, `npm run dev`) keeps working unchanged for
+development and for one-off scans over VPN.
 
 ---
 
@@ -152,16 +286,16 @@ is written so the same parts run on one machine:
 
 | AWS part | Local equivalent |
 |---|---|
-| ECS web/API | `npm run dev` (Express + Vite) |
-| RDS PostgreSQL | Postgres in Docker (`docker compose up db`) |
+| CloudFront + S3 SPA, API Gateway + Lambda API | `npm run dev` (Express + Vite) |
+| DynamoDB + S3 scan JSON | JSON files under `./data/` (same key layout as S3) |
 | S3 evidence | Local folder (`./data/evidence/`), same key layout as S3 |
-| SQS + Fargate workers | In-process job queue, with a configurable number of Chrome contexts (default 3) |
-| EventBridge schedule | Manual "Run sweep" button, plus an optional local cron |
-| Secrets Manager | `.env` file (git-ignored) |
-| ALB OIDC sign-in | No sign-in locally (single user) |
+| SQS + Fargate Spot workers | In-process job queue, with a configurable number of Chrome contexts (default 3) |
+| EventBridge schedule | "Start pass" in the dashboard or `npm run scan` |
+| Parameter Store / Secrets Manager | `.env` file (git-ignored) |
+| JWT authorizer (TID / Okta) | No sign-in locally (single user, bound to 127.0.0.1) |
 
-Storage and queue sit behind small interfaces (`EvidenceStore`, `JobQueue`),
-so moving to AWS later is a configuration change, not a rewrite.
+Storage and the job runner sit behind small seams (§3.7), so moving to AWS
+adds cloud implementations rather than rewriting the engine.
 
 **Network requirement.** The scanner needs **unrestricted outbound
 internet**: the sites *and* every third party they load (tag managers,
@@ -241,13 +375,14 @@ per site per jurisdiction (§5.6). A 10-site spike runs in under an hour, and
 **Approach: one hub, many regional probes.** The dashboard, API, database,
 evidence bucket and scheduler live in **one primary region**. Scan workers
 ("probes") run in **each region a jurisdiction needs**. Every probe runs the same
-container image: the M0 scan engine (`scanner/`) with a different entry point.
+container image: the M0 scan engine (`scanner/`) with a different entry point,
+running as **Fargate Spot tasks** (§3.2).
 
 ```
   Primary region (hub)                       Probe regions (spokes)
   ┌──────────────────────────────┐           ┌─────────────────────────────┐
-  │ Dashboard + API (ALB, OIDC)  │           │ eu-central-1  probe (EU)    │
-  │ Postgres, S3 evidence        │  SQS jobs │ us-west-1     probe (US-CA) │
+  │ Dashboard + API (serverless) │           │ eu-central-1  probe (EU)    │
+  │ DynamoDB, S3 evidence        │  SQS jobs │ us-west-1     probe (US-CA) │
   │ Dispatcher ──────────────────┼──────────▶│ …one per jurisdiction       │
   │ Ingest ◀─────────────────────┼───────────│ results → SQS, files → S3   │
   └──────────────────────────────┘  results  └─────────────────────────────┘
@@ -264,11 +399,11 @@ container image: the M0 scan engine (`scanner/`) with a different entry point.
    its location doesn't match the jurisdiction, it **stops taking jobs and raises
    an alarm**. Jobs stay on the queue. This guard catches a wrong region, a
    provider whose IP-geolocation data has moved, and misconfiguration.
-4. Results: the probe writes evidence (screenshots, observations) straight to the
-   hub's S3 bucket and posts a summary to the hub's results queue. Probes never
-   connect to the database.
-5. Probes scale to zero between sweeps (ECS service scaled on queue depth, or
-   `RunTask` per sweep).
+4. Results: the probe writes evidence (screenshots, the full scan JSON)
+   straight to the hub's S3 bucket. The S3 event drives ingest (§3.4).
+   Probes never connect to the database.
+5. Probes scale to zero between sweeps. The dispatcher starts them with
+   `RunTask`; they exit when their queue is empty.
 
 **Where each jurisdiction's traffic comes from (config, not code).** Each
 jurisdiction names a *probe location* and the location the egress check expects:
@@ -277,7 +412,7 @@ jurisdiction names a *probe location* and the location the egress check expects:
 |---|---|---|---|
 | EU | AWS `eu-central-1` (Frankfurt) | DE (any EU/EEA country passes) | Matches the M0 VPN exit. Other EU regions: Ireland, Paris, Stockholm, Milan, Spain |
 | US-CA | AWS `us-west-1` (N. California) | US-CA | State-level geolocation of AWS IPs **must be verified** (step 1 below) |
-| US-TX (reference) | No AWS region in Texas. Options: AWS Local Zone (Dallas/Houston), an in-state egress proxy, or OneTrust override only from a US region | US-TX | Texas is unscored today, so the override is acceptable until it is scored |
+| US-TX (reference) | No AWS region in Texas. Options: an in-state egress proxy, a Dallas/Houston Local Zone (EC2 only, so not serverless), or **the OneTrust override from a US region** (recommended while Texas is unscored) | US (country only) when using the override | Results are labelled `override`, so it is clear they are not real Texas egress |
 | Future: UK, Switzerland, Canada/Quebec, Brazil, … | `eu-west-2`, `eu-central-2`, `ca-central-1`, `sa-east-1`, … | per jurisdiction | Adding one = a jurisdiction entry + a probe stack in that region |
 
 **Why real regional egress and not just the override.** The OneTrust override
@@ -307,11 +442,12 @@ usable region.
    whether OneTrust and ipinfo place those IPs in California and Germany.
    Repeat the 21-site trial from each region to compare the blocked rate with
    the VPN runs.
-2. **M1:** replace the JSON store with Postgres + S3 and the in-process runner
-   with SQS (the pass runner already pauses on egress mismatch; in the cloud that
-   becomes "stop pulling + alarm").
-3. Add probe stacks per region with infrastructure as code. One stack definition
-   is parameterised by region and jurisdiction.
+2. **Cloud milestone:** add `AwsStore` (S3 + DynamoDB), the SQS worker, the
+   dispatcher and ingest Lambdas, and the CDK stacks (§3.7). The pass runner
+   already pauses on an egress mismatch; in the cloud that becomes "stop
+   pulling, release the job, alarm".
+3. Add a `ScanRegionStack` per region. One stack definition is parameterised
+   by region and jurisdiction.
 
 ---
 
@@ -693,8 +829,9 @@ again.
 
 **Design:**
 
-- **Workers scale horizontally:** ECS Fargate tasks (2 vCPU / 4 GB), N per
-  region, each running ~3 browser contexts. At 40 concurrent contexts per region, each
+- **Workers scale horizontally:** Fargate Spot tasks (arm64, 2 vCPU / 4 GB),
+  N per region, each running ~3 browser contexts, started per sweep and
+  exiting when the queue is empty (§3.4). At 40 concurrent contexts per region, each
   region handles its ~45 browser-hours in about **1–2 hours**. At 10
   contexts per region, about 5 hours, which is still fine for a weekly sweep.
 - **Tiered schedule:** a full weekly sweep for everything. Sites with high
@@ -721,7 +858,7 @@ that the M0 spike measures for real**.
 
 | Item | Basis | Cost |
 |---|---|---|
-| Compute | Fargate $0.04656/vCPU-h + $0.00511/GB-h → 2 vCPU/4 GB task ≈ $0.114/h, ~3 browsers per task ≈ $0.038 per browser-hour; ~11 browser-minutes per site, plus ~30% for startup, retries and page discovery | **≈ $0.009** |
+| Compute | Fargate on-demand x86 $0.04656/vCPU-h + $0.00511/GB-h → 2 vCPU/4 GB task ≈ $0.114/h, ~3 browsers per task ≈ $0.038 per browser-hour; ~11 browser-minutes per site, plus ~30% for startup, retries and page discovery. **Fargate Spot on arm64 (§3.2) cuts this to roughly a quarter** (≈ $0.002–0.003) | **≈ $0.009** on-demand |
 | Evidence storage | ~10 MB per site-scan (gzipped bodiless HARs, screenshots, DOM snippets, raw observations). S3 Standard $0.026/GB-mo for 90 days, then Glacier Instant Retrieval $0.005/GB-mo, kept indefinitely | **≈ $0.0001 per month retained** (≈ $0.0006/year) |
 | Data transfer | Inbound is free; workers use public IPs (no NAT) | ≈ $0 |
 | Model calls | Off until a vendor is approved; afterwards only for new cookies and changed banners | — |
@@ -735,9 +872,10 @@ that the M0 spike measures for real**.
 | Weekly | 26,000 | ≈ $240 | ≈ 260 GB | ≈ $7/month |
 | Daily | 182,500 | ≈ $1,650 | ≈ 1.8 TB | ≈ $46/month |
 
-**Fixed platform cost** (database, load balancer, web/API tasks, logs,
-secrets) doesn't depend on frequency. It's estimated at **roughly
-$150–300/month**, to be firmed up once instance sizes are chosen.
+**Fixed platform cost:** with the serverless design (§3.6), about
+**$2–3/month** when idle. There's no load balancer, database server or
+always-on task. (The earlier always-on design was ~$150–300/month.) The
+compute figures above are on-demand; on Fargate Spot, divide them by about 4.
 
 **What actually limits frequency is the effect on the sites, not
 cost:**
@@ -990,6 +1128,9 @@ requires:
 
 ## 7. Data model (core tables)
 
+This is the **logical** model. In the cloud it is stored as DynamoDB items
+plus S3 JSON (§3.3); locally, as JSON files under `data/`.
+
 ```
 site(id, url, name, business_unit, owner_email, tags[], cmp_expected,
      onetrust_domain_id, seed_paths[], max_pages, crawl_scope, jurisdictions[], active, created_at)
@@ -1091,8 +1232,9 @@ extra:
 
 - **Sign-in:** OIDC against **TID (Trimble Identity) or Okta**. Which one
   isn't decided, and both speak standard OIDC, so the app uses a generic OIDC
-  configuration (issuer, client ID, secret in Secrets Manager). The ALB
-  performs the sign-in, and the app reads the verified identity and group
+  configuration (issuer, client ID). The SPA signs in with Authorization
+  Code + PKCE (a public client, so no secret). API Gateway's JWT authorizer
+  validates every API call. The API reads the verified identity and group
   claims.
 - **Roles:**
   - **Viewer:** read everything, and export.
@@ -1108,7 +1250,7 @@ extra:
   notifications, no owner routing and no ticket integration. These come in a
   later phase; the data model already supports them.
 - **Scheduling:** per-site frequency tiers (§5.7), run by EventBridge
-  Scheduler. On-demand rescans of a site, BU or issue (Privacy/Admin), e.g. to confirm a
+  Scheduler through the dispatcher Lambda (§3.4). On-demand rescans of a site, BU or issue (Privacy/Admin), e.g. to confirm a
   fix the owner reported.
 - **Retention: indefinite** for structured results and evidence. S3
   lifecycle moves evidence to Glacier Instant Retrieval after 90 days (still
@@ -1120,8 +1262,9 @@ extra:
   keeps indefinitely retained evidence free of session tokens. Screenshots
   are of public pages. Evidence is readable only through the app, with
   access logged.
-- **Secrets:** OneTrust API credentials, the OIDC client secret and DB
-  credentials are in AWS Secrets Manager; none are in the repo.
+- **Secrets:** Phase 1 in the cloud needs none (PKCE sign-in, DynamoDB via
+  IAM roles). The Phase 2 OneTrust API key goes in SSM Parameter Store or
+  Secrets Manager. No secret is ever in the repo or an import file.
 
 ---
 
@@ -1141,10 +1284,10 @@ Built in milestones:
 | Milestone | Scope | Exit criteria |
 |---|---|---|
 | **M0 Spike (≈1 wk), local** | Playwright scan of the **21-site trial list** (including the required `trimble.com` and `www.trimble.com`; §4.4), run **locally** as a **US sweep** and an **EU sweep over VPN**, with the OneTrust override as a cross-check, and the **egress check** verified before each sweep (§3a). Confirm the published OneTrust config fetch and the geo override. **Measure the blocked rate** with the realistic browser profile, and **measure browser-minutes, bytes and evidence size per site** (inputs to the cost model in §5.7). Run the **full current export** through import + dedup. | Evidence that scenario capture works with and without OneTrust, the CMP each spike host uses, measured per-site time and size, a dedup preview of the real list, and a list of blockers. |
-| **M1 Engine + storage (local)** | Local stack (§3a), Postgres schema, import from XLSX and CSV with dedup (path-scoped sites, `www` pairs, environment and ownership flags), jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini, the simulated scoring, and the AI Studio scaffolding** (`@google/genai`, `metadata.json`, the AI Studio entries in `.env.example`, the AI Studio comments in `vite.config.ts`). | Scanning a site produces deterministic findings stored in the DB, and all live `trimble.com` hosts scan unattended in both sweeps. |
+| **M1 Engine + storage (local)** | Local stack (§3a), storage interface (local JSON now; DynamoDB + S3 in the cloud, §3.3), import from XLSX and CSV with dedup (path-scoped sites, `www` pairs, environment and ownership flags), jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini, the simulated scoring, and the AI Studio scaffolding** (`@google/genai`, `metadata.json`, the AI Studio entries in `.env.example`, the AI Studio comments in `vite.config.ts`). | Scanning a site produces deterministic findings stored in the DB, and all live `trimble.com` hosts scan unattended in both sweeps. |
 | **M2 Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
 | **M3 Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs, Needs attention. **Exports: site report (PDF/CSV), issue report, table CSV, stable links.** Privacy-only removal. | The privacy team can answer "which sites need help" and "which issues span sites" without help, and can send a site owner a report they understand. |
-| **M4 Hardening** | TID/Okta sign-in and roles (Viewer, Privacy, Admin), rule-set versioning UI, extra jurisdictions as the Privacy team defines them, infra as code. | Production on AWS, with operational alarms (CloudWatch) for the platform itself. |
+| **M4 Hardening + AWS** | Serverless AWS deployment (§3) with CDK: hub stack, scan-region stacks (EU, US-CA), Fargate Spot workers, DynamoDB/S3 store, dispatcher and ingest. TID/Okta sign-in and roles (Viewer, Privacy, Admin), rule-set versioning UI, extra jurisdictions as the Privacy team defines them. | Production on AWS, with CloudWatch alarms (egress mismatch, dead-letter queue, failure and blocked rates) and an AWS Budgets alert. |
 
 **Not in Phase 1:** owner routing, accept-risk/exceptions, disputes,
 notifications (email/Teams/Slack), ticketing integration, proxies, and model
@@ -1155,7 +1298,7 @@ features (until a vendor is approved).
 - **OneTrust API import** (§4.2).
 - **Privacy team rule review:** align the check catalog and severities
   with Trimble's cookie policy (§6.3).
-- **AWS deployment** (§3), once the account/region setup is known.
+- *(AWS deployment moved into Phase 1 M4, §3, once the account setup is known.)*
 
 - **Owner workflow** (§6.5a): owners loaded or assigned, "My sites / My
   issues", accept risk with review dates, mark remediated with automatic
@@ -1190,9 +1333,16 @@ features (until a vendor is approved).
   isn't re-flagged, and a labeled test set to measure the false-positive
   rate before a model goes live.
 - **AWS IP geolocation.** `us-west-1` IPs may not geolocate to California in
-  every CMP's database. Mitigation: the M0 spike checks this; the OneTrust
+  every CMP's database. Mitigation: the cloud spike (§3b) checks this; every
+  worker runs the egress check and stops on a mismatch; the OneTrust
   override cross-checks OneTrust sites; `GEO_METHOD_DISAGREE` flags
   mismatches.
+- **Spot capacity or interruptions** slow a sweep. Mitigation: idempotent
+  jobs with retry, and an on-demand fallback in the capacity provider
+  strategy (§3.2).
+- **Cloud IPs blocked more often than VPN IPs.** Mitigation: measure in the
+  cloud spike; allowlisting via an optional fixed-IP egress (§3.6); local
+  VPN scans remain available for sites that only block datacenter IPs.
 - **False authority.** The report states technical findings. Legal
   interpretation stays with the Privacy team.
 
@@ -1258,8 +1408,11 @@ features (until a vendor is approved).
 
 *Before AWS / hardening (later)*
 
-6. **AWS region and account setup:** unsure; needed before the AWS move.
-    Is CDK or Terraform the standard?
+6. **AWS account and hub region:** unsure; needed before the AWS move. The
+    design assumes a cheaper US region for the hub (e.g. `us-west-2` or
+    `us-east-1`), since only scanners need to be in-jurisdiction. Does
+    Trimble mandate CDK or Terraform? (The design assumes CDK, in TypeScript.)
+    Must EU evidence stay in the EU (§3.5)?
 7. **TID or Okta?** And can the IdP send group claims for roles?
 
 *Unknown for now (defaults in place)*
