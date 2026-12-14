@@ -246,7 +246,7 @@ Page discovery runs **separately from the scenarios**. The page list is
 built once, then reused by every scenario and jurisdiction, so all of them
 test the same pages.
 
-- **Scope — stay in the target domain [ASSUMPTION: exact host].** Only links
+- **Scope — stay in the target domain (decided: exact host).** Only links
   on the site's own hostname (plus its `www.` twin and its aliases from
   §4.3) are followed. For `geospatial.trimble.com`, links to
   `www.trimble.com` are *not* followed, because that is likely another site
@@ -963,21 +963,52 @@ features (until a vendor is approved).
 | Hosting | AWS |
 | Retention | Indefinite |
 
-**Still open:**
+**Still open**, grouped by when the answer is needed:
 
-1. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
-   (if any) is approved? On AWS, Amazon Bedrock is the obvious route. Model
-   features stay off until this is answered. What would be sent: cookie
-   metadata, banner HTML fragments and screenshots of public pages; no
-   personal data.
-2. **Next jurisdictions — unknown.** For now the design ships **EU** and
-   **US-CA**, and the Privacy team adds more in Settings later.
-3. **EU granularity — unknown.** For now "EU" means one representative
-   visitor in **Germany** (Frankfurt egress, `de-DE` locale). Country-level
-   variants (e.g. France) can be added as separate jurisdictions without
-   code changes.
-4. **TID or Okta?** Needed before M4, along with whether the IdP can
-   send group claims for roles.
-5. **Primary AWS region and account:** is there a Trimble-standard region
+*To start the M0 spike*
+
+1. **Spike sites:** about 10 sites from the spreadsheet: 2–3 on OneTrust,
+   the rest on other CMPs or none, ideally including one or two known to
+   sit behind Akamai/Cloudflare.
+2. **Where the spike runs:** on AWS now (needs an account/role to deploy
+   Fargate tasks in `eu-central-1` and `us-west-1`), or locally first and
+   moved to AWS once the account is ready?
+3. **OneTrust API access for the spike:** the credentials, and which
+   OneTrust tenant/region they belong to.
+
+*Before M1 (engine + storage)*
+
+4. **Primary AWS region and account:** is there a Trimble-standard region
    or account structure (e.g. AWS Organizations, Control Tower) this must
-   fit into? The design assumes `us-west-1`.
+   fit into? The design assumes `us-west-1`. Is CDK or Terraform the
+   standard?
+5. **Starting rule set:** does the Privacy team have an existing Trimble
+   cookie policy or standard to encode? Otherwise they review the initial
+   check catalog and severities in §6.2 before M1 ends.
+
+*Before M2 (batch + model assist)*
+
+6. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
+   (if any) is approved? On AWS, Amazon Bedrock is the obvious route. Model
+   features stay off until this is answered. No keys exist today. What
+   would be sent: cookie metadata, banner HTML fragments and screenshots of
+   public pages; no personal data.
+7. **Consent-log pollution:** do the OneTrust admins mind each scan's
+   Accept/Reject clicks being recorded as consent receipts (§5.5)? If so,
+   the scanner can block OneTrust's consent-logging call during scans.
+8. **Analytics heads-up:** who tells site/analytics teams to expect about
+   80–100 scanner pageviews per site per scan, and the marker header they
+   can filter on (§5.5)?
+
+*Before M4 (hardening)*
+
+9. **TID or Okta?** And can the IdP send group claims for roles (Viewer,
+   Privacy, Admin), or are roles assigned in the app?
+
+*Unknown for now (defaults in place)*
+
+10. **Next jurisdictions:** the design ships **EU** and **US-CA**; the
+    Privacy team adds more in Settings later.
+11. **EU granularity:** "EU" is one visitor in **Germany** (Frankfurt
+    egress, `de-DE` locale). Country variants can be added later without
+    code changes.
