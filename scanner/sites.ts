@@ -80,13 +80,22 @@ export function readRemovedList(): Set<string> {
     .map((l) => normalizeUrl(l)?.url ?? l));
 }
 
-export function parseSitesCsv(text: string, removed: Set<string> = new Set()): { sites: Site[]; report: ImportReport } {
+/** Site fields an import row can set, and the column each comes from. */
+export const SITE_FIELDS = ["name", "businessUnit", "ownerNames", "environment", "trimbleOwned", "seedPaths", "maxPages", "rejectSelector", "acceptSelector"] as const;
+export type SiteField = (typeof SITE_FIELDS)[number];
+const FIELD_COLUMN: Record<SiteField, keyof RawRow> = {
+  name: "name", businessUnit: "businessUnit", ownerNames: "owners", environment: "environment", trimbleOwned: "trimbleOwned",
+  seedPaths: "seedPaths", maxPages: "maxPages", rejectSelector: "rejectSelector", acceptSelector: "acceptSelector",
+};
+
+export function parseSitesCsv(text: string, removed: Set<string> = new Set()): { sites: Site[]; report: ImportReport; given: Map<string, Set<SiteField>> } {
   const records: string[][] = parse(text, { bom: true, relax_column_count: true, skip_empty_lines: true, trim: true });
   const report: ImportReport = {
     totalRows: 0, imported: 0, skippedEmpty: 0, excluded: 0, invalid: [], duplicates: [], removed: [], held: [],
     wwwPairs: [], pathScoped: [], sharedHosts: [], nonProduction: [], archivedOrg: [], noOwner: 0, mapping: {},
   };
-  if (records.length === 0) return { sites: [], report };
+  const given = new Map<string, Set<SiteField>>();
+  if (records.length === 0) return { sites: [], report, given };
 
   // Header detection: first row is a header if any cell maps to "url".
   const header = records[0].map((h) => HEADER_MAP[h.toLowerCase().replace(/[\s_\-/]/g, "")]);
@@ -133,11 +142,29 @@ export function parseSitesCsv(text: string, removed: Set<string> = new Set()): {
       excludePaths: [],
     };
     byUrl.set(n.url, { site, rows: [rowNo] });
+    given.set(site.id, new Set(SITE_FIELDS.filter((f) => raw[FIELD_COLUMN[f]] !== undefined && raw[FIELD_COLUMN[f]] !== "")));
   });
 
   const sites = [...byUrl.values()].map((v) => v.site);
   for (const v of byUrl.values()) if (v.rows.length > 1) report.duplicates.push({ url: v.site.url, rows: v.rows });
 
+  relateSites(sites, report);
+
+  for (const s of sites) {
+    if (s.pathPrefix !== "/") report.pathScoped.push({ url: s.url });
+    if (s.environment === "non-production") report.nonProduction.push(s.url);
+    if (s.archivedOrg) report.archivedOrg.push(s.url);
+    if (!s.trimbleOwned) report.held.push({ url: s.url, reason: "trimble_owned = no" });
+    if (s.ownerNames.length === 0) report.noOwner++;
+  }
+  report.imported = sites.length;
+  return { sites, report, given };
+}
+
+/** Link www/apex twins and give each site on a shared host the paths that belong to the others. */
+export function relateSites(sites: Site[], report?: Pick<ImportReport, "wwwPairs" | "sharedHosts">) {
+  const r = report ?? { wwwPairs: [], sharedHosts: [] };
+  for (const s of sites) delete s.pairedWith;
   // www / apex pairs: both listed -> keep both, link them.
   const byHostRoot = new Map<string, Site>();
   for (const s of sites) if (s.pathPrefix === "/") byHostRoot.set(s.host, s);
@@ -148,28 +175,19 @@ export function parseSitesCsv(text: string, removed: Set<string> = new Set()): {
     s.pairedWith = apex.id; apex.pairedWith = s.id;
     const conflict = apex.businessUnit !== s.businessUnit && apex.businessUnit && s.businessUnit
       ? `Different organizations: "${apex.businessUnit}" vs "${s.businessUnit}"` : undefined;
-    report.wwwPairs.push({ apex: apex.url, www: s.url, conflict });
+    r.wwwPairs.push({ apex: apex.url, www: s.url, conflict });
   }
 
   // Path-scoped sites; shorter prefixes on the same host skip longer ones.
   const byHost = new Map<string, Site[]>();
   for (const s of sites) byHost.set(s.host, [...(byHost.get(s.host) || []), s]);
   for (const [host, list] of byHost) {
-    if (list.length > 1) report.sharedHosts.push({ host, sites: list.map((s) => s.url) });
+    if (list.length > 1) r.sharedHosts.push({ host, sites: list.map((s) => s.url) });
     for (const a of list) {
       a.excludePaths = list.filter((b) => b !== a && b.pathPrefix.length > a.pathPrefix.length && b.pathPrefix.startsWith(a.pathPrefix))
         .map((b) => b.pathPrefix);
     }
   }
-  for (const s of sites) {
-    if (s.pathPrefix !== "/") report.pathScoped.push({ url: s.url });
-    if (s.environment === "non-production") report.nonProduction.push(s.url);
-    if (s.archivedOrg) report.archivedOrg.push(s.url);
-    if (!s.trimbleOwned) report.held.push({ url: s.url, reason: "trimble_owned = no" });
-    if (s.ownerNames.length === 0) report.noOwner++;
-  }
-  report.imported = sites.length;
-  return { sites, report };
 }
 
 // ---------------------------------------------------------------- registry
@@ -204,3 +222,61 @@ export function formatReport(r: ImportReport): string {
   lines.push(`Rows with no owner: ${r.noOwner}`);
   return lines.join("\n");
 }
+
+// ---------------------------------------------------------------- import plans
+
+export type ImportMode = "merge" | "replace";
+export interface ImportPlan {
+  mode: ImportMode;
+  sites: Site[];
+  added: string[];
+  updated: { url: string; fields: SiteField[] }[];
+  unchanged: number;
+  removed: string[];
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * merge:   add new sites; for sites already listed, change only the fields the file fills in
+ *          (a blank cell or a missing column keeps the current value). Nothing is removed.
+ * replace: the file becomes the list; sites not in it are removed (their scan results are kept).
+ */
+export function planImport(current: Site[], incoming: Site[], given: Map<string, Set<SiteField>>, mode: ImportMode): ImportPlan {
+  const byId = new Map(current.map((s) => [s.id, s]));
+  const plan: ImportPlan = { mode, sites: [], added: [], updated: [], unchanged: 0, removed: [] };
+  const out = new Map<string, Site>(mode === "merge" ? current.map((s) => [s.id, { ...s }]) : []);
+  for (const inc of incoming) {
+    const cur = byId.get(inc.id);
+    if (!cur) { plan.added.push(inc.url); out.set(inc.id, inc); continue; }
+    const fields = mode === "merge" ? [...(given.get(inc.id) ?? [])] : [...SITE_FIELDS];
+    const next: Site = mode === "merge" ? { ...cur } : { ...inc };
+    const changed: SiteField[] = [];
+    for (const f of fields) {
+      if (!same(cur[f], inc[f])) { (next as any)[f] = inc[f]; changed.push(f); }
+    }
+    next.archivedOrg = /archived/i.test(next.businessUnit);
+    if (changed.length) plan.updated.push({ url: inc.url, fields: changed }); else plan.unchanged++;
+    out.set(inc.id, next);
+  }
+  if (mode === "replace") for (const s of current) if (!out.has(s.id)) plan.removed.push(s.url);
+  plan.sites = [...out.values()];
+  relateSites(plan.sites);
+  return plan;
+}
+
+const CSV_COLUMNS = ["url", "name", "organization", "owners", "environment", "trimble_owned", "seed_paths", "max_pages", "reject_selector", "accept_selector"];
+const cell = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+
+/** The site list as a CSV the importer reads back. */
+export function sitesToCsv(sites: Site[]): string {
+  const rows = sites.map((s) => [s.url, s.name, s.businessUnit, s.ownerNames.join("; "), s.environment, s.trimbleOwned ? "yes" : "no",
+    s.seedPaths.join("; "), s.maxPages ?? "", s.rejectSelector ?? "", s.acceptSelector ?? ""].map(cell).join(","));
+  return [CSV_COLUMNS.join(","), ...rows].join("\n") + "\n";
+}
+
+export const TEMPLATE_CSV = [
+  CSV_COLUMNS.join(","),
+  "https://www.example.com/,Example,Marketing,Jane Doe; John Roe,production,yes,/pricing; /contact,10,,",
+  "https://help.example.com/docs/,Example help,Support,,production,yes,,5,#reject-cookies,",
+].join("\n") + "\n";

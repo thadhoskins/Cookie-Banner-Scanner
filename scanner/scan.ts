@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { BrowserContext, Page, Response } from "playwright";
 import { classifyNavError, inspectPage, type PageVerdict } from "./blocked";
-import { newScanContext } from "./browser";
+import { goto, newScanContext, settle } from "./browser";
 import { finishScoring, runChecks } from "./checks";
-import { detectBanner, findAccept, findRejectFirstLayer, legalLinks, rejectViaPreferenceCenter } from "./cmp";
+import { detectBanner, findAccept, findRejectFirstLayer, legalLinks, linkTargets, rejectViaPreferenceCenter, withdrawControls } from "./cmp";
+import { probeDesign } from "./darkpatterns";
+import { validateLinks } from "./links";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction } from "./config";
 import { cachedPages, linksOnPage, savePages, selectPages, sitemapUrls } from "./crawl";
 import { Recorder, storageKeys } from "./capture";
@@ -22,10 +24,6 @@ export interface ScanOptions {
 
 const evidenceRoot = () => path.join(SETTINGS.dataDir, "evidence");
 
-async function settle(page: Page, ms: number) {
-  await page.waitForLoadState("networkidle", { timeout: ms }).catch(() => undefined);
-}
-
 async function shot(page: Page, runId: string, site: Site, name: string): Promise<string | null> {
   const key = path.posix.join(runId, site.id, `${name}.jpg`);
   const file = path.join(evidenceRoot(), key);
@@ -34,14 +32,6 @@ async function shot(page: Page, runId: string, site: Site, name: string): Promis
     await page.screenshot({ path: file, type: "jpeg", quality: 60, timeout: 10_000 });
     return key;
   } catch { return null; }
-}
-
-async function goto(page: Page, url: string): Promise<{ res: Response | null; err?: unknown }> {
-  try {
-    const res = await page.goto(url, { waitUntil: "domcontentloaded" });
-    await page.waitForLoadState("load", { timeout: 15_000 }).catch(() => undefined);
-    return { res };
-  } catch (err) { return { res: null, err }; }
 }
 
 function matchOtGroup(name: string, groups: Record<string, string>): string | undefined {
@@ -71,6 +61,7 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
   let verdict: PageVerdict = { live: true };
   let discovered: string[] | undefined;
   let redirectedTo: string | undefined;
+  let toCheck: Awaited<ReturnType<typeof linkTargets>> = [];
   try {
     const page = await ctx.newPage();
     const home = pages?.[0] ?? site.url;
@@ -94,7 +85,10 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
     result.cmp = cmp;
     const k0 = await shot(page, opts.runId, site, `${pass.id}-${sid}-start`);
     if (k0) result.screenshots.push(k0);
-    if (sid === "S0") result.links = await legalLinks(page);
+    if (sid === "S0") {
+      result.links = await legalLinks(page);
+      if (SETTINGS.linkChecks) toCheck = await linkTargets(page, cmp.vendor, banner.bannerSel);
+    }
 
     if (sid === "S0" && !pages) {
       opts.onStep?.("S0: finding pages to visit");
@@ -142,6 +136,7 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
         const k1 = await shot(page, opts.runId, site, `${pass.id}-${sid}-after-${cmp.clicked}`);
         if (k1) result.screenshots.push(k1);
         await rec.collectCookies(ctx);
+        if (sid === "S2" && cmp.clicked === "accept") result.links.withdraw = await withdrawControls(page);
         if (sid === "S1") {
           opts.onStep?.("S1: reloading to check the choice is remembered");
           await page.reload({ waitUntil: "domcontentloaded" }).catch(() => undefined);
@@ -179,6 +174,11 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
       for (const c of result.cookies) c.otCategory = matchOtGroup(c.name, cmp.onetrust.cookieGroups);
     }
     result.requests = rec.requests;
+    // Last, so these fetches can't change the cookies and requests recorded above.
+    if (toCheck.length) {
+      opts.onStep?.(`${sid}: checking ${toCheck.length} privacy and banner link(s)`);
+      result.linkChecks = await validateLinks(ctx, toCheck);
+    }
   } catch (e: any) {
     result.pageErrors.push({ url: rec.currentPage, error: String(e?.message || e).split("\n")[0] });
   } finally {
@@ -232,8 +232,12 @@ export async function scanSite(site: Site, pass: PassDef, opts: ScanOptions): Pr
         overrideRuleId = await overrideRule(site, j);
         scan.overrideCheck = { ruleId: overrideRuleId };
       }
+      if (SETTINGS.darkPatterns && j.regime !== "reference" && s0.result.cmp.bannerShown) {
+        scan.design = await probeDesign(site, j, pages, (page, name) => shot(page, opts.runId, site, `${pass.id}-${name}`), opts.onStep)
+          .catch((e) => ({ screenshots: [], errors: [String(e?.message || e).split("\n")[0]] }));
+      }
       const S = Object.fromEntries(scan.scenarios.map((s) => [s.scenario, s]));
-      scan.findings = runChecks({ jurisdiction: j, scenarios: S, overrideRuleId, redirectedTo: s0.redirectedTo });
+      scan.findings = runChecks({ jurisdiction: j, scenarios: S, overrideRuleId, redirectedTo: s0.redirectedTo, design: scan.design });
     }
   } catch (e: any) {
     scan.error = String(e?.message || e).split("\n")[0];

@@ -1,6 +1,6 @@
 import { NON_ESSENTIAL, SALE_SHARE } from "./config";
 import { categoryForOneTrustGroup } from "./kb";
-import type { Category, Confidence, Finding, Jurisdiction, ObservedCookie, ObservedRequest, ScenarioId, ScenarioResult, Severity, SiteScan, SiteStatus } from "./types";
+import type { Category, Confidence, ControlLook, DesignProbe, Finding, Jurisdiction, ObservedCookie, ObservedRequest, ScenarioId, ScenarioResult, Severity, SiteScan, SiteStatus } from "./types";
 
 export type CheckKind = "compliance" | "configuration" | "scanner";
 
@@ -28,6 +28,14 @@ export const CHECKS: Record<string, { title: string; severity: Severity; help: s
   REDIRECTS_OFF_SITE: { title: "Redirects to another host", severity: "info", help: "The start URL redirects to a different host, so only the start page was scanned.", kind: "scanner", confidence: "confirmed" },
   SCAN_BLOCKED: { title: "Scan blocked", severity: "info", help: "Bot protection or an error page stopped the scan. Admins: consider allowlisting the scanner.", kind: "scanner", confidence: "likely" },
   SCAN_ERROR: { title: "Scan error", severity: "info", help: "Part of the scan failed.", kind: "scanner", confidence: "confirmed" },
+  ASYMMETRIC_CHOICE: { title: "Reject is less prominent than accept", severity: "medium", help: "Rejecting should be as easy and as visible as accepting. The reject control is smaller, fainter, or styled as a plain link next to an accept button.", kind: "compliance", confidence: "likely" },
+  PRETICKED_CATEGORIES: { title: "Optional cookies switched on by default", severity: "high", help: "Before any choice, optional categories were already switched on, in the settings layer or in OneTrust's active groups. Consent must be opt-in.", kind: "compliance", confidence: "confirmed" },
+  IMPLIED_CONSENT: { title: "Consent assumed without a click", severity: "high", help: "Browsing to another page, scrolling or continuing to use the site was treated as consent.", kind: "compliance", confidence: "likely" },
+  CLOSE_MEANS_ACCEPT: { title: "Closing the banner counts as accepting", severity: "high", help: "Clicking the banner's close (×) button switched on optional cookies or tracking.", kind: "compliance", confidence: "confirmed" },
+  COOKIE_WALL: { title: "Banner blocks the site with no reject option", severity: "medium", help: "The banner covers the page so the site can't be used, and only accept (or settings) is offered on it.", kind: "compliance", confidence: "likely" },
+  WITHDRAW_LINK_MISSING: { title: "No way to change the cookie choice later", severity: "medium", help: "After accepting, no cookie-settings link or floating button was found. Withdrawing consent must be as easy as giving it.", kind: "compliance", confidence: "check" },
+  LINK_BROKEN: { title: "Privacy or consent link doesn't work", severity: "medium", help: "A privacy, cookie-policy, Do Not Sell or banner link returns an error, a not-found page, or doesn't load.", kind: "compliance", confidence: "likely" },
+  LINK_TARGET_UNEXPECTED: { title: "Link doesn't lead to the expected page", severity: "low", help: "A privacy or cookie-policy link opens a page whose title and address don't mention privacy or cookies.", kind: "compliance", confidence: "check" },
   SITE_NOT_LIVE: { title: "Site not live", severity: "info", help: "The site did not resolve, or showed a not-found or parked page.", kind: "scanner", confidence: "likely" },
 };
 
@@ -45,6 +53,19 @@ export function effectiveCategory(c: ObservedCookie, groupNames?: Record<string,
   }
   return c.kbCategory;
 }
+
+/** Why a reject control is less prominent than accept; empty when they are comparable. */
+export function asymmetry(accept: ControlLook, reject: ControlLook): string[] {
+  const why: string[] = [];
+  const area = (c: ControlLook) => Math.max(1, c.width * c.height);
+  if (area(reject) < 0.5 * area(accept)) why.push(`reject is ${Math.round((area(reject) / area(accept)) * 100)}% of the accept button's size`);
+  if (accept.filled && !reject.filled && !reject.bordered) why.push("accept is a filled button; reject looks like plain text or a link");
+  if (accept.fontSize > 0 && reject.fontSize < 0.8 * accept.fontSize) why.push(`reject text ${reject.fontSize}px vs accept ${accept.fontSize}px`);
+  if (reject.contrast < 3 && accept.contrast >= 4.5) why.push(`reject text is faint (contrast ${reject.contrast}:1 vs ${accept.contrast}:1)`);
+  return why;
+}
+
+const NECESSARY_LABEL = /(necessary|essential|required|strictly|notwendig|erforderlich|unbedingt|legitimate interest|berechtigtes interesse|always active|immer aktiv|toujours actif)/i;
 
 const CONF_ORDER: Confidence[] = ["confirmed", "likely", "check"];
 const bestConfidence = (l: Confidence[]): Confidence => CONF_ORDER.find((c) => l.includes(c)) ?? "likely";
@@ -79,6 +100,7 @@ function sevFor(cat: Category, high: Severity = "high"): Severity {
 }
 
 export interface CheckInput {
+  design?: DesignProbe;
   jurisdiction: Jurisdiction;
   scenarios: Partial<Record<ScenarioId, ScenarioResult>>;
   overrideRuleId?: string;
@@ -249,6 +271,66 @@ export function runChecks(input: CheckInput): Finding[] {
     if (cat(list[0]) === "unknown" && !list[0].otCategory) {
       if (ot?.cookieGroups && Object.keys(ot.cookieGroups).length) continue; // already reported as COOKIE_NOT_IN_ONETRUST
       add("UNCLASSIFIED_COOKIE", name, `${name} is not in the knowledge base.`, cookieEv(list));
+    }
+  }
+
+  // --- Dark patterns and links
+  const d = input.design;
+  if (j.regime !== "reference") {
+    if (d?.accept && d.reject) {
+      const why = asymmetry(d.accept, d.reject);
+      if (why.length) add("ASYMMETRIC_CHOICE", "-", `Reject (“${d.reject.text}”) is less prominent than accept (“${d.accept.text}”): ${why.join("; ")}.`,
+        { accept: d.accept, reject: d.reject, reasons: why, screenshots: d.screenshots }, "S0");
+    }
+    for (const l of s0.linkChecks ?? []) {
+      const where = l.kind === "dnss" ? "Do Not Sell" : l.kind === "cookie-policy" ? "Cookie policy" : l.kind === "privacy" ? "Privacy" : "Banner";
+      const subject = l.href.replace(/[?#].*$/, "");
+      if (!l.ok) {
+        add("LINK_BROKEN", subject, `${where} link “${l.text || l.href}” doesn't work: ${l.problem}.`, { ...l }, "S0",
+          l.kind === "banner" ? "low" : "medium", /^HTTP 4(04|10)$/.test(l.problem ?? "") ? "confirmed" : "likely");
+      } else if (l.unexpectedTarget) {
+        add("LINK_TARGET_UNEXPECTED", subject, `${where} link “${l.text}” opens “${l.title ?? l.finalUrl}”, which doesn't look like a ${l.kind === "privacy" ? "privacy" : "cookie"} page.`, { ...l }, "S0");
+      }
+    }
+  }
+  if (optIn) {
+    const otOn = (s0.cmp.onetrust?.activeGroups ?? []).filter((g) => NON_ESSENTIAL.includes(categoryForOneTrustGroup(g, groupNames?.[g])));
+    const ticked = (d?.toggles?.items ?? []).filter((t) => t.checked && !t.disabled && t.label && !NECESSARY_LABEL.test(t.label));
+    if (otOn.length && s0.cmp.bannerShown) {
+      add("PRETICKED_CATEGORIES", "OneTrust", `Before any choice, OneTrust had these optional groups active: ${otOn.map((g) => `${g}${groupNames?.[g] ? ` (${groupNames[g]})` : ""}`).join(", ")}.`,
+        { activeGroups: s0.cmp.onetrust?.activeGroups, optional: otOn }, "S0", undefined, "confirmed");
+    } else if (ticked.length) {
+      add("PRETICKED_CATEGORIES", "-", `Switched on by default in the settings layer: ${ticked.map((t) => `“${t.label}”`).join(", ")}.`,
+        { via: d?.toggles?.via, switches: d?.toggles?.items, screenshots: d?.screenshots }, "S0", undefined, "likely");
+    }
+
+    const flags = ot?.consentFlags ?? [];
+    const otImplied = /implied/i.test(ot?.consentModel ?? "") || flags.some((f) => /^(NextPage|Scroll|OnClick)AcceptAllCookies$/.test(f));
+    const nav = d?.navigation;
+    if (otImplied) {
+      add("IMPLIED_CONSENT", "OneTrust", `OneTrust's rule treats browsing as consent (${[ot?.consentModel && `consent model “${ot.consentModel}”`, ...flags.filter((f) => !/Close/.test(f))].filter(Boolean).join(", ")}).`,
+        { consentModel: ot?.consentModel, flags, ruleName: ot?.ruleName }, "S0", undefined, "confirmed");
+    } else if (nav?.bannerGone && (nav.trackers.length || nav.cookies.length)) {
+      add("IMPLIED_CONSENT", "-", `After going to another page without choosing, the banner disappeared and tracking started (${[...nav.trackers, ...nav.cookies].join(", ")}).`,
+        { ...nav }, "S0", undefined, nav.trackers.length ? "confirmed" : "likely");
+    } else if (d?.impliedWording) {
+      add("IMPLIED_CONSENT", "wording", `The banner says “${d.impliedWording}”.`, { wording: d.impliedWording }, "S0", "medium", "check");
+    }
+
+    const ct = d?.closeTest;
+    if (flags.includes("CloseShouldAcceptAllCookies")) {
+      add("CLOSE_MEANS_ACCEPT", "OneTrust", "OneTrust's rule has “close banner accepts all cookies” turned on.", { flags, ruleName: ot?.ruleName }, "S0", undefined, "confirmed");
+    } else if (ct && (ct.trackers.length || ct.cookies.length)) {
+      add("CLOSE_MEANS_ACCEPT", "-", `After clicking close (${ct.method}), tracking started: ${[...ct.trackers, ...ct.cookies].join(", ")}.`,
+        { ...ct }, "S0", undefined, ct.trackers.length ? "confirmed" : "likely");
+    }
+
+    if (d?.blocksPage && !d.reject && s0.cmp.bannerShown) {
+      add("COOKIE_WALL", "-", `The banner covers the page${d.scrollLocked ? " and scrolling is locked" : ""}, and has no reject button.`,
+        { blocksPage: d.blocksPage, scrollLocked: d.scrollLocked, accept: d.accept?.text, screenshots: d.screenshots }, "S0");
+    }
+    if (s2 && s2.cmp.clicked === "accept" && Array.isArray(s2.links.withdraw) && s2.links.withdraw.length === 0) {
+      add("WITHDRAW_LINK_MISSING", "-", "After accepting, no cookie-settings link or button was found to change the choice.", {}, "S2");
     }
   }
 

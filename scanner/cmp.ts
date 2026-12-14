@@ -271,3 +271,181 @@ export async function legalLinks(page: Page): Promise<{ dnss: string[]; privacy:
     return out;
   }, { dnss: DNSS_TEXT.source, privacy: PRIVACY_TEXT.source }).catch(() => ({ dnss: [], privacy: [] }));
 }
+
+// ---------------------------------------------------------------- dark-pattern and link helpers
+
+const CLOSE_LABEL = /^(close|close banner|close cookie banner|dismiss|schließen|schliessen|fermer|cerrar|chiudi|sluiten|×|✕|✖|x)$/i;
+const VENDOR_CLOSE: Record<string, string[]> = {
+  onetrust: ["#onetrust-close-btn-container button", ".onetrust-close-btn-handler", "#onetrust-banner-sdk .banner-close-button"],
+  cookiebot: ["#CybotCookiebotDialogBodyLevelButtonClose", "#CybotCookiebotBannerCloseButtonE2E"],
+  didomi: ["#didomi-notice .didomi-notice-close", ".didomi-popup-close"],
+  osano: [".osano-cm-dialog__close"],
+  cookieyes: [".cky-banner-btn-close"],
+  complianz: [".cmplz-close"],
+  trustarc: ["#truste-consent-close"],
+};
+
+function bannerScopes(vendor: string, bannerSel?: string): string[] {
+  const v = VENDORS.find((x) => x.id === vendor);
+  return [...(v?.banner ?? []), ...(bannerSel ? [bannerSel] : [])];
+}
+
+/** The banner's close (×) control, if it has one. Only looks inside the banner. */
+export async function findClose(page: Page, vendor: string, bannerSel?: string): Promise<{ loc: Locator; sel: string } | null> {
+  const own = VENDOR_CLOSE[vendor] ? await firstVisible(page, VENDOR_CLOSE[vendor]) : null;
+  if (own) return own;
+  const scopes = bannerScopes(vendor, bannerSel);
+  return scopes.length ? byText(page, CLOSE_LABEL, scopes) : null;
+}
+
+/** Open the settings (second) layer without choosing. Returns how, or null. This clicks. */
+export async function openSettings(page: Page, vendor: string, bannerSel?: string): Promise<string | null> {
+  const v = VENDORS.find((x) => x.id === vendor);
+  const hit = (v?.settings ? await firstVisible(page, v.settings) : null) ?? await byText(page, SETTINGS_TEXT, bannerScopes(vendor, bannerSel));
+  if (!hit) return null;
+  await hit.loc.click({ timeout: 5000 }).catch(() => undefined);
+  await page.waitForTimeout(1500);
+  return hit.sel;
+}
+
+/** Switches in an open consent dialog: label, on/off, locked. Ignores checkboxes outside consent dialogs. */
+export async function readToggles(page: Page): Promise<{ label: string; checked: boolean; disabled: boolean }[]> {
+  const out: { label: string; checked: boolean; disabled: boolean }[] = [];
+  for (const f of allFrames(page)) {
+    const items = await f.evaluate(`(() => {
+      const consent = /(cookie|consent|privacy|datenschutz|einwilligung|tracking)/i;
+      const inConsentDialog = (el) => {
+        for (let p = el; p && p !== document.body; p = p.parentElement) {
+          const cs = getComputedStyle(p);
+          const dlg = p.getAttribute('role') === 'dialog' || p.getAttribute('aria-modal') === 'true' || p.tagName === 'DIALOG';
+          if ((cs.position === 'fixed' || dlg) && consent.test((p.innerText || '').slice(0, 5000))) return true;
+        }
+        return false;
+      };
+      const items = [];
+      for (const el of Array.from(document.querySelectorAll('input[type="checkbox"], [role="switch"], [role="checkbox"]'))) {
+        const lab = el.labels && el.labels[0];
+        const holder = lab || el.parentElement;
+        if (!holder) continue;
+        const r = holder.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) continue;
+        if (getComputedStyle(holder).visibility === 'hidden') continue;
+        if (!inConsentDialog(el)) continue;
+        let label = (lab && lab.innerText) || el.getAttribute('aria-label') || '';
+        const lb = el.getAttribute('aria-labelledby');
+        if (!label && lb) label = lb.split(/\\s+/).map((id) => (document.getElementById(id) || {}).innerText || '').join(' ');
+        for (let p = el.parentElement, i = 0; !label.trim() && p && i < 4; i++, p = p.parentElement) label = p.innerText || '';
+        label = label.replace(/\\s+/g, ' ').trim().slice(0, 80);
+        const isInput = el instanceof HTMLInputElement;
+        items.push({ label, checked: isInput ? el.checked : el.getAttribute('aria-checked') === 'true',
+          disabled: isInput ? el.disabled : el.getAttribute('aria-disabled') === 'true' });
+      }
+      return items;
+    })()`).catch(() => []) as { label: string; checked: boolean; disabled: boolean }[];
+    out.push(...items);
+  }
+  const seen = new Set<string>();
+  return out.filter((t) => { const k = `${t.label}|${t.checked}`; if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/** Size, fill, border and text contrast of a control, for comparing accept and reject. */
+export async function measureControl(loc: Locator): Promise<import("./types").ControlLook | null> {
+  // Built with new Function so Playwright passes the element in (a string would be run as an expression).
+  return loc.evaluate(new Function("el", `
+    const rgba = (s) => { const m = String(s).match(/rgba?\\(([^)]+)\\)/); if (!m) return [255, 255, 255, 1];
+      const p = m[1].split(/[ ,\\/]+/).filter(Boolean).map(Number); return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1]; };
+    const lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };
+    const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+    const bgOf = (node) => { for (let p = node; p; p = p.parentElement) { const c = rgba(getComputedStyle(p).backgroundColor); if (c[3] > 0.5) return c; } return [255, 255, 255, 1]; };
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    const own = rgba(cs.backgroundColor);
+    const around = bgOf(el.parentElement);
+    const filled = own[3] > 0.1 && ratio(own, around) > 1.3;
+    const bw = parseFloat(cs.borderTopWidth) || 0;
+    const bc = rgba(cs.borderTopColor);
+    const bordered = bw >= 1 && cs.borderTopStyle !== 'none' && bc[3] > 0.3 && ratio(bc, around) > 1.3;
+    const text = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+    return { text, width: Math.round(r.width), height: Math.round(r.height), fontSize: parseFloat(cs.fontSize) || 0,
+      fontWeight: Number(cs.fontWeight) || 400, filled, bordered,
+      contrast: Math.round(ratio(rgba(cs.color), filled ? own : bgOf(el)) * 10) / 10, tag: el.tagName.toLowerCase() };
+  `) as (el: Element) => import("./types").ControlLook).catch(() => null);
+}
+
+/** Whether something fixed covers most of the viewport, and whether scrolling is locked. */
+export async function pageBlocked(page: Page): Promise<{ blocksPage: boolean; scrollLocked: boolean }> {
+  return page.evaluate(`(() => {
+    const W = innerWidth, H = innerHeight;
+    const pts = [[0.5, 0.5], [0.15, 0.3], [0.85, 0.3], [0.15, 0.7], [0.85, 0.7]];
+    let covered = 0;
+    for (const [x, y] of pts) {
+      for (let el = document.elementFromPoint(W * x, H * y); el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        if (getComputedStyle(el).position === 'fixed') { covered++; break; }
+      }
+    }
+    const o = getComputedStyle(document.body).overflow + ' ' + getComputedStyle(document.documentElement).overflow;
+    return { blocksPage: covered >= 4, scrollLocked: /hidden|clip/.test(o) };
+  })()`).catch(() => ({ blocksPage: false, scrollLocked: false })) as Promise<{ blocksPage: boolean; scrollLocked: boolean }>;
+}
+
+// "By continuing to browse you agree" (not "by clicking Accept you agree", which is fine).
+export const IMPLIED_TEXT = /(by (continuing|using|browsing|staying|navigating|scrolling)[^.]{0,100}(agree|accept|consent)|if you continue[^.]{0,80}(assume|agree|accept|consent|happy)|continued use[^.]{0,80}(consent|accept|agree)|durch (die )?(weitere )?nutzung[^.]{0,100}(stimmen|einverstanden|akzeptieren|zu)|wenn sie (die |diese )?(website|seite|webseite) weiter (nutzen|besuchen)[^.]{0,100}(stimmen|einverstanden|zu)|en poursuivant (votre )?navigation)/i;
+
+/** Visible text of the banner, for wording checks. */
+export async function bannerText(page: Page, vendor: string, bannerSel?: string): Promise<string> {
+  for (const sel of bannerScopes(vendor, bannerSel)) {
+    const hit = await firstVisible(page, [sel]);
+    if (hit) return ((await hit.loc.innerText({ timeout: 2000 }).catch(() => "")) || "").replace(/\s+/g, " ").slice(0, 3000);
+  }
+  return "";
+}
+
+const WITHDRAW_TEXT = /(cookie[- ]?(settings|preferences|einstellungen|choices|consent|policy settings)|manage (my )?(cookies|consent|cookie preferences|privacy)|privacy (settings|choices|preferences)|your privacy choices|consent (settings|preferences|manager)|change (my )?(cookie )?(consent|settings|preferences)|datenschutz-?einstellungen|cookie-?zustimmung|einwilligung (ändern|widerrufen|verwalten)|withdraw consent|do not sell|do not share)/i;
+const WITHDRAW_SELECTORS = ["#ot-sdk-btn-floating", ".ot-sdk-show-settings", "#ot-sdk-btn", ".optanon-show-settings", "#teconsent", ".cmplz-manage-consent",
+  ".cky-btn-revisit-wrapper", ".osano-cm-window__widget", "#CookiebotWidget", "#usercentrics-root", "#usercentrics-cmp-ui", '[data-cookiefirst-action="open-preferences"]'];
+
+/** Controls that let a visitor change their choice later (footer link, floating button). */
+export async function withdrawControls(page: Page): Promise<string[]> {
+  return page.evaluate(`((sels, re) => {
+    const r = new RegExp(re, 'i');
+    const out = [];
+    for (const sel of sels) for (const el of Array.from(document.querySelectorAll(sel))) {
+      if (el.getClientRects().length > 0) { out.push('element ' + sel); break; }
+    }
+    for (const a of Array.from(document.querySelectorAll('a, button, [role="button"]'))) {
+      if (a.getClientRects().length === 0) continue; // hidden, or inside a closed banner
+      const t = (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
+      if (t && t.length <= 60 && r.test(t)) out.push(t);
+    }
+    return Array.from(new Set(out)).slice(0, 5);
+  })(${JSON.stringify(WITHDRAW_SELECTORS)}, ${JSON.stringify(WITHDRAW_TEXT.source)})`).catch(() => []) as Promise<string[]>;
+}
+
+export const COOKIE_POLICY_TEXT = /(cookie[- ]?(policy|notice|statement|richtlinie|erklärung|hinweise?|information|declaration)|cookies? policy|politique (de|relative aux) cookies)/i;
+
+/** Links to check: privacy, cookie policy, Do Not Sell, and any link inside the banner. */
+export async function linkTargets(page: Page, vendor: string, bannerSel?: string): Promise<{ kind: import("./types").LinkKind; text: string; href: string }[]> {
+  const raw = await page.evaluate(`((P, D, C, banners) => {
+    const p = new RegExp(P, 'i'), d = new RegExp(D, 'i'), c = new RegExp(C, 'i');
+    const bannerEls = banners.flatMap((s) => { try { return Array.from(document.querySelectorAll(s)); } catch (e) { return []; } });
+    const out = [];
+    for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+      const href = a.href;
+      if (!/^https?:/i.test(href)) continue;
+      const text = (a.innerText || a.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+      const inBanner = bannerEls.some((b) => b.contains(a));
+      const kind = d.test(text) ? 'dnss'
+        : c.test(text) || /cookie-?(policy|notice|statement|richtlinie|hinweis)/i.test(href) ? 'cookie-policy'
+        : p.test(text) || /privacy|datenschutz/i.test(href) ? 'privacy'
+        : inBanner ? 'banner' : null;
+      if (kind) out.push({ kind, text, href: href.split('#')[0] || href });
+    }
+    return out;
+  })(${JSON.stringify(PRIVACY_TEXT.source)}, ${JSON.stringify(DNSS_TEXT.source)}, ${JSON.stringify(COOKIE_POLICY_TEXT.source)}, ${JSON.stringify(bannerScopes(vendor, bannerSel))})`)
+    .catch(() => []) as { kind: import("./types").LinkKind; text: string; href: string }[];
+  const order = ["dnss", "privacy", "cookie-policy", "banner"];
+  const byHref = new Map<string, { kind: import("./types").LinkKind; text: string; href: string }>();
+  for (const l of raw.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))) if (!byHref.has(l.href)) byHref.set(l.href, l);
+  return [...byHref.values()].slice(0, 12);
+}

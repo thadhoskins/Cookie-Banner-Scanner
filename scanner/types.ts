@@ -141,6 +141,10 @@ export interface OneTrustObservation {
   cookieGroups?: Record<string, string>;
   groupNames?: Record<string, string>;
   configUrls: string[];
+  /** OneTrust's consent model for the served rule, e.g. "opt-in", "implied consent". */
+  consentModel?: string;
+  /** Banner behaviour settings that are on, e.g. NextPageAcceptAllCookies, CloseShouldAcceptAllCookies. */
+  consentFlags?: string[];
 }
 
 export interface ScenarioResult {
@@ -152,11 +156,66 @@ export interface ScenarioResult {
   requests: ObservedRequest[];
   storageKeys: { page: string; local: string[]; session: string[] }[];
   cmp: CmpState;
-  links: { dnss: string[]; privacy: string[] };
+  links: { dnss: string[]; privacy: string[]; /** S2: controls to change the choice later. */ withdraw?: string[] };
+  /** S0: privacy, cookie-policy, Do Not Sell and banner links, fetched and checked. */
+  linkChecks?: LinkCheck[];
   screenshots: string[]; // evidence keys
   blocked?: BlockInfo;
   startedAt: string;
   durationMs: number;
+}
+
+export type LinkKind = "privacy" | "cookie-policy" | "dnss" | "banner";
+
+export interface LinkCheck {
+  kind: LinkKind;
+  text: string;
+  href: string;
+  ok: boolean;
+  status?: number;
+  finalUrl?: string;
+  title?: string;
+  /** Why it failed: "HTTP 404", "soft 404 (\"Page not found\")", "timed out", ... */
+  problem?: string;
+  /** For privacy and cookie-policy links: the page reached doesn't look like one. */
+  unexpectedTarget?: boolean;
+  /** Bot protection answered instead of the page; not judged. */
+  blocked?: boolean;
+}
+
+/** How a banner control looks, measured in the page. */
+export interface ControlLook {
+  text: string;
+  width: number;
+  height: number;
+  fontSize: number;
+  fontWeight: number;
+  /** Has its own background, unlike the banner around it. */
+  filled: boolean;
+  bordered: boolean;
+  /** Text contrast ratio against the background behind it. */
+  contrast: number;
+  tag: string;
+}
+
+/** Dark-pattern probe: extra page loads in fresh sessions, after the scenarios. */
+export interface DesignProbe {
+  accept?: ControlLook;
+  reject?: ControlLook;
+  settings?: ControlLook;
+  /** The banner (or an overlay with it) covers the page so it can't be used. */
+  blocksPage?: boolean;
+  scrollLocked?: boolean;
+  /** Wording like "by continuing to browse you agree". */
+  impliedWording?: string;
+  /** Went to a second page without choosing. */
+  navigation?: { toPage: string; bannerGone: boolean; trackers: string[]; cookies: string[] };
+  /** Clicked the banner's close (×) button. */
+  closeTest?: { method: string; trackers: string[]; cookies: string[]; bannerGone: boolean };
+  /** Opened the settings layer without choosing and read its switches. */
+  toggles?: { via: string; items: { label: string; checked: boolean; disabled: boolean }[] };
+  screenshots: string[];
+  errors: string[];
 }
 
 export interface BlockInfo {
@@ -196,6 +255,7 @@ export interface SiteScan {
   live: { live: boolean; reason?: string; finalUrl?: string; status?: number };
   scenarios: ScenarioResult[];
   overrideCheck?: { ruleId?: string; ruleName?: string; ruleType?: string };
+  design?: DesignProbe;
   findings: Finding[];
   /** Status counting every finding. */
   status: SiteStatus;

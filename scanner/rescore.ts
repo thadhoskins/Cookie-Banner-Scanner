@@ -20,7 +20,7 @@ export function rescoreScan(scan: SiteScan): SiteScan {
   if (checksRan) {
     const S = Object.fromEntries(scan.scenarios.map((s) => [s.scenario, s])) as Partial<Record<ScenarioId, ScenarioResult>>;
     const redirect = scan.findings.find((f) => f.checkId === "REDIRECTS_OFF_SITE")?.evidence.finalUrl as string | undefined;
-    scan.findings = [...runChecks({ jurisdiction: j, scenarios: S, overrideRuleId: scan.overrideCheck?.ruleId, redirectedTo: redirect }), ...kept];
+    scan.findings = [...runChecks({ jurisdiction: j, scenarios: S, overrideRuleId: scan.overrideCheck?.ruleId, redirectedTo: redirect, design: scan.design }), ...kept];
   } else {
     scan.findings = kept;
   }

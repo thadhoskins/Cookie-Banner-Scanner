@@ -10,7 +10,7 @@ const EU_EEA = [
 
 /** Rule-set version recorded on every scan (bump when checks/severities change). */
 // r2: cookie lookup checks the vendor domain; findings carry a confidence level.
-export const RULE_SET_VERSION = "2026-12-r2";
+export const RULE_SET_VERSION = "2026-12-r3";
 
 export const JURISDICTIONS: Jurisdiction[] = [
   {
@@ -108,6 +108,10 @@ export const SETTINGS = {
     "onetrust=https://geolocation.onetrust.com/cookieconsentpub/v1/geo/location,ipinfo=https://ipinfo.io/json")
     .split(",").filter(Boolean).map((s) => { const i = s.indexOf("="); return { name: s.slice(0, i), url: s.slice(i + 1) }; }),
   skipEgressCheck: bool(process.env.SKIP_EGRESS_CHECK, false),
+  /** Extra page loads per site and jurisdiction to test for dark patterns (button styling, pre-ticked boxes, close = accept, consent by browsing). */
+  darkPatterns: bool(process.env.DARK_PATTERN_CHECKS, true),
+  /** Fetch privacy, cookie-policy, Do Not Sell and banner links to check they work. */
+  linkChecks: bool(process.env.LINK_CHECKS, true),
 };
 
 export const CHROME_MAJOR_FALLBACK = "143";

@@ -20,8 +20,13 @@ interface FlatFinding { siteId: string; siteUrl: string; businessUnit: string; e
 interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string; confidence?: Confidence }
 interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; kbMatch?: string; kbHint?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
 interface Req { url: string; host: string; party: string; tracker?: { vendor: string; category: string }; loader?: boolean; afterAction?: boolean; consentMode?: { gcs?: string }; page: string }
-interface Scenario { scenario: string; pages: string[]; pageErrors: { url: string; error: string }[]; cookies: Cookie[]; requests: Req[]; cmp: any; links: { dnss: string[]; privacy: string[] }; screenshots: string[]; blocked?: { kind: string; detail: string }; durationMs: number }
-interface SiteScan { runId: string; siteId: string; siteUrl: string; jurisdiction: string; passId: string; geoMethod: string; egress?: any; live: { live: boolean; reason?: string; finalUrl?: string; status?: number }; scenarios: Scenario[]; findings: Finding[]; status: Status; statusConfirmed?: Status; cmpVendor: string; startedAt: string; finishedAt: string; error?: string; overrideCheck?: { ruleId?: string }; ruleSetVersion: string }
+interface Scenario { scenario: string; pages: string[]; pageErrors: { url: string; error: string }[]; cookies: Cookie[]; requests: Req[]; cmp: any; links: { dnss: string[]; privacy: string[]; withdraw?: string[] }; linkChecks?: LinkCheck[]; screenshots: string[]; blocked?: { kind: string; detail: string }; durationMs: number }
+interface LinkCheck { kind: string; text: string; href: string; ok: boolean; status?: number; finalUrl?: string; title?: string; problem?: string; unexpectedTarget?: boolean; blocked?: boolean }
+interface ControlLook { text: string; width: number; height: number; fontSize: number; fontWeight: number; filled: boolean; bordered: boolean; contrast: number }
+interface DesignProbe { accept?: ControlLook; reject?: ControlLook; settings?: ControlLook; blocksPage?: boolean; scrollLocked?: boolean; impliedWording?: string;
+  navigation?: { toPage: string; bannerGone: boolean; trackers: string[]; cookies: string[] }; closeTest?: { method: string; trackers: string[]; cookies: string[]; bannerGone: boolean };
+  toggles?: { via: string; items: { label: string; checked: boolean; disabled: boolean }[] }; screenshots: string[]; errors: string[] }
+interface SiteScan { design?: DesignProbe; runId: string; siteId: string; siteUrl: string; jurisdiction: string; passId: string; geoMethod: string; egress?: any; live: { live: boolean; reason?: string; finalUrl?: string; status?: number }; scenarios: Scenario[]; findings: Finding[]; status: Status; statusConfirmed?: Status; cmpVendor: string; startedAt: string; finishedAt: string; error?: string; overrideCheck?: { ruleId?: string }; ruleSetVersion: string }
 interface Run { id: string; passId: string; jurisdiction: string; startedAt: string; finishedAt?: string; state: string; pauseReason?: string; siteIds: string[]; completed: string[]; failed: string[]; progress: { siteId: string; step: string }[]; log?: string[]; logTail?: string[]; egress?: any }
 
 // ------------------------------------------------------------------ helpers
@@ -430,6 +435,60 @@ function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: s
   );
 }
 
+const LINK_KIND: Record<string, string> = { privacy: "Privacy", "cookie-policy": "Cookie policy", dnss: "Do Not Sell / opt-out", banner: "Banner link" };
+function Look({ label, c }: { label: string; c?: ControlLook }) {
+  if (!c) return <tr className="border-b border-zinc-100"><td className="py-1 pr-3 font-medium">{label}</td><td colSpan={5} className="text-zinc-400">not found on the first layer</td></tr>;
+  return (
+    <tr className="border-b border-zinc-100">
+      <td className="py-1 pr-3 font-medium">{label}</td><td className="pr-3">“{c.text}”</td><td className="pr-3 tabular-nums">{c.width}×{c.height}px</td>
+      <td className="pr-3 tabular-nums">{c.fontSize}px / {c.fontWeight}</td><td className="pr-3">{c.filled ? "filled" : c.bordered ? "outlined" : "plain text"}</td><td className="tabular-nums">{c.contrast}:1</td>
+    </tr>
+  );
+}
+function DesignTab({ scan }: { scan: SiteScan }) {
+  const d = scan.design;
+  const links = scan.scenarios.find((s) => s.scenario === "S0")?.linkChecks ?? [];
+  const withdraw = scan.scenarios.find((s) => s.scenario === "S2")?.links.withdraw;
+  return (
+    <div className="space-y-4 text-sm">
+      <section>
+        <h3 className="mb-1 font-medium">Links checked ({links.length})</h3>
+        {links.length === 0 ? <p className="text-xs text-zinc-500">No privacy, cookie-policy, opt-out or banner links were found, or link checks are turned off.</p> : (
+          <table className="w-full text-xs">
+            <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1.5">Kind</th><th className="px-2">Link text</th><th className="px-2">Address</th><th className="px-2">Result</th><th className="px-2">Page title</th></tr></thead>
+            <tbody>{links.map((l) => (
+              <tr key={l.href} className="border-b border-zinc-100">
+                <td className="px-2 py-1">{LINK_KIND[l.kind] ?? l.kind}</td><td className="px-2">{l.text}</td>
+                <td className="px-2 font-mono"><a href={l.href} target="_blank" rel="noreferrer" className="text-sky-700">{l.href}</a>{l.finalUrl && l.finalUrl !== l.href ? <div className="text-zinc-500">→ {l.finalUrl}</div> : null}</td>
+                <td className={`px-2 ${l.ok ? (l.unexpectedTarget ? "text-[#7a5200]" : "text-zinc-700") : "text-[#a12324]"}`}>
+                  {l.blocked ? "bot check (not judged)" : l.ok ? (l.unexpectedTarget ? `works (${l.status}), but doesn't look like the right page` : `works (${l.status})`) : l.problem}</td>
+                <td className="px-2 text-zinc-600">{l.title}</td>
+              </tr>))}</tbody>
+          </table>
+        )}
+        {withdraw !== undefined && <p className="mt-1 text-xs text-zinc-600">Way to change the choice after accepting: {withdraw.length ? withdraw.join(" | ") : "none found"}</p>}
+      </section>
+      <section>
+        <h3 className="mb-1 font-medium">Banner design</h3>
+        {!d ? <p className="text-xs text-zinc-500">Not checked: no banner was shown, this is a reference location, or the check is turned off.</p> : (
+          <div className="space-y-2 text-xs text-zinc-700">
+            <table className="w-full"><thead className="text-left text-zinc-500"><tr><th className="py-1">Control</th><th>Text</th><th>Size</th><th>Font</th><th>Style</th><th>Text contrast</th></tr></thead>
+              <tbody><Look label="Accept" c={d.accept} /><Look label="Reject" c={d.reject} />{d.settings && <Look label="Settings" c={d.settings} />}</tbody></table>
+            <ul className="space-y-0.5">
+              <li>Blocks the page: {d.blocksPage ? "yes" : "no"}{d.scrollLocked ? " · scrolling locked" : ""}</li>
+              {d.impliedWording && <li>Wording: “{d.impliedWording}”</li>}
+              {d.navigation && <li>Moving to another page without choosing: banner {d.navigation.bannerGone ? "went away" : "stayed"}{d.navigation.trackers.length + d.navigation.cookies.length ? `; then loaded ${[...d.navigation.trackers, ...d.navigation.cookies].join(", ")}` : "; nothing non-essential loaded"}</li>}
+              {d.closeTest && <li>Closing the banner ({d.closeTest.method}): {d.closeTest.trackers.length + d.closeTest.cookies.length ? `then loaded ${[...d.closeTest.trackers, ...d.closeTest.cookies].join(", ")}` : "nothing non-essential loaded"}</li>}
+              {d.toggles && <li>Settings switches ({d.toggles.via}): {d.toggles.items.length ? d.toggles.items.map((t) => `${t.label} ${t.checked ? "on" : "off"}${t.disabled ? " (fixed)" : ""}`).join(" · ") : "none read"}</li>}
+              {d.errors.length > 0 && <li className="text-zinc-500">Probe notes: {d.errors.join("; ")}</li>}
+            </ul>
+            {d.screenshots.length > 0 && <div className="flex gap-2">{d.screenshots.map((k) => <a key={k} href={`/evidence/${k}`} target="_blank" rel="noreferrer"><img src={`/evidence/${k}`} alt={`Screenshot ${k}`} className="h-24 rounded border border-zinc-200" /></a>)}</div>}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
 function Evidence({ ev }: { ev: Record<string, unknown> }) {
   const [open, setOpen] = useState(false);
   if (!ev || Object.keys(ev).length === 0) return null;
@@ -444,7 +503,7 @@ function Evidence({ ev }: { ev: Record<string, unknown> }) {
 const SCENARIO_NAMES: Record<string, string> = { S0: "No choice made", S1: "Rejected / opted out", S2: "Accepted", S3: "GPC signal on" };
 
 function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
-  const [tab, setTab] = useState<"findings" | "scenarios" | "cookies" | "trackers">("findings");
+  const [tab, setTab] = useState<"findings" | "scenarios" | "cookies" | "trackers" | "design">("findings");
   const real = scan.findings.filter((f) => f.severity !== "info");
   const info = scan.findings.filter((f) => f.severity === "info");
   const cookieRows = useMemo(() => {
@@ -483,7 +542,7 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
         {scan.error && <div className="text-[#a12324]">Error: {scan.error}</div>}
       </div>
       <div className="mb-3 flex gap-1 border-b border-zinc-200">
-        {([["findings", `Findings (${real.length})`], ["scenarios", "Scenarios"], ["cookies", `Cookies (${cookieRows.length})`], ["trackers", `Trackers (${trackerRows.length})`]] as const).map(([k, l]) => (
+        {([["findings", `Findings (${real.length})`], ["scenarios", "Scenarios"], ["cookies", `Cookies (${cookieRows.length})`], ["trackers", `Trackers (${trackerRows.length})`], ["design", "Banner & links"]] as const).map(([k, l]) => (
           <button key={k} onClick={() => setTab(k)} className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${tab === k ? "border-zinc-900 font-medium" : "border-transparent text-zinc-500"}`}>{l}</button>
         ))}
       </div>
@@ -534,6 +593,7 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
           ))}
         </div>
       )}
+      {tab === "design" && <DesignTab scan={scan} />}
       {tab === "cookies" && (
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
@@ -732,40 +792,77 @@ function RunsView({ meta }: { meta: Meta }) {
 function ImportView() {
   const sites = useLoad<Site[]>("/api/sites");
   const [csv, setCsv] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [mode, setMode] = useState<"merge" | "replace">("merge");
   const [preview, setPreview] = useState<any>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const send = async (dryRun: boolean) => {
-    setMsg(null);
+    setMsg(null); setBusy(true);
     try {
-      const r = await api<any>(`/api/import${dryRun ? "?dryRun=1" : ""}`, { method: "POST", headers: { "content-type": "text/csv" }, body: csv });
+      const r = await api<any>(`/api/import?mode=${mode}${dryRun ? "&dryRun=1" : ""}`, { method: "POST", headers: { "content-type": "text/csv" }, body: csv });
       setPreview(r);
-      if (!dryRun) { setMsg(`Saved ${r.report.imported} site(s).`); sites.reload(); }
-    } catch (e: any) { setMsg(e.message); }
+      if (!dryRun) { setMsg(`Saved. The list now has ${r.plan.sites.length} site(s).`); sites.reload(); }
+    } catch (e: any) { setMsg(e.message); setPreview(null); }
+    finally { setBusy(false); }
   };
+  const pick = async (f?: File) => { if (!f) return; setFileName(f.name); setCsv(await f.text()); setPreview(null); setMsg(null); };
+  // Preview again when the mode changes, so the numbers match what Save will do.
+  useEffect(() => { if (csv && preview && !preview.saved) send(true); }, [mode]);
   const r = preview?.report;
+  const p = preview?.plan;
+  const List = ({ label, items }: { label: string; items: string[] }) => items.length === 0 ? null : (
+    <details className="text-sm"><summary className="cursor-pointer">{label} ({items.length})</summary>
+      <ul className="ml-4 mt-1 max-h-48 overflow-auto text-xs text-zinc-600">{items.map((x) => <li key={x}>{x}</li>)}</ul></details>
+  );
   return (
     <div className="space-y-4">
-      <Card title="Load a site list">
-        <p className="mb-2 text-sm text-zinc-700">CSV with a header row. Recognised columns: <code>Domain</code>/<code>url</code>, <code>Organization</code>/<code>business_unit</code>, <code>Owners</code>/<code>owner_names</code>, and optional <code>environment</code>, <code>seed_paths</code>, <code>max_pages</code>, <code>reject_selector</code>, <code>accept_selector</code>, <code>trimble_owned</code>. Loading replaces the current list. Scan results are kept.</p>
-        <div className="mb-2 flex items-center gap-2">
-          <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm"><Upload size={14} /> Choose file
-            <input type="file" accept=".csv,text/csv" className="hidden" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setCsv(await f.text()); }} />
+      <Card title="Import sites from a CSV" right={<span className="flex gap-3 text-xs"><a href="/api/import/template.csv" className="inline-flex items-center gap-1 text-sky-700"><Download size={12} /> Template</a><a href="/api/sites.csv" className="inline-flex items-center gap-1 text-sky-700"><Download size={12} /> Current list (CSV)</a></span>}>
+        <p className="mb-3 text-sm text-zinc-700">A CSV with a header row. Only <code>url</code> (or <code>Domain</code>) is required. Optional columns: <code>organization</code>, <code>owners</code>, <code>environment</code>, <code>trimble_owned</code>, <code>seed_paths</code>, <code>max_pages</code>, <code>reject_selector</code>, <code>accept_selector</code>, and <code>include</code> (rows marked <code>no</code> are skipped). Domain-inventory exports (registrar or DNS tab) are recognised and converted. Scan results are always kept.</p>
+        <div
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => { e.preventDefault(); pick(e.dataTransfer.files?.[0]); }}
+          className="mb-3 flex flex-wrap items-center gap-3 rounded border border-dashed border-zinc-300 bg-zinc-50 p-3">
+          <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm"><Upload size={14} /> Choose CSV file
+            <input type="file" accept=".csv,text/csv" className="hidden" onChange={(e) => pick(e.target.files?.[0])} />
           </label>
-          <button onClick={() => send(true)} disabled={!csv} className="rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm disabled:opacity-40">Preview</button>
-          <button onClick={() => send(false)} disabled={!csv} className="rounded bg-zinc-900 px-3 py-1.5 text-sm text-white disabled:opacity-40">Save list</button>
+          <span className="text-sm text-zinc-600">{fileName ? `${fileName} · ${csv.split(/\r?\n/).filter(Boolean).length - 1} row(s)` : "or drop a file here, or paste below"}</span>
+        </div>
+        <fieldset className="mb-3 flex flex-wrap gap-x-6 gap-y-1 text-sm">
+          <legend className="sr-only">Import mode</legend>
+          <label className="flex items-center gap-1.5"><input type="radio" name="mode" checked={mode === "merge"} onChange={() => setMode("merge")} /> Add to the list and update listed sites <span className="text-xs text-zinc-500">(blank cells keep current values)</span></label>
+          <label className="flex items-center gap-1.5"><input type="radio" name="mode" checked={mode === "replace"} onChange={() => setMode("replace")} /> Replace the whole list <span className="text-xs text-zinc-500">(sites not in the file are removed)</span></label>
+        </fieldset>
+        <div className="mb-2 flex items-center gap-2">
+          <button onClick={() => send(true)} disabled={!csv || busy} className="rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm disabled:opacity-40">Preview changes</button>
+          <button onClick={() => send(false)} disabled={!csv || busy || !preview || preview.saved} title={!preview ? "Preview first" : undefined}
+            className="rounded bg-zinc-900 px-3 py-1.5 text-sm text-white disabled:opacity-40">{mode === "replace" ? "Replace list" : "Add and update"}</button>
           {msg && <span className="text-sm text-zinc-700">{msg}</span>}
         </div>
-        <textarea className="h-40 w-full rounded border border-zinc-300 p-2 font-mono text-xs" placeholder="Domain,Organization,Owners" value={csv} onChange={(e) => setCsv(e.target.value)} />
+        <textarea className="h-32 w-full rounded border border-zinc-300 p-2 font-mono text-xs" placeholder={"url,organization,owners\nhttps://www.example.com/,Marketing,Jane Doe"} value={csv}
+          onChange={(e) => { setCsv(e.target.value); setPreview(null); }} />
       </Card>
-      {r && (
-        <Card title={preview.saved ? "Saved" : "Preview"}>
-          <ul className="space-y-1 text-sm text-zinc-700">
-            <li>{r.totalRows} rows → <b>{r.imported}</b> sites{r.invalid.length ? ` · ${r.invalid.length} invalid` : ""}{r.skippedEmpty ? ` · ${r.skippedEmpty} empty` : ""}</li>
-            {r.duplicates.length > 0 && <li>Exact duplicates merged: {r.duplicates.map((d: any) => d.url).join(", ")}</li>}
-            {r.removed.length > 0 && <li>On the removed list: {r.removed.map((d: any) => d.url).join(", ")}</li>}
-            {r.held.length > 0 && <li>Held (not Trimble-owned): {r.held.map((d: any) => d.url).join(", ")}</li>}
-            <li>www/apex pairs (kept separate, linked): {r.wwwPairs.length}{r.wwwPairs.filter((p: any) => p.conflict).map((p: any) => <div key={p.www} className="text-xs text-[#7a5200]">⚠ {p.apex} ↔ {p.www}: {p.conflict}</div>)}</li>
-            <li>Path-scoped sites: {r.pathScoped.length} · Non-production: {r.nonProduction.length} · Archived organization: {r.archivedOrg.length} · No owner: {r.noOwner}</li>
+      {r && p && (
+        <Card title={preview.saved ? "Imported" : "Preview: nothing saved yet"}>
+          {preview.converted && <p className="mb-2 rounded bg-sky-50 p-2 text-sm text-sky-900">Converted a domain-inventory {preview.converted.kind === "dns" ? "DNS" : "registrar"} export: {preview.converted.included} of {preview.converted.candidates} host(s) kept; {preview.converted.skippedRecords} record(s) that aren't websites skipped. Hosts weren't checked for being live: for that, run <code>npm run inventory -- &lt;file&gt; --probe</code>.</p>}
+          <div className="mb-2 flex flex-wrap gap-4 text-sm">
+            <span><b className="tabular-nums">{p.added.length}</b> new</span>
+            <span><b className="tabular-nums">{p.updated.length}</b> updated</span>
+            <span><b className="tabular-nums">{p.unchanged}</b> unchanged</span>
+            {p.mode === "replace" && <span className={p.removed.length ? "text-[#a12324]" : ""}><b className="tabular-nums">{p.removed.length}</b> removed</span>}
+            <span className="text-zinc-500">→ {p.sites.length} site(s) in the list</span>
+          </div>
+          <div className="space-y-1">
+            <List label="New" items={p.added} />
+            <List label="Updated" items={p.updated.map((u: any) => `${u.url}: ${u.fields.join(", ")}`)} />
+            <List label="Removed from the list" items={p.removed} />
+          </div>
+          <ul className="mt-3 space-y-1 border-t border-zinc-100 pt-2 text-xs text-zinc-600">
+            <li>{r.totalRows} row(s) read{r.excluded ? ` · ${r.excluded} marked include = no` : ""}{r.skippedEmpty ? ` · ${r.skippedEmpty} empty` : ""}{r.duplicates.length ? ` · ${r.duplicates.length} duplicate(s) merged` : ""}</li>
+            <li>Columns: {Object.entries(r.mapping).map(([k, v]) => `${k} → ${v}`).join(", ")}</li>
+            {r.removed.length > 0 && <li>On the removed list (skipped): {r.removed.map((d: any) => d.url).join(", ")}</li>}
+            {r.held.length > 0 && <li>Held, not scanned (not Trimble-owned): {r.held.map((d: any) => d.url).join(", ")}</li>}
+            {r.wwwPairs.filter((x: any) => x.conflict).map((x: any) => <li key={x.www} className="text-[#7a5200]">⚠ {x.apex} ↔ {x.www}: {x.conflict}</li>)}
             {r.invalid.length > 0 && <li className="text-[#a12324]">Invalid: {r.invalid.map((x: any) => `row ${x.row} “${x.value}”`).join(", ")}</li>}
           </ul>
         </Card>

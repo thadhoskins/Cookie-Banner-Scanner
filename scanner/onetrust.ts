@@ -109,6 +109,8 @@ export async function observeOneTrust(page: Page, rec: OneTrustRecorder, geoOver
       activeGroups: typeof w.OnetrustActiveGroups === "string" ? w.OnetrustActiveGroups : typeof w.OptanonActiveGroups === "string" ? w.OptanonActiveGroups : undefined,
       groups,
       gpc: dd ? Object.entries(dd).filter(([k, v]) => /gpc/i.test(k) && typeof v !== "object").map(([k, v]) => [k, v]) : [],
+      consentModel: dd?.ConsentModel?.Name ?? (typeof dd?.ConsentModel === "string" ? dd.ConsentModel : undefined),
+      consentFlags: dd ? Object.entries(dd).filter(([k, v]) => v === true && /(AcceptAllCookies|CloseShouldAcceptAllCookies)$/.test(k)).map(([k]) => k) : [],
     };
   }).catch(() => ({} as any));
 
@@ -134,6 +136,13 @@ export async function observeOneTrust(page: Page, rec: OneTrustRecorder, geoOver
   const fromJson = rec.ruleData ? cookieGroupsFromDomainData(rec.ruleData.DomainData ?? rec.ruleData) : null;
   const best = fromPage && Object.keys(fromPage.cookieGroups).length ? fromPage : fromJson;
   if (best) { obs.cookieGroups = best.cookieGroups; obs.groupNames = { ...fromJson?.groupNames, ...best.groupNames }; }
+  // Banner behaviour: consent model, and whether browsing, scrolling, clicking or closing counts as accepting.
+  const dd = rec.ruleData?.DomainData ?? rec.ruleData;
+  const model = inPage.consentModel ?? dd?.ConsentModel?.Name ?? (typeof dd?.ConsentModel === "string" ? dd.ConsentModel : undefined);
+  if (model) obs.consentModel = String(model);
+  const flags: string[] = inPage.consentFlags?.length ? inPage.consentFlags
+    : dd && typeof dd === "object" ? Object.entries(dd).filter(([k, v]) => v === true && /(AcceptAllCookies|CloseShouldAcceptAllCookies)$/.test(k)).map(([k]) => k) : [];
+  if (flags.length) obs.consentFlags = flags;
   const gpcVal = inPage.gpc?.[0]?.[1] ?? (rec.ruleData ? findKey(rec.ruleData, /gpc/i) : undefined);
   if (gpcVal !== undefined) obs.gpcEnabledInRule = gpcVal === true || gpcVal === "true" || gpcVal === 1;
   return obs;

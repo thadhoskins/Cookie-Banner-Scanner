@@ -22,11 +22,27 @@ under `data/` (git-ignored), and has no sign-in. The design is in
    full cookie inventory.
 4. **S3 – GPC** (California and Texas). Fresh browser with the Global Privacy Control
    signal on.
-5. **OneTrust sites:** records the geolocation rule served, the active groups, and the
+5. **Banner design** (EU and California, when a banner is shown). Three short extra
+   visits that never accept anything: they compare the accept and reject buttons (size,
+   fill, font, contrast), check whether the banner blocks the page, read the settings
+   switches to see if non-essential categories start switched on, move to another page
+   without choosing, and close the banner with its × button. Each time they record
+   whether trackers then load.
+6. **Links.** At the end of S0 the privacy, cookie-policy, Do Not Sell and banner links
+   are opened in the same browser. A link fails on an HTTP error, a "page not found"
+   page (soft 404), a host that doesn't resolve, a time-out or a certificate problem. A
+   privacy or cookie link that works but leads to a page that doesn't look like a privacy
+   or cookie page is flagged for a person to check. In S2 the scanner also looks for a
+   way to change the choice after accepting (for example a "Cookie settings" link).
+7. **OneTrust sites:** records the geolocation rule served, the active groups, and the
    category of each cookie. It then reloads with OneTrust's geolocation answer forced to
    the pass's jurisdiction and flags any disagreement with the real-location result.
 
-Checks are deterministic rules (see `scanner/checks.ts`). Each site gets one status per
+Checks are deterministic rules (see `scanner/checks.ts`). The banner-design and link
+checks add: unequal accept and reject buttons, categories switched on in advance,
+consent implied by browsing on, closing the banner counting as accepting, a cookie wall
+with no reject, no way to change the choice, broken links, and links to an unexpected
+page. A site's **Banner & links** tab shows what was measured. Each site gets one status per
 jurisdiction: compliant, at risk, non-compliant, not testable (blocked), not live, or
 reference (Texas, by default).
 
@@ -75,7 +91,27 @@ Save it:
 npm run import -- data/sites/trial.csv
 ```
 
-You can also load the list from the dashboard's **Site list** page.
+To add sites to the list, or update the ones already there, without removing the rest:
+
+```bash
+npm run import -- data/sites/new-sites.csv --merge
+```
+
+With `--merge`, blank cells keep the current values. Without it, the file replaces the
+whole list. Scan results are kept either way.
+
+You can also do this on the dashboard's **Site list** page:
+
+1. Choose or drop a CSV file, or paste the rows.
+2. Pick **Add to the list and update listed sites** or **Replace the whole list**.
+3. Click **Preview changes**. This lists the sites that would be added, updated (and which
+   fields), left unchanged, or removed. Nothing is saved yet.
+4. Click **Add and update** or **Replace list** to save.
+
+The page also has a **Template** CSV to start from and a **Current list (CSV)** download.
+Domain-inventory exports (the registrar or DNS tab) can be loaded there directly. They
+are converted without checking which hosts are live; use `npm run inventory` (below) for
+that.
 
 ### From the domain inventory
 
@@ -227,6 +263,8 @@ challenge; a not-found page) and scan them with real Chromium. They need no inte
 
 See `.env.example`. Common settings: `MAX_PAGES`, `SCAN_CONCURRENCY`, `SETTLE_MS`,
 `BROWSER_CHANNEL`, `HEADFUL`, and `JURISDICTION_US_TX_REGIME=opt-out` to score Texas.
+`DARK_PATTERN_CHECKS=false` skips the three banner-design visits, and `LINK_CHECKS=false`
+skips opening links, for a faster scan.
 
 The cookie knowledge base is the Open Cookie Database (`kb/ocd-cookies.json`,
 Apache-2.0), plus Privacy-owned overrides in `kb/overrides.json`. The tracker list is in

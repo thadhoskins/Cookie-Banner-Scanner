@@ -1,4 +1,4 @@
-import { chromium, type Browser, type BrowserContext } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page, type Response } from "playwright";
 import { CHROME_MAJOR_FALLBACK, SETTINGS } from "./config";
 import type { Jurisdiction, Site } from "./types";
 
@@ -70,4 +70,18 @@ export async function newScanContext(site: Site, j: Jurisdiction, opts: ContextO
     );
   }
   return ctx;
+}
+
+/** Wait for the network to go quiet, up to ms. */
+export async function settle(page: Page, ms: number) {
+  await page.waitForLoadState("networkidle", { timeout: ms }).catch(() => undefined);
+}
+
+/** Load a page; never throws. */
+export async function goto(page: Page, url: string): Promise<{ res: Response | null; err?: unknown }> {
+  try {
+    const res = await page.goto(url, { waitUntil: "domcontentloaded" });
+    await page.waitForLoadState("load", { timeout: 15_000 }).catch(() => undefined);
+    return { res };
+  } catch (err) { return { res: null, err }; }
 }

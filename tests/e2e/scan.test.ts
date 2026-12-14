@@ -23,7 +23,7 @@ const { closeBrowser } = await import("../../scanner/browser");
 const { pass } = await import("../../scanner/config");
 const { loadLatest } = await import("../../scanner/store");
 
-const csv = ["url,business_unit", ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
+const csv = ["url,business_unit", ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f", "site-g", "site-h"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
 const { sites } = parseSitesCsv(csv);
 const site = (h: string) => sites.find((s) => s.host.startsWith(h))!;
 const ids = (scan: { findings: { checkId: string; subject: string }[] }) => scan.findings.map((f) => `${f.checkId}:${f.subject}`);
@@ -114,6 +114,59 @@ test("site-d California: GPC turns off targeting", async () => {
   assert.ok(!ids(ca).some((x) => x.startsWith("GPC_NOT_HONORED")), ids(ca).join("\n"));
   // lang_pref is re-set with the same value after opt-out: caught by its refreshed expiry.
   assert.ok(ca.findings.some((f) => f.checkId === "ONETRUST_GROUP_NOT_ENFORCED" && f.subject === "lang_pref" && f.scenario === "S1"), ids(ca).join("\n"));
+});
+
+test("site-b: links work, banner is fair, choice can be changed", async () => {
+  fx.geo.country = "DE"; fx.geo.state = "";
+  const s = await scanSite(site("site-b"), pass("eu"), { runId: "t-eu-links" });
+  const lc = s.scenarios[0].linkChecks ?? [];
+  assert.ok(lc.some((l) => l.kind === "privacy" && l.ok && !l.unexpectedTarget), JSON.stringify(lc));
+  assert.ok(lc.some((l) => l.kind === "dnss" && l.ok), JSON.stringify(lc));
+  assert.ok(s.design?.accept && s.design.reject, JSON.stringify(s.design));
+  assert.ok((s.scenarios.find((x) => x.scenario === "S2")!.links.withdraw ?? []).length > 0);
+  const dark = ["ASYMMETRIC_CHOICE", "PRETICKED_CATEGORIES", "IMPLIED_CONSENT", "CLOSE_MEANS_ACCEPT", "COOKIE_WALL", "WITHDRAW_LINK_MISSING", "LINK_BROKEN", "LINK_TARGET_UNEXPECTED"];
+  assert.deepEqual(s.findings.filter((f) => dark.includes(f.checkId)), []);
+});
+
+test("site-g: dark patterns and broken links", async () => {
+  fx.geo.country = "DE"; fx.geo.state = "";
+  const s = await scanSite(site("site-g"), pass("eu"), { runId: "t-eu-dark" });
+  const f = ids(s);
+  const all = f.join("\n") + "\n" + JSON.stringify(s.design, null, 1);
+  assert.ok(f.includes("ASYMMETRIC_CHOICE:-"), all);
+  const asym = s.findings.find((x) => x.checkId === "ASYMMETRIC_CHOICE")!;
+  assert.ok((asym.evidence.reasons as string[]).length >= 2, JSON.stringify(asym.evidence));
+  assert.ok(f.includes("PRETICKED_CATEGORIES:-"), all);
+  assert.match(s.findings.find((x) => x.checkId === "PRETICKED_CATEGORIES")!.message, /Analytics.*Marketing/);
+  const implied = s.findings.find((x) => x.checkId === "IMPLIED_CONSENT");
+  assert.equal(implied?.subject, "-", all);
+  assert.equal(implied?.confidence, "confirmed");
+  assert.ok(f.includes("CLOSE_MEANS_ACCEPT:-"), all);
+  assert.ok(f.includes("WITHDRAW_LINK_MISSING:-"), all);
+  const broken = s.findings.filter((x) => x.checkId === "LINK_BROKEN");
+  const privacy = broken.find((x) => x.subject.endsWith("/privacy-gone"));
+  assert.equal(privacy?.severity, "medium", all);
+  assert.equal(privacy?.confidence, "confirmed");
+  const vendors = broken.find((x) => x.subject.endsWith("/vendors"));
+  assert.equal(vendors?.severity, "low", all);
+  assert.match(vendors!.message, /soft 404/);
+  assert.ok(!broken.some((x) => x.subject.endsWith("/cookie-policy")), "working cookie policy link is fine");
+  assert.ok(!f.includes("COOKIE_WALL:-"), "banner at the bottom doesn't block the page");
+  assert.equal(s.status, "non-compliant");
+});
+
+test("site-h: cookie wall, soft-404 privacy link, unrelated cookie notice", async () => {
+  fx.geo.country = "DE"; fx.geo.state = "";
+  const s = await scanSite(site("site-h"), pass("eu"), { runId: "t-eu-dark" });
+  const f = ids(s);
+  const all = f.join("\n") + "\n" + JSON.stringify(s.design, null, 1);
+  assert.ok(f.includes("COOKIE_WALL:-"), all);
+  assert.equal(s.design?.scrollLocked, true);
+  assert.ok(f.includes("NO_REJECT_FIRST_LAYER:-"), all);
+  assert.ok(s.findings.some((x) => x.checkId === "LINK_BROKEN" && x.subject.endsWith("/privacy") && /soft 404/.test(x.message)), all);
+  assert.ok(s.findings.some((x) => x.checkId === "LINK_TARGET_UNEXPECTED" && x.subject.endsWith("/info")), all);
+  assert.ok(!f.includes("WITHDRAW_LINK_MISSING:-"), "footer has a cookie settings link");
+  assert.ok(!f.includes("CLOSE_MEANS_ACCEPT:-") && !f.includes("IMPLIED_CONSENT:-"), all);
 });
 
 test("blocked and not-live sites", async () => {

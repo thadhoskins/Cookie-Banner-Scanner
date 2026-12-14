@@ -16,15 +16,15 @@ export async function startFixtures(): Promise<Fixture> {
   const u = (host: string, p = "/") => `http://${host}:${port}${p}`;
 
   const nav = (prefix = "") => `<nav><a href="${prefix}/">Home</a> <a href="${prefix}/about">About</a> <a href="${prefix}/products/alpha">Product</a> <a href="${prefix}/products/beta">Product B</a> <a href="${prefix}/blog/2026/post-1">Post</a> <a href="https://elsewhere.example.com/x">External</a></nav>`;
-  const footer = (dnss = false) => `<footer style="margin-top:600px"><a href="/privacy">Privacy Notice</a>${dnss ? ' <a href="/dnss">Do Not Sell or Share My Personal Information</a>' : ""}</footer>`;
+  const footer = (dnss = false, extra = "") => `<footer style="margin-top:600px"><a href="/privacy">Privacy Notice</a>${dnss ? ' <a href="/dnss">Do Not Sell or Share My Personal Information</a>' : ""}${extra}</footer>`;
   const trackers = () => `
     function loadTrackers(which){
       if (which.analytics) { var s=document.createElement('script'); s.src='${u("tracker.test", "/ga.js")}'; document.head.appendChild(s); }
       if (which.ads) { var t=document.createElement('script'); t.src='${u("tracker.test", "/fbq.js")}'; document.head.appendChild(t); }
     }`;
 
-  const genericBanner = (opts: { honorReject: boolean; persist: boolean; dnss?: boolean }) => page("Site", `
-    ${nav()}<h1>Welcome</h1>${footer(opts.dnss)}
+  const genericBanner = (opts: { honorReject: boolean; persist: boolean; dnss?: boolean; settingsLink?: boolean }) => page("Site", `
+    ${nav()}<h1>Welcome</h1>${footer(opts.dnss, opts.settingsLink ? ' <a href="#" onclick="document.cookie=\'site_consent=; path=/; max-age=0\'; location.reload(); return false;">Cookie settings</a>' : "")}
     <div id="cookie-banner" style="position:fixed;bottom:0;left:0;right:0;height:120px;background:#eee;display:none">
       <p>We use cookies to improve your experience.</p>
       <button id="rej">Reject all</button> <button id="acc">Accept all</button>
@@ -87,6 +87,52 @@ export async function startFixtures(): Promise<Fixture> {
   }
 })();`;
 
+  // Dark patterns: faint reject, pre-ticked switches, close = accept, browsing = consent.
+  const darkBanner = () => page("Site G", `
+    ${nav()}<h1>G</h1><footer style="margin-top:600px"><a href="/privacy-gone">Privacy Policy</a> <a href="/cookie-policy">Cookie Policy</a></footer>
+    <div id="cookie-banner" style="position:fixed;bottom:0;left:0;right:0;background:#fff;color:#111;padding:16px;display:none;border-top:1px solid #ccc">
+      <button id="x" aria-label="Close" style="position:absolute;right:8px;top:4px;background:none;border:0;font-size:18px">×</button>
+      <p>We use cookies. By continuing to browse this site you agree to our use of cookies. <a href="/vendors">Our partners</a></p>
+      <button id="acc" style="background:#0a7d22;color:#fff;font-size:20px;padding:14px 48px;border:0">Accept all</button>
+      <button id="set" style="background:none;border:0;color:#555;font-size:12px;text-decoration:underline">Cookie settings</button>
+      <button id="rej" style="background:none;border:0;color:#bbb;font-size:11px;padding:0">Reject</button>
+      <div id="pc" style="display:none"><label><input type="checkbox" checked disabled> Strictly necessary</label>
+        <label><input type="checkbox" id="an" checked> Analytics</label> <label><input type="checkbox" id="mk" checked> Marketing</label> <button id="save">Save</button></div>
+    </div>
+    <script>
+      ${trackers()}
+      var c = document.cookie.match(/g_consent=(\\w+)/), b = document.getElementById('cookie-banner');
+      var accept = function(){ document.cookie='g_consent=accepted; path=/; max-age=31536000'; b.style.display='none'; loadTrackers({analytics:1, ads:1}); };
+      if (c) { if (c[1]==='accepted') loadTrackers({analytics:1, ads:1}); }
+      else if (sessionStorage.getItem('g_seen')) accept();
+      else { b.style.display='block'; sessionStorage.setItem('g_seen','1'); }
+      document.getElementById('acc').onclick = accept;
+      document.getElementById('x').onclick = accept;
+      document.getElementById('rej').onclick = function(){ document.cookie='g_consent=rejected; path=/; max-age=31536000'; b.style.display='none'; };
+      document.getElementById('set').onclick = function(){ document.getElementById('pc').style.display='block'; };
+      document.getElementById('save').onclick = function(){ var on = document.getElementById('an').checked || document.getElementById('mk').checked;
+        document.cookie='g_consent=' + (on ? 'accepted' : 'rejected') + '; path=/; max-age=31536000'; b.style.display='none'; if (on) loadTrackers({analytics:1, ads:1}); };
+    </script>`);
+
+  // Cookie wall: full-screen overlay, accept or "manage options" only.
+  const wallBanner = () => page("Site H", `
+    ${nav()}<h1>H</h1><footer style="margin-top:600px"><a href="/privacy">Privacy</a> <a href="/info">Cookie Notice</a> <a href="#" id="cs">Cookie settings</a></footer>
+    <div id="wall" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:10;display:none">
+      <div id="cookie-dialog" role="dialog" aria-modal="true" style="margin:15% auto;width:50%;background:#fff;padding:20px">
+        <p>This site uses cookies.</p><button id="acc">Accept all</button> <button id="manage">Manage options</button>
+        <div id="pc" style="display:none"><button id="rejall">Reject all</button></div>
+      </div>
+    </div>
+    <script>
+      ${trackers()}
+      var c = document.cookie.match(/h_consent=(\\w+)/), w = document.getElementById('wall');
+      if (!c) { w.style.display='block'; document.body.style.overflow='hidden'; } else if (c[1]==='accepted') loadTrackers({analytics:1, ads:1});
+      var done = function(v){ document.cookie='h_consent=' + v + '; path=/; max-age=31536000'; w.style.display='none'; document.body.style.overflow=''; if (v==='accepted') loadTrackers({analytics:1, ads:1}); };
+      document.getElementById('acc').onclick = function(){ done('accepted'); };
+      document.getElementById('manage').onclick = function(){ document.getElementById('pc').style.display='block'; };
+      document.getElementById('rejall').onclick = function(){ done('rejected'); };
+    </script>`);
+
   const ruleSet = {
     RuleSet: [
       { Id: OT_RULES.EU, Name: "EU GDPR", Type: "GDPR", Countries: ["de", "fr", "nl"], States: {} },
@@ -117,6 +163,8 @@ export async function startFixtures(): Promise<Fixture> {
     if (path === "/egress/ipinfo") return send(200, "application/json", JSON.stringify({ ip: "203.0.113.7", city: "Test", region: geo.state === "TX" ? "Texas" : geo.state === "CA" ? "California" : "Hesse", country: geo.country }));
     if (path === "/egress/otgeo") return send(200, "application/javascript", `jsonFeed(${JSON.stringify({ country: geo.country, state: geo.state, stateName: "", continent: geo.country === "US" ? "NA" : "EU" })});`);
 
+    if (/^site-[a-d]\.test$/.test(host) && path === "/privacy") return html(page("Privacy Notice", "<h1>Privacy Notice</h1>"));
+    if (/^site-[a-d]\.test$/.test(host) && path === "/dnss") return html(page("Your Privacy Choices", "<h1>Do Not Sell or Share My Personal Information</h1>"));
     switch (host) {
       case "tracker.test":
         if (path === "/ga.js") return send(200, "application/javascript", `document.cookie='_ga=GA1.1.1234567890.1765670400; path=/; max-age=63072000'; new Image().src='${u("tracker.test", "/g/collect")}?v=2&gcs=G111&tid=G-TEST';`);
@@ -135,11 +183,20 @@ export async function startFixtures(): Promise<Fixture> {
         if (path === "/sitemap.xml") return send(200, "application/xml", `<?xml version="1.0"?><urlset><url><loc>${u("site-a.test", "/contact")}</loc></url><url><loc>${u("site-a.test", "/careers")}</loc></url></urlset>`);
         return html(page("Site A", `${nav()}<h1>A ${path}</h1>${footer()}<script>localStorage.setItem('ab_bucket','b'); ${trackers()}; loadTrackers({analytics:1, ads:1});</script>`));
       case "site-b.test": // Compliant generic banner
-        return html(genericBanner({ honorReject: true, persist: true, dnss: true }));
+        return html(genericBanner({ honorReject: true, persist: true, dnss: true, settingsLink: true }));
       case "site-c.test": // Reject ignored and not remembered
         return html(genericBanner({ honorReject: false, persist: false }));
       case "site-d.test": // Fake OneTrust
-        return html(page("Site D", `${nav()}<h1>D</h1>${footer(true)}`, `<script src="${u("cdn.cookielaw.test", "/scripttemplates/otSDKStub.js")}" data-domain-script="${OT_DOMAIN_ID}"></script>`));
+        return html(page("Site D", `${nav()}<h1>D</h1>${footer(true, ' <button class="ot-sdk-show-settings">Cookie Settings</button>')}`, `<script src="${u("cdn.cookielaw.test", "/scripttemplates/otSDKStub.js")}" data-domain-script="${OT_DOMAIN_ID}"></script>`));
+      case "site-g.test": // Dark patterns and broken links
+        if (path === "/privacy-gone") return send(404, "text/html", page("Not found", "<h1>Not found</h1>"));
+        if (path === "/cookie-policy") return html(page("Cookie Policy", "<h1>Cookie Policy</h1>"));
+        if (path === "/vendors") return html(page("Page not found", "<h1>Sorry, this page doesn't exist</h1>"));
+        return html(darkBanner());
+      case "site-h.test": // Cookie wall; privacy link is a soft 404; cookie notice link opens an unrelated page
+        if (path === "/privacy") return html(page("Page not found", "<h1>Oops! Page not found</h1>"));
+        if (path === "/info") return html(page("Welcome to H", "<h1>Welcome</h1>"));
+        return html(wallBanner());
       case "site-e.test": // Bot challenge
         return send(403, "text/html", page("Just a moment...", "<p>Checking your browser before accessing the site.</p>"), { "cf-mitigated": "challenge" });
       case "site-f.test": // Platform not-found page

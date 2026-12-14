@@ -1279,6 +1279,14 @@ override check. Tested against local fixture sites. Still to do on real sites:
 the OneTrust config/geo confirmation, the blocked rate and per-site time and size
 measurements, and the full-export dedup preview.
 
+Added since (v0.14): banner design checks (unequal accept and reject buttons,
+categories switched on in advance, implied consent, close counted as accept, cookie
+wall, no way to change the choice) from three extra short visits per site and
+jurisdiction; link checks (privacy, cookie-policy, Do Not Sell and banner links opened
+in the scan's browser); and site-list import that can add and update or replace, with
+a change preview. Rules version `2026-12-r3`. Both new check groups can be turned off
+(`DARK_PATTERN_CHECKS`, `LINK_CHECKS`) if they cost too much scan time.
+
 Built in milestones:
 
 | Milestone | Scope | Exit criteria |

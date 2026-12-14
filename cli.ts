@@ -1,5 +1,5 @@
 // Command-line entry point:
-//   npm run import -- data/sites/trial.csv [--dry-run]
+//   npm run import -- data/sites/trial.csv [--merge] [--dry-run]   (replaces the list; --merge adds and updates)
 //   npm run inventory -- domains.csv dns.csv [--not-owned rogue.csv] [--probe] [--out data/sites/inventory.csv]
 //   npm run egress -- [--pass california]
 //   npm run scan -- --pass texas [--sites data/sites/trial.csv] [--only id1,id2] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
@@ -37,8 +37,15 @@ async function main() {
   switch (cmd) {
     case "import": {
       const file = positional[0] ?? defaultSitesFile();
-      if (!file) { console.error("Usage: npm run import -- <file.csv> [--dry-run]"); process.exit(1); }
-      importFile(file, !flag("dry-run"));
+      if (!file) { console.error("Usage: npm run import -- <file.csv> [--merge] [--dry-run]"); process.exit(1); }
+      if (!flag("merge")) { importFile(file, !flag("dry-run")); return; }
+      if (!fs.existsSync(file)) { console.error(`File not found: ${file}`); process.exit(1); }
+      const { importSites } = await import("./scanner/importer");
+      const r = importSites(fs.readFileSync(file, "utf8"), { mode: "merge", dryRun: flag("dry-run") });
+      if (r.converted) console.log(`Converted a ${r.converted.kind} inventory export: ${r.converted.included} of ${r.converted.candidates} host(s) kept.`);
+      console.log(sitesMod.formatReport(r.report));
+      console.log(`\nAdd/update: ${r.plan.added.length} new, ${r.plan.updated.length} updated, ${r.plan.unchanged} unchanged; ${r.plan.sites.length} site(s) in the list${r.saved ? "" : " (dry run, nothing saved)"}.`);
+      for (const u of r.plan.updated) console.log(`  updated ${u.url}: ${u.fields.join(", ")}`);
       return;
     }
     case "inventory": {

@@ -8,7 +8,8 @@ import { JURISDICTIONS, PASSES, RULE_SET_VERSION, SETTINGS, jurisdiction } from 
 import { checkEgress, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
 import { startPass, type PassHandle } from "./scanner/pass";
-import { loadSites, parseSitesCsv, readRemovedList, saveSites } from "./scanner/sites";
+import { importSites } from "./scanner/importer";
+import { TEMPLATE_CSV, loadSites, sitesToCsv } from "./scanner/sites";
 import { evidencePath, listRuns, loadLatest, loadRun, loadScan, siteHistory } from "./scanner/store";
 import type { SiteScan } from "./scanner/types";
 
@@ -37,13 +38,27 @@ app.get("/api/meta", (_req, res) => {
 
 app.get("/api/sites", (_req, res) => res.json(loadSites()));
 
+// mode=merge (default): add new sites and update listed ones. mode=replace: the file becomes the list.
 app.post("/api/import", (req, res) => {
   const csv = typeof req.body === "string" ? req.body : req.body?.csv;
   if (!csv || typeof csv !== "string") return res.status(400).json({ error: "Send the CSV as text/csv or {csv}" });
-  const { sites, report } = parseSitesCsv(csv, readRemovedList());
+  const mode = (req.query.mode ?? req.body?.mode) === "replace" ? "replace" : "merge";
   const dryRun = req.query.dryRun === "1" || req.body?.dryRun === true;
-  if (!dryRun) saveSites(sites);
-  res.json({ saved: !dryRun, report, sites: dryRun ? sites : undefined });
+  const r = importSites(csv, { mode, dryRun });
+  if (!r.report.imported && !r.plan.removed.length) return res.status(400).json({ error: "No sites found in the file. It needs a url or Domain column.", report: r.report });
+  res.json(r);
+});
+
+app.get("/api/sites.csv", (_req, res) => {
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="sites-${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.send(sitesToCsv(loadSites()));
+});
+
+app.get("/api/import/template.csv", (_req, res) => {
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", 'attachment; filename="site-list-template.csv"');
+  res.send(TEMPLATE_CSV);
 });
 
 function summary(scan: SiteScan) {
