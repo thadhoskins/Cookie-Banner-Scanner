@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.3)
+# Cookie Compliance Monitor — Design (Draft v0.4)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.3):**
+**Decisions so far (v0.4):**
 
 | Topic | Decision |
 |---|---|
@@ -15,7 +15,15 @@ should be confirmed or overridden.
 | Geo | **Both methods.** Real regional servers are the main method, since the OneTrust location override only helps the 10% of sites on OneTrust (§5.2). |
 | AI | **Gemini is removed.** A model assists where it helps, but results must be **repeatable and consistent**, so model outputs are stored once and reused, never regenerated per scan (§6.6). |
 | Model vendor | ⚠ **UNRESOLVED (Q8).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
-| Site access | **Allowlisting is possible for some sites but unlikely for most.** The scanner has to load sites the way a normal browser does and detect when it's blocked (§5.5). |
+| Site access | **Allowlisting is possible for some sites but unlikely for most.** The scanner loads sites the way a normal browser does. **No proxies for now:** a site that can't be scanned is flagged to admins as `SCAN_BLOCKED` (§5.5). |
+| Crawl scope | **Strict:** same hostname only (§5.1a). |
+| Model findings | **Count immediately.** A model-found banner problem flags the site by default. A human can **accept the risk** or **remove** the finding (§6.6). |
+| Rules owner | **Privacy team** owns checks, severities and jurisdictions (§6.3). |
+| Sign-in | **TID (Trimble Identity) or Okta**, via standard OIDC (§9). |
+| Workflow | **Dashboard only** for now: no notifications, no ticket integration (§9). |
+| Hosting | **AWS** (§3). |
+| Retention | **Indefinite** for results and evidence (§9). |
+| Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
 
 > ⚠ **Open blocker — model vendor (Q8).** Until a vendor is approved, the
 > model-assist features in §6.6 stay designed but disabled. Nothing in
@@ -65,45 +73,63 @@ list, parts of the UI styling) can be kept.
 
 ---
 
-## 3. Architecture
+## 3. Architecture (AWS)
 
 ```
-            ┌──────────────────────────────────────────────────────────┐
-            │                      Web app (React)                     │
-            │  Portfolio · Sites · Site detail · Issues · Cookies ·    │
-            │  Runs · Settings (jurisdictions, checks, exceptions)     │
-            └───────────────▲──────────────────────────────────────────┘
-                            │ REST/JSON
-            ┌───────────────┴──────────────────────────────────────────┐
-            │                    API (Express, TS)                     │
-            │  sites CRUD + CSV import · runs · results · issues ·     │
-            │  exports · auth (SSO)                                    │
-            └──────┬────────────────────────────┬──────────────────────┘
-                   │ enqueue jobs                │ read/write
-            ┌──────▼──────────┐          ┌──────▼──────────────────────┐
-            │   Job queue     │          │  Postgres                   │
-            │ (pg-boss on PG) │          │  sites, runs, observations, │
-            └──────┬──────────┘          │  findings, issues, catalog  │
-                   │                     └─────────────────────────────┘
-       ┌───────────┼──────────────┐      ┌─────────────────────────────┐
-       ▼           ▼              ▼      │ Object storage              │
-  ┌─────────┐ ┌─────────┐   ┌─────────┐  │ screenshots, HAR, DOM snaps │
-  │ Worker  │ │ Worker  │ … │ Worker  │──▶                             │
-  │ EU egr. │ │ US-CA   │   │ generic │  └─────────────────────────────┘
-  └─────────┘ └─────────┘   └─────────┘
-   Playwright/Chromium scan workers (one job = site × jurisdiction)
+                         Trimble users (TID / Okta, OIDC)
+                                       │
+  ┌──────────────────────── Primary region ─────────────────────────────┐
+  │                                                                      │
+  │   ALB (OIDC auth) ──▶ ECS Fargate: Web + API (React SPA, Express/TS) │
+  │                              │            │                          │
+  │                              ▼            ▼                          │
+  │              RDS PostgreSQL           S3 evidence bucket             │
+  │   (sites, runs, findings, issues,     (screenshots, HAR, DOM,        │
+  │    catalog, cookie KB)                 raw observations; kept        │
+  │                              ▲         indefinitely, lifecycle to    │
+  │                              │         Glacier Instant Retrieval)    │
+  │                       Ingest service ◀── SQS "scan-results"          │
+  │                                                  ▲                   │
+  │   EventBridge Scheduler ─▶ Dispatcher ─┬─▶ SQS "scan-jobs-eu" ──┐    │
+  │                                        └─▶ SQS "scan-jobs-ca" ──┼┐   │
+  │   Secrets Manager (OneTrust API, OIDC client, DB)               ││   │
+  └─────────────────────────────────────────────────────────────────┼┼───┘
+                                                                    ││
+  ┌──── eu-central-1 (Frankfurt) ────┐   ┌── us-west-1 (N. California) ─┐
+  │ ECS Fargate scan workers         │◀──┘│ ECS Fargate scan workers     │◀┘
+  │ Playwright + Chrome, public IPs  │    │ Playwright + Chrome, public  │
+  │ write evidence → S3, result → SQS│    │ IPs; same image              │
+  └──────────────────────────────────┘    └──────────────────────────────┘
 ```
 
-- **Scan workers** are separate processes (containers) from the API so scans
-  can scale out and run in different regions.
-- **Queue:** `pg-boss` (on Postgres) avoids adding Redis for an internal tool.
-  **[ASSUMPTION]**
-- **Storage:** Postgres for structured data; object storage (GCS/S3) for
-  evidence. SQLite plus the local disk is fine for local dev.
-- **Hosting [ASSUMPTION]:** GCP Cloud Run (the app came from AI Studio and
-  already targets Cloud Run). Workers run as Cloud Run Jobs in
-  `europe-west3` (Frankfurt) and `us-west2` (Los Angeles), which gives real
-  EU and California egress IPs without third-party proxies (see §5.2).
+- **Scan workers** are a separate container image (Playwright + Chrome) on
+  **ECS Fargate** in the scan regions: **`eu-central-1` (Frankfurt)** for
+  the EU and **`us-west-1` (Northern California)** for California, so egress
+  IPs are physically in each jurisdiction. Whether those IPs *geolocate*
+  correctly in OneTrust's and other CMPs' databases is checked in Phase 0.
+  New jurisdictions add a region where one fits.
+- **Workers don't talk to the database.** They pull jobs from their region's
+  **SQS** queue, write evidence and raw observations to S3, and post a
+  result message. A single **ingest service** in the primary region writes
+  to Postgres. That keeps cross-region DB connections and credentials out of
+  the workers.
+- **Workers scale to zero.** ECS service autoscaling follows queue depth, so
+  workers only run during sweeps.
+- **Public IPs, no NAT gateway** for workers: each scan downloads full pages,
+  and NAT per-GB processing charges would cost more than the compute. If some
+  site teams do offer an allowlist, a NAT gateway with a fixed Elastic IP can
+  be added for those jobs only.
+- **Primary region [ASSUMPTION]:** `us-west-1`, alongside the California
+  workers, unless Trimble has a standard region.
+- **Web + API:** ECS Fargate behind an **ALB**. The ALB handles the OIDC
+  sign-in (§9).
+- **Database:** RDS PostgreSQL. Full raw observations live in S3; Postgres
+  holds the per-scan summaries, findings and issues the dashboard queries
+  (keeps the DB small despite indefinite retention).
+- **Secrets:** AWS Secrets Manager. **Infra as code:** CDK or Terraform
+  (whichever Trimble's AWS teams use).
+- **Local dev:** Docker Compose with Postgres, LocalStack (S3/SQS) or local
+  disk, and one worker.
 
 ---
 
@@ -260,11 +286,12 @@ OneTrust picks a **geolocation rule** (e.g. "EU — GDPR opt-in",
 Two ways to control that:
 
 1. **Real regional egress** — run the worker in an EU region and in a
-   California region (Cloud Run `us-west2` = Los Angeles). This is the most
+   California region (AWS `eu-central-1` Frankfurt and `us-west-1`
+   N. California). This is the most
    realistic: it also exercises CDN/server-side geo logic and tag-manager geo
    triggers. **Caveat:** we have to check that cloud IPs geolocate correctly
-   in OneTrust's database. Other states/countries need a region or a proxy
-   per jurisdiction.
+   in OneTrust's database. Other states/countries need an AWS region there
+   (proxies are out of scope for now).
 2. **OneTrust geo override** — intercept OneTrust's geolocation lookup
    (`geolocation.onetrust.com/...`) with Playwright request routing and
    return the target country/state. This is cheap, deterministic, and covers
@@ -276,8 +303,11 @@ can't serve as the main method. Other CMPs and custom banners use their own
 geo lookups, or server-side geo. So:
 
 - **Real regional egress is the default for every site.** Workers run in an
-  EU region and in California, plus one region per extra jurisdiction (or a
-  geo proxy where no cloud region fits, e.g. a US state without one).
+  EU region and in California, plus one region per extra jurisdiction where
+  AWS has one. Where none fits (e.g. most US states), the OneTrust override
+  covers OneTrust sites, and other sites can't be tested for that
+  jurisdiction yet. The dashboard shows that jurisdiction as **"not
+  testable"** rather than guessing.
 - **The OneTrust override is added for OneTrust sites.** It covers
   jurisdictions that have no egress location, and checks the egress results.
   If the two disagree for a site (real CA egress gets the global template,
@@ -368,11 +398,16 @@ browser does:
 - **Per-site escalation ladder,** recorded on the site and reused:
   1. Standard realistic profile.
   2. Headful Chrome (under a virtual display).
-  3. A **residential/ISP proxy in the target region**, for sites that block
-     cloud-datacenter IPs. This needs a proxy vendor, which means another
-     approval and cost (Q7a).
-  4. The allowlist, where the site's team can provide one (an IP or secret
-     header the WAF accepts).
+  3. The allowlist, where the site's team can provide one (a fixed IP or a
+     secret header the WAF accepts).
+  4. Otherwise the site is **flagged as not scannable**. There are **no
+     proxies for now**, so a site that blocks cloud IPs stays blocked.
+- **"Couldn't scan" list for admins:** a dashboard panel listing every
+  blocked site, with the reason (challenge page, CAPTCHA, 403/429, timeout),
+  the ladder steps tried, when it was first blocked, and the last successful
+  scan. Status for that site × jurisdiction is **Unknown**, never Compliant.
+  It's retried on every sweep, so a site that becomes scannable recovers on
+  its own.
 - **Block detection:** recognize challenge and denial pages (Cloudflare
   interstitials, Akamai "Access Denied" with a reference number, CAPTCHA
   widgets, 403/429 with WAF headers). Record the scan as `SCAN_BLOCKED` with
@@ -401,8 +436,8 @@ again.
 
 **Design:**
 
-- **Workers scale horizontally:** Cloud Run Jobs, N tasks per region, each
-  running ~3–4 browser contexts. At 40 concurrent contexts per region, each
+- **Workers scale horizontally:** ECS Fargate tasks (2 vCPU / 4 GB), N per
+  region, each running ~3 browser contexts. At 40 concurrent contexts per region, each
   region handles its ~45 browser-hours in about **1–2 hours**. At 10
   contexts per region, about 5 hours, which is still fine for a weekly sweep.
 - **Tiered schedule:** a full weekly sweep for everything. Sites with high
@@ -416,9 +451,55 @@ again.
   its configuration once per sweep, not once per site.
 - **Idempotent, resumable jobs:** a crashed worker's job is retried (up to
   N times), and one bad site never stalls a sweep.
-- **Cost check:** at these volumes compute is modest (tens of vCPU-hours per
-  week). Evidence storage (HARs, screenshots) is the cost to watch, so
-  retention rules (§9) matter.
+- **Cost:** see §5.7.
+
+### 5.7 Cost per site scan, and what it means for frequency
+
+Prices are AWS on-demand list prices for `eu-central-1` and `us-west-1`
+(fetched from the AWS price list, Dec 2026). The volumes are **estimates
+that Phase 0 measures for real**.
+
+**Variable cost per site per full scan** (2 jurisdictions × 4 scenarios ×
+~10 pages):
+
+| Item | Basis | Cost |
+|---|---|---|
+| Compute | Fargate $0.04656/vCPU-h + $0.00511/GB-h → 2 vCPU/4 GB task ≈ $0.114/h, ~3 browsers per task ≈ $0.038 per browser-hour; ~11 browser-minutes per site, plus ~30% for startup, retries and page discovery | **≈ $0.009** |
+| Evidence storage | ~10 MB per site-scan (gzipped bodiless HARs, screenshots, DOM snippets, raw observations). S3 Standard $0.026/GB-mo for 90 days, then Glacier Instant Retrieval $0.005/GB-mo, kept indefinitely | **≈ $0.0001 per month retained** (≈ $0.0006/year) |
+| Data transfer | Inbound is free; workers use public IPs (no NAT) | ≈ $0 |
+| Model calls | Off until a vendor is approved; afterwards only for new cookies and changed banners | — |
+| **Total** | | **≈ $0.01 per site per full scan** |
+
+**Annual variable cost, 500 sites, 2 jurisdictions:**
+
+| Frequency | Scans/year | Compute | Evidence added/year | Evidence storage after 5 years |
+|---|---|---|---|---|
+| Monthly | 6,000 | ≈ $55 | ≈ 60 GB | ≈ $2/month |
+| Weekly | 26,000 | ≈ $240 | ≈ 260 GB | ≈ $7/month |
+| Daily | 182,500 | ≈ $1,650 | ≈ 1.8 TB | ≈ $46/month |
+
+**Fixed platform cost** (database, load balancer, web/API tasks, logs,
+secrets) doesn't depend on frequency. It's estimated at **roughly
+$150–300/month**, to be firmed up once instance sizes are chosen.
+
+**What actually limits frequency is the effect on the sites, not
+cost:**
+
+- Each full scan adds **~80–100 pageviews per site** (§5.5). Weekly, that's
+  noise on most sites. Daily, it's ~600–700 pageviews per site per week,
+  which is visible on low-traffic sites and in their analytics.
+- Frequent hits from cloud IPs raise the chance that bot management starts
+  blocking the scanner.
+
+**Recommendation:**
+
+- **Weekly** full sweep by default.
+- **Daily** tier for sites the Privacy team selects (high traffic, recent
+  Critical issues, or recently changed).
+- **On-demand** rescans of any site, BU or issue.
+- **Monthly** for very low-traffic sites.
+- Frequency is a per-site setting, so this can be changed after Phase 0
+  reports real costs.
 
 ---
 
@@ -475,16 +556,29 @@ tracking work.
 | `GEO_METHOD_DISAGREE` | OneTrust | Medium | Real-egress and override scans got different OneTrust rules for the same jurisdiction. |
 | `SCAN_BLOCKED` / `SCAN_ERROR` | all | Info | Couldn't complete. Shown as a separate "unknown" state, never as compliant. |
 
-**Possible later checks:** banner dark patterns (reject button styled less
-prominently than accept), cookie banner accessibility, and cookies set by
+**Model-assessed checks** (only once a model vendor is approved; §6.6) use
+`BANNER_DESIGN_<RUBRIC_ITEM>`, e.g. `BANNER_DESIGN_REJECT_LESS_PROMINENT`
+and `BANNER_DESIGN_CONFUSING_WORDING`. Each rubric item has a severity set by
+the Privacy team, like any other check.
+
+**Possible later checks:** cookie banner accessibility, and cookies set by
 embedded third-party iframes.
 
 ### 6.3 Ownership
 
-Privacy/Legal should own **which checks apply to which jurisdiction and at
-what severity**. The tool provides the evidence. Checks are data (catalog
-table plus code-implemented evaluators) and can be switched on or off per
-jurisdiction without a deploy.
+The **Privacy team** owns which checks apply to which jurisdiction, at what
+severity, and the jurisdiction list itself. The tool provides the evidence.
+
+- Checks are data: a catalog table plus evaluators implemented in code.
+  The Privacy team can switch them on or off, or change severities, in the
+  Settings UI without a deploy.
+- **Rule-set versioning:** each change creates a new rule-set version, with
+  who changed it, when and why. Every scan records the version it was judged
+  against, so a past report can always be explained.
+- **Re-evaluation without rescanning:** findings are computed from stored
+  observations. After a rule change, statuses for the whole portfolio can be
+  recalculated straight away from the latest scans, and the dashboard shows
+  what changed because of the rule change.
 
 ### 6.4 Status, not a fake-precise score
 
@@ -496,7 +590,11 @@ Each **site × jurisdiction** gets one status:
 - **Unknown**: scan failed or was blocked.
 
 A numeric score (weighted by severity) can be shown for sorting, but
-**status** is what goes in the report. The model never sets status (§6.6).
+**status** is what goes in the report.
+
+**Not testable:** a jurisdiction the tool can't test for a site (no egress
+location and no OneTrust override) shows as "Not testable" and is never
+counted as compliant.
 
 ### 6.5 Issues: site-level and portfolio-level
 
@@ -505,9 +603,21 @@ A numeric score (weighted by severity) can be shown for sorting, but
   domain).
 - An **Issue** is a finding deduplicated across scans, keyed by
   `site × jurisdiction × check × subject`. It has `first_seen`, `last_seen`
-  and `status`: `open` → `fixed` (auto-closed when a rescan no longer finds it)
-  / `accepted-risk` (exception with reason, approver and expiry) /
-  `false-positive`.
+  and `status`:
+  - `open`: the default for **every** finding, deterministic or
+    model-assessed. It counts toward status.
+  - `fixed`: closed automatically when a rescan no longer finds it.
+  - `accepted-risk`: a person keeps the issue on record but stops it counting
+    toward status. Records reason, who, when and an optional review date.
+  - `removed`: a person judges the finding wrong (false positive). It's
+    hidden from status and counts, but kept for audit.
+
+  Accepting a risk or removing a finding is limited to the Privacy role
+  [ASSUMPTION]. Both decisions persist across rescans for the same
+  `site × jurisdiction × check × subject`. If a later scan finds a
+  *materially different* version of it (a different cookie value pattern, a
+  changed banner fingerprint), the issue reopens with a "changed since
+  decision" note.
 - A **Portfolio issue** groups issues by `check × subject` across sites. This
   is the "spans many websites" view: *"`COOKIE_AFTER_REJECT · _fbp` — 37
   sites, 3 business units, first seen Oct 2"*. Grouping hints can also point
@@ -527,7 +637,7 @@ person must be able to see why.
 |---|---|---|---|
 | **Classify unknown cookies** | Name, domain, setter script URL, sample value shape, Open Cookie Database near-matches | `{vendor, category, confidence, rationale}` | Written to `cookie_kb` with `source=model`. Every later scan looks it up there; the model isn't asked again. |
 | **Find banner controls** (non-OneTrust sites) | Banner DOM fragment + screenshot | `{reject_selector, accept_selector, preferences_selector, confidence}` | Stored on the site, keyed by a **banner fingerprint** (hash of the banner DOM structure). Rediscovered only when the fingerprint changes. |
-| **Assess the banner design** (dark patterns, e.g. reject less prominent than accept, or pre-ticked boxes) | Screenshot + extracted button styles | `{finding_ids[], evidence}` against a fixed rubric | Cached by banner fingerprint and screenshot hash. Findings show as **"model-assessed"**, and High+ ones need human confirmation before they count toward status. |
+| **Assess the banner design** (dark patterns, e.g. reject less prominent than accept, or pre-ticked boxes) | Screenshot + extracted button styles | `{finding_ids[], evidence}` against a fixed rubric | Cached by banner fingerprint. Findings **count toward status immediately** (decision v0.4), labeled **"model-assessed"** so reviewers can spot them. A human can accept the risk or remove the finding (§6.5). A removal is stored against the banner fingerprint, so the same banner isn't re-flagged. |
 | **Remediation write-ups** | The finding + evidence | Plain-language fix suggestion for site owners | Cached per `check × subject`, regenerated only when a template version changes. |
 
 **How results stay repeatable:**
@@ -546,8 +656,10 @@ person must be able to see why.
 4. **Provenance on every record:** model ID, prompt version, date, and
    confidence. Low-confidence answers go to a **review queue**. A human can
    override any model answer, and the override always wins.
-5. **The model never decides status.** It only supplies classifications and
-   selectors, which deterministic checks then use.
+5. **Status rules stay deterministic.** The model supplies
+   classifications, selectors and banner-design findings. Status is then
+   computed by the same severity rules as every other finding. Model
+   findings count by default, and people can override them (§6.5).
 
 **Volume:** after the first sweep, model calls happen only for *new* cookies
 and *changed* banners. That's probably a few hundred calls a week across 500+
@@ -571,10 +683,10 @@ requires:
   | Banner design assessment | Not performed. Only deterministic checks run, e.g. "is there a reject button on the first layer". |
   | Remediation text | A static, hand-written template per check. |
 
-- One candidate, for when the decision is made: Claude (`claude-opus-5-5`)
-  through the Anthropic TypeScript SDK. It's also available through AWS
-  Bedrock, Google Vertex and Azure Foundry, if Trimble requires a particular
-  cloud.
+- With hosting on AWS, **Amazon Bedrock** is the natural route if it's
+  approved: no new vendor contract, IAM-based access, and traffic stays in
+  AWS. Claude (`claude-opus-5-5`) is one candidate there. Still
+  **unresolved**; listed only so the interface is designed with it in mind.
 
 ---
 
@@ -589,7 +701,7 @@ check_def(id, title, description, remediation, regulation_refs[], default_severi
 jurisdiction_check(jurisdiction_id, check_id, severity, enabled)
 
 scan_run(id, trigger[manual|schedule|api], requested_by, started_at, finished_at, scope_json)
-site_scan(id, run_id, site_id, jurisdiction_id, geo_method[egress|override],
+site_scan(id, run_id, site_id, jurisdiction_id, rule_set_version_id, geo_method[egress|override],
           status[ok|blocked|error], cmp_detected, cmp_version,
           ot_config_snapshot_id, started_at, duration_ms, error)
 scenario_result(id, site_scan_id, scenario, final_url, banner_shown, consent_state_json,
@@ -600,8 +712,9 @@ observed_request(scenario_result_id, page_url, url_host, url_path, type, tracker
 ot_config_snapshot(id, domain_id, fetched_at, hash, raw_json)
 
 finding(id, site_scan_id, check_id, subject, severity, evidence_json)
-issue(id, site_id, jurisdiction_id, check_id, subject, status, severity,
-      first_seen_scan_id, last_seen_scan_id, exception_reason, exception_by, exception_expires)
+issue(id, site_id, jurisdiction_id, check_id, subject, severity, source[rule|model],
+      status[open|fixed|accepted-risk|removed], first_seen_scan_id, last_seen_scan_id,
+      decision_by, decision_reason, decision_at, review_date, decided_fingerprint)
 
 cookie_kb(id, pattern, is_regex, vendor, category, description,
           source[ocd|trimble|model|human], confidence, model_call_id, reviewed_by)
@@ -609,7 +722,9 @@ cookie_kb(id, pattern, is_regex, vendor, category, description,
 site_alias(site_id, url, source)                       -- dedup (§4.3)
 crawl_list(id, site_id, version, built_at, scope[host|domain], max_pages)
 crawl_page(crawl_list_id, url, template_key, reason[seed|priority|bfs], depth)
-site_access(site_id, ladder_step, marker_header_on, proxy_required, last_block_reason)
+site_access(site_id, ladder_step, marker_header_on, blocked_since, last_block_reason, last_ok_scan_id)
+rule_set_version(id, created_by, created_at, reason, snapshot_json)   -- §6.3
+site_schedule(site_id, tier[daily|weekly|monthly], next_due_at)
 site_field_source(site_id, field, source_import_id)    -- per-field provenance
 import_batch(id, filename, source_kind[sites|onetrust|other], uploaded_by, at, summary_json)
 banner_profile(site_id, jurisdiction_id, fingerprint, reject_sel, accept_sel, prefs_sel,
@@ -641,9 +756,19 @@ links.
 5. **Cookie inventory**: every cookie seen across the portfolio. Shows how
    many sites set it, the KB category versus the OneTrust category per site,
    and flags where categorization is inconsistent across sites.
-6. **Runs**: queue/progress, failures and blocked sites, rerun.
-7. **Settings** (admin): site import, jurisdictions, check catalog and
-   severities, cookie KB, exceptions, schedules.
+6. **Runs**: queue/progress, failures, rerun.
+7. **Needs attention** (admin/Privacy): there are no notifications, so this
+   is the action list:
+   - sites that **couldn't be scanned**, with reason, steps tried and last
+     successful scan (§5.5)
+   - **new Critical/High issues** since the last visit, or since a chosen date
+   - **model-assessed findings** awaiting a look
+   - **unknown cookies** in the review queue
+   - **accepted risks** past their review date
+   - **import conflicts** to resolve
+8. **Settings**: site imports and the OneTrust sync (admin); jurisdictions,
+   check catalog, severities and rule-set history (Privacy); cookie KB;
+   per-site frequency tiers.
 
 **Report output:** a per-site or per-BU PDF/CSV snapshot "as of" a date, for
 sending to site owners or attaching to audit evidence.
@@ -652,19 +777,37 @@ sending to site owners or attaching to audit evidence.
 
 ## 9. Operations, security, retention
 
-- **Auth:** SSO (Trimble IdP) with roles **viewer**, **site owner** (sees and
-  annotates their own sites), and **admin** (imports, settings, exceptions).
-  (Q9)
-- **Scheduling:** a full sweep on a schedule (e.g. weekly), on-demand rescans
-  of a site, a BU or the sites affected by an issue, and an automatic
-  re-verify when someone marks an issue fixed.
-- **Notifications:** new Critical issues or regressions go to the owner,
-  plus a digest to the privacy team (email / Teams / Slack, Q10).
-- **Retention:** structured results kept N years (audit trail); HAR files and
-  screenshots kept N days. HARs from anonymous sessions shouldn't contain
-  personal data, but they can contain tokens, so keep them access-controlled.
-- **Secrets:** the OneTrust API client and the DB are in a secret manager; no
-  keys in the repo.
+- **Sign-in:** OIDC against **TID (Trimble Identity) or Okta**. Which one
+  isn't decided, and both speak standard OIDC, so the app uses a generic OIDC
+  configuration (issuer, client ID, secret in Secrets Manager). The ALB
+  performs the sign-in, and the app reads the verified identity and group
+  claims.
+- **Roles:**
+  - **Viewer:** read everything.
+  - **Privacy:** rules, severities, jurisdictions, accept risk, remove
+    findings, cookie KB.
+  - **Admin:** imports, OneTrust sync, sites, schedules.
+
+  Roles are mapped from IdP groups if the IdP can send them; otherwise
+  they're assigned in the app.
+- **Workflow:** dashboard only for now. No email/Teams/Slack notifications
+  and no Jira/ServiceNow integration. The "Needs attention" view (§8)
+  replaces notifications. The data model doesn't prevent adding them later.
+- **Scheduling:** per-site frequency tiers (§5.7), run by EventBridge
+  Scheduler. On-demand rescans of a site, BU or issue. Marking an issue
+  fixed triggers an automatic re-verify scan.
+- **Retention: indefinite** for structured results and evidence. S3
+  lifecycle moves evidence to Glacier Instant Retrieval after 90 days (still
+  instantly viewable from the dashboard). Nothing expires. S3 versioning is
+  on, and Object Lock (write-once) is optional if evidence must be provably
+  tamper-proof for audits.
+- **Evidence sensitivity:** HARs are stored **without response bodies**, and
+  cookie values are recorded only as shape/length plus a hash, not raw. That
+  keeps indefinitely retained evidence free of session tokens. Screenshots
+  are of public pages. Evidence is readable only through the app, with
+  access logged.
+- **Secrets:** OneTrust API credentials, the OIDC client secret and DB
+  credentials are in AWS Secrets Manager; none are in the repo.
 
 ---
 
@@ -672,11 +815,11 @@ sending to site owners or attaching to audit evidence.
 
 | Phase | Scope | Exit criteria |
 |---|---|---|
-| **0. Spike (≈1 wk)** | Playwright scan of ~10 representative sites: 2–3 on OneTrust, the rest a mix of other CMPs and no CMP, from EU and CA egress. Confirm the OneTrust API and config fetch, the geo override, and that cloud IPs geolocate correctly. **Measure the blocked rate** with the realistic browser profile. Run a sample of the real spreadsheet + OneTrust data through dedup. | Evidence that scenario capture works without OneTrust, that the OneTrust comparison works, and a list of blockers. |
-| **1. Engine + storage** | Postgres schema, import from XLSX, CSV and the OneTrust API with dedup, jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini and the simulated scoring.** | Scanning a site produces deterministic findings stored in the DB. |
+| **0. Spike (≈1 wk)** | Playwright scan of ~10 representative sites: 2–3 on OneTrust, the rest a mix of other CMPs and no CMP, from EU and CA egress. Confirm the OneTrust API and config fetch, the geo override, and that cloud IPs geolocate correctly. **Measure the blocked rate** with the realistic browser profile, and **measure real cost per site scan** (browser-minutes, bytes, evidence size) on AWS Fargate. Run a sample of the real spreadsheet + OneTrust data through dedup. | Evidence that scenario capture works without OneTrust, that the OneTrust comparison works, a measured cost per site to set frequencies (§5.7), and a list of blockers. |
+| **1. Engine + storage** | AWS base stack (RDS, S3, SQS, ECS), Postgres schema, import from XLSX, CSV and the OneTrust API with dedup, jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini and the simulated scoring.** | Scanning a site produces deterministic findings stored in the DB. |
 | **2. Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
 | **3. Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs. Exports. | The privacy team can answer "which sites need help" and "which issues span sites" without help. |
-| **4. Hardening** | SSO/roles, exceptions workflow, notifications, regional workers, PDF reports, extra jurisdictions, proxy escalation if Phase 0 shows it's needed. | Production on Cloud Run with alerts. |
+| **4. Hardening** | TID/Okta sign-in and roles, accept-risk/remove workflow, rule-set versioning UI, PDF reports, extra jurisdictions as the Privacy team defines them, infra as code. | Production on AWS, with operational alarms (CloudWatch) for the platform itself. |
 
 ---
 
@@ -685,16 +828,26 @@ sending to site owners or attaching to audit evidence.
 - **Bot protection** blocks the scanner on some properties, and allowlisting
   is unlikely for most. Mitigation: a realistic browser profile, the
   per-site escalation ladder (§5.5), and reporting blocked sites as
-  `SCAN_BLOCKED` (never as compliant). The Phase 0 spike measures the
-  blocked rate early, because it decides whether a proxy vendor is needed.
+  `SCAN_BLOCKED` (never as compliant) in the admin list. With no proxies,
+  some sites may stay unscannable. Phase 0 measures how many, so the
+  proxy question can be revisited with data.
 - **Banner interaction is brittle** on custom or non-OneTrust CMPs.
   Mitigation: OneTrust's stable IDs (`#onetrust-reject-all-handler`,
   `#onetrust-accept-btn-handler`) cover most sites, with a configurable
   per-site selector override for the rest.
 - **Flaky results** (timing-dependent tags). Mitigation: settle time, and a
   confirm-on-rescan rule before an issue goes Critical.
+- **Model false positives count by default.** Model-assessed findings flag
+  sites until someone removes them. Mitigation: a "model-assessed" label, a
+  queue in "Needs attention", fingerprint-based removal so the same banner
+  isn't re-flagged, and a labeled test set to measure the false-positive
+  rate before a model goes live.
+- **AWS IP geolocation.** `us-west-1` IPs may not geolocate to California in
+  every CMP's database. Mitigation: Phase 0 checks this; the OneTrust
+  override cross-checks OneTrust sites; `GEO_METHOD_DISAGREE` flags
+  mismatches.
 - **False authority.** The report states technical findings. Legal
-  interpretation stays with Privacy/Legal.
+  interpretation stays with the Privacy team.
 
 ---
 
@@ -702,60 +855,45 @@ sending to site owners or attaching to audit evidence.
 
 **Answered so far:**
 
-| # | Question | Answer |
-|---|---|---|
-| — | Scale | 500+ sites |
-| — | OneTrust share | ~10%; credentials available |
-| — | Geo method | Both (real egress primary) |
-| — | AI | No Gemini; assist only; must be repeatable |
-| 3 | Import sources | XLSX, CSV, and the OneTrust API, deduplicated |
-| 3a | Should non-OneTrust sites be on OneTrust? | Irrelevant to the assessment. CMP is recorded as data only, with no finding. |
-| 2 | Page coverage | Short crawl |
-| 1 | Domains | Many domains; the crawl stays inside the target domain |
-| 7 | Allowlisting / analytics filtering | Possible in some cases, unlikely in most |
+| Topic | Answer |
+|---|---|
+| Scale | 500+ sites |
+| OneTrust share | ~10%; API credentials available |
+| Geo method | Both (real egress primary) |
+| AI | No Gemini; assist only; must be repeatable |
+| Import sources | XLSX, CSV, and the OneTrust API, deduplicated |
+| Should non-OneTrust sites be on OneTrust? | Irrelevant to the assessment |
+| Page coverage | Short crawl, strict same-hostname scope |
+| Domains | Many domains |
+| Allowlisting / analytics filtering | Possible in some cases, unlikely in most |
+| Proxies | Not for now; unscannable sites are flagged to admins |
+| Model banner findings | Flag automatically; a human can accept the risk or remove |
+| Rules owner | Privacy team |
+| Sign-in | TID or Okta |
+| Workflow / notifications | Dashboard only for now |
+| Scan frequency | Based on per-site cost (§5.7) |
+| Hosting | AWS |
+| Retention | Indefinite |
 
 **Still open:**
 
-**Scope**
-2. **Crawl scope detail.** "Stay in the target domain": if a listed site is
-   `geospatial.trimble.com`, should the crawl follow links to
-   `www.trimble.com` or `support.trimble.com`? The design assumes **no**
-   (same hostname only), with a per-site switch to allow the whole domain.
-   Is a 10-page cap per site about right?
-4. Which "other jurisdictions" are likely next: UK, Switzerland, Canada
-   (Quebec), Brazil, other US states with opt-out signal laws?
-5. Should "EU" be one representative country, or do we need country-level
-   differences (e.g. France/CNIL, Germany)?
-
-**Policy**
-6. Who owns the check definitions and severities: Privacy, Legal, or Web
-   team? Is there an existing Trimble cookie policy or standard to encode?
-7a. If the spike shows many sites blocking cloud IPs, is buying a
-    residential/ISP proxy service in the EU and California an option?
-8. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Is any model vendor
-   approved at Trimble (Anthropic directly, or through AWS Bedrock, Google
-   Vertex or Azure Foundry)? Model features stay off until this is answered.
-   What would be sent: cookie metadata, banner HTML fragments and screenshots
-   of public pages; no personal data.
-8a. **Banner-design findings (only matters once a model is approved).** A
-    model can look at a banner screenshot and spot design problems
-    regulators object to. Example: "Accept all" is a big blue button, while
-    "Reject" is small grey text hidden in a second screen. Should a problem
-    like that:
-    - (a) **affect the site's status** (e.g. turn it "At risk") once a person
-      has confirmed it, or
-    - (b) only **appear as a note** on the site page and never change
-      status?
-
-    Proposed default: (a), but only after human confirmation. Unconfirmed
-    model findings are always notes.
-
-**Operations**
-9. Who uses the dashboard, and what's the SSO provider (Entra ID / Okta /
-   Google)?
-10. Do issues need a workflow (assign, accept risk, export to Jira/ServiceNow)
-    or just reporting? Notifications by email, Teams, or Slack?
-11. Scan frequency: is a weekly sweep plus nightly for selected sites right?
-12. Hosting: is GCP Cloud Run acceptable (the current target), or does it need
-    to run in Trimble's AWS/Azure?
-13. Retention requirements for scan evidence?
+1. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
+   (if any) is approved? On AWS, Amazon Bedrock is the obvious route. Model
+   features stay off until this is answered. What would be sent: cookie
+   metadata, banner HTML fragments and screenshots of public pages; no
+   personal data.
+2. **Next jurisdictions — unknown.** For now the design ships **EU** and
+   **US-CA**, and the Privacy team adds more in Settings later.
+3. **EU granularity — unknown.** For now "EU" means one representative
+   visitor in **Germany** (Frankfurt egress, `de-DE` locale). Country-level
+   variants (e.g. France) can be added as separate jurisdictions without
+   code changes.
+4. **TID or Okta?** Needed before Phase 4, along with whether the IdP can
+   send group claims for roles.
+5. **Primary AWS region and account:** is there a Trimble-standard region
+   or account structure (e.g. AWS Organizations, Control Tower) this must
+   fit into? The design assumes `us-west-1`.
+6. **Who can accept risk or remove findings?** The design assumes the
+   Privacy role only.
+7. **Is a 10-page crawl cap per site about right?** It's adjustable per
+   site.
