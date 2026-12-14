@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.9)
+# Cookie Compliance Monitor — Design (Draft v0.10)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.9):**
+**Decisions so far (v0.10):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -15,7 +15,7 @@ should be confirmed or overridden.
 | OneTrust | **About 10% of sites** use OneTrust. The engine must work without OneTrust: OneTrust verification is an extra layer, not the core (§5.3a). Whether a site *should* be on OneTrust is **not part of the assessment**. |
 | Import | **Phase 1:** spreadsheet (XLSX) and CSV, deduplicated (§4.1, §4.3). **The OneTrust API import moves to Phase 2** (§4.2). |
 | Trial (M0) | **21 sites, chosen by the product owner** across `trimble.com` and 7 other Trimble domains. **`trimble.com` and `www.trimble.com` are required**, and are scanned as **two separate sites**. For the trial, this list replaces the earlier trimble.com-only rule (§4.4). |
-| Where it runs | **Locally for now,** on a machine **in the US** with open internet access. **EU scans run over a VPN with an EU exit** (§3a). AWS comes later; its account/region setup is **unsure**. |
+| Where it runs | **Locally for now,** on a machine **in Texas** with open internet access. **EU scans run over a VPN with an EU exit** (§3a). AWS comes later; its account/region setup is **unsure**. |
 | Site list source | The current list **is the OneTrust website export**, imported as a spreadsheet in Phase 1 (§4.4). |
 | Non-production and archived | **Scanned if live.** They're tagged, so dashboards can filter them (§4.4). |
 | Unowned domains | Rows that turn out not to be Trimble's are **removed from the list**, not scanned (§4.4). |
@@ -175,10 +175,28 @@ reach Trimble sites, so code is built there and **run on your machine**.
 **VPN with an EU exit** is available. Scans are therefore run **as sweeps
 per location**:
 
-| Sweep | Network | US-CA | EU |
-|---|---|---|---|
-| **US sweep** | Normal connection (US) | Real egress **if the machine is in California**; otherwise the **OneTrust override** for OneTrust sites and **"not testable locally"** for the rest (Q5) | — |
-| **EU sweep** | VPN connected, EU exit | — | **Real egress** for every site |
+| Sweep | Network | US-CA | US baseline (Texas) | EU |
+|---|---|---|---|---|
+| **US sweep** | Normal connection (**Texas**) | **OneTrust override** for OneTrust sites. Other sites show **"not testable locally"**, unless the VPN has a California exit (Q1) | **Real egress** for every site | — |
+| **EU sweep** | VPN connected, EU exit | — | — | **Real egress** for every site |
+
+**Why the Texas results matter.** With the machine in Texas, the US pass
+measures what a **non-California US visitor** gets, for real. That's useful
+for two reasons:
+
+- **Baseline comparison.** Many sites (and OneTrust geolocation rules) give
+  California a stricter experience than the rest of the US. Comparing the
+  Texas results with the California override shows whether the
+  California-specific rule actually takes effect.
+- **Texas has its own law.** The Texas Data Privacy and Security Act
+  requires honoring universal opt-out signals such as GPC. So the GPC
+  scenario (S3) is a meaningful check from Texas too.
+
+The design therefore adds an optional **`US-TX`** jurisdiction (opt-out
+regime, S0–S3), **off by default**, which the Privacy team can switch on
+(Q2). When it's off, the Texas results are kept as a **"US baseline"**
+reference. That baseline gives no compliance status, and it isn't counted
+in portfolio rollups.
 
 - **OneTrust override as a cross-check:** for OneTrust sites, each sweep also
   runs the override for the other jurisdiction, so OneTrust sites get both
@@ -1095,7 +1113,7 @@ features (until a vendor is approved).
 | AI | No Gemini; assist only; must be repeatable |
 | Import sources | Phase 1: XLSX and CSV, deduplicated. OneTrust API in Phase 2 |
 | First scans | `trimble.com` hosts only; `trimble.com` and `www.trimble.com` required |
-| Where it runs | Locally, on a US machine; EU via VPN |
+| Where it runs | Locally, on a machine in Texas; EU via VPN |
 | Site list source | The OneTrust website export |
 | Non-production / archived hosts | Scan if live |
 | Non-Trimble rows | Remove from the list (also dropped from the trial list) |
@@ -1123,37 +1141,41 @@ features (until a vendor is approved).
 
 *To start the M0 spike*
 
-1. **Is the US machine in California?** If yes, US-CA results from the US
-   sweep are real egress. If not, US-CA uses the OneTrust override for
-   OneTrust sites and shows "not testable locally" for the others, unless
-   the VPN also has a California exit.
-2. **VPN exit country:** which EU country does the VPN exit in, and can it
+1. **Does the VPN have a California (US-West) exit?** The machine is in
+   Texas, so California results otherwise come only from the OneTrust
+   override, and non-OneTrust sites show "not testable locally" for
+   US-CA. A California exit would make US-CA real egress for every site,
+   as a third pass.
+2. **Turn on `US-TX` as a jurisdiction?** The design keeps it off by
+   default and stores Texas results as a "US baseline" reference. That's a
+   Privacy-team decision, and it can wait until after the trial.
+3. **VPN exit country:** which EU country does the VPN exit in, and can it
    be chosen? Germany is preferred.
 
 *About the list*
 
-3. **The other sites:** the OneTrust export has 184 rows, and the design
+4. **The other sites:** the OneTrust export has 184 rows, and the design
    was sized for 500+. Where will the sites that aren't in OneTrust come
    from, and when?
 
 *Before AI features and full sweeps (M2)*
 
-4. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
+5. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
    (if any) is approved? On AWS, Amazon Bedrock is the obvious route. Model
    features stay off until this is answered. No keys exist today.
-5. **Consent-log pollution:** do the OneTrust admins mind each scan's
+6. **Consent-log pollution:** do the OneTrust admins mind each scan's
    Accept/Reject clicks being recorded as consent receipts (§5.5)?
-6. **Analytics heads-up:** who tells site/analytics teams to expect about
+7. **Analytics heads-up:** who tells site/analytics teams to expect about
     80–100 scanner pageviews per site per scan, and the marker header they
     can filter on (§5.5)?
 
 *Before AWS / hardening (later)*
 
-7. **AWS region and account setup:** unsure; needed before the AWS move.
+8. **AWS region and account setup:** unsure; needed before the AWS move.
     Is CDK or Terraform the standard?
-8. **TID or Okta?** And can the IdP send group claims for roles?
+9. **TID or Okta?** And can the IdP send group claims for roles?
 
 *Unknown for now (defaults in place)*
 
-9. **Next jurisdictions:** the design ships **EU** and **US-CA**.
-10. **EU granularity:** "EU" is any EU/EEA country the VPN exit geolocates to, with Germany preferred (`de-DE` locale).
+10. **Next jurisdictions:** the design ships **EU** and **US-CA**.
+11. **EU granularity:** "EU" is any EU/EEA country the VPN exit geolocates to, with Germany preferred (`de-DE` locale).
