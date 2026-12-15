@@ -8,7 +8,9 @@ import type { Category } from "./types";
 const KB_DIR = [path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "kb"), path.resolve("kb")]
   .find((d) => fs.existsSync(path.join(d, "ocd-cookies.json"))) ?? path.resolve("kb");
 
-interface CookieEntry { n: string; w?: boolean; c: Category; p?: string; d?: string }
+// n name, w prefix match, c category, p platform, d domain text; ds description, r retention,
+// o data controller (owner), u privacy page; why: the Privacy team's note (overrides only).
+interface CookieEntry { n: string; w?: boolean; c: Category; p?: string; d?: string; ds?: string; r?: string; o?: string; u?: string; why?: string }
 interface TrackerEntry { h: string; v: string; c: Category; loader?: boolean }
 
 function load<T>(file: string): T {
@@ -75,29 +77,75 @@ export interface CookieClass { category: Category; platform?: string; source: "o
 
 const NEEDS_CONSENT: Category[] = ["analytics", "marketing", "personalization"];
 
+/** What the knowledge base says about a cookie, for people reading the Cookies page. */
+export interface CookieDetails {
+  /** The entry that matched, e.g. "_ga_" (prefix) or "_gid". */
+  entry: string;
+  wildcard: boolean;
+  description?: string;
+  retention?: string;
+  owner?: string;
+  privacyUrl?: string;
+  vendorDomains?: string;
+  /** The Privacy team's note, from kb/overrides.json. */
+  reviewNote?: string;
+}
+
+const details = (e: Indexed, fromOverride: boolean): CookieDetails => {
+  // An override without its own description borrows the database entry's text for the same name.
+  const ocd = fromOverride ? (OCD.exact.get(e.n)?.[0] ?? OCD.prefix.find((x) => e.n.startsWith(x.n))) : undefined;
+  return {
+    entry: e.n, wildcard: !!e.w, description: e.ds ?? ocd?.ds ?? (fromOverride ? e.why : undefined), retention: e.r ?? ocd?.r,
+    owner: e.o ?? ocd?.o, privacyUrl: e.u ?? ocd?.u, vendorDomains: e.d || ocd?.d || undefined, reviewNote: fromOverride ? e.why : undefined,
+  };
+};
+
 export function classifyCookie(name: string, cookieDomain = ""): CookieClass {
+  return lookupCookie(name, cookieDomain).cls;
+}
+
+/** Category plus the matched entry's description, owner and retention (none when the match was too weak to use). */
+export function cookieDetails(name: string, cookieDomain = ""): CookieDetails | undefined {
+  return lookupCookie(name, cookieDomain).details;
+}
+
+function lookupCookie(name: string, cookieDomain: string): { cls: CookieClass; details?: CookieDetails } {
   const ov = OVR.exact.get(name)?.[0] ?? OVR.prefix.find((e) => name.startsWith(e.n));
-  if (ov) return { category: ov.c, platform: ov.p, source: "override", match: "reviewed" };
+  if (ov) return { cls: { category: ov.c, platform: ov.p, source: "override", match: "reviewed" }, details: details(ov, true) };
 
   const dom = getDomain(cookieDomain.replace(/^\./, "")) ?? "";
   const exact = OCD.exact.get(name) ?? [];
   const prefixes = OCD.prefix.filter((e) => name.startsWith(e.n));
   const onDomain = dom ? [...exact, ...prefixes].find((e) => e.domains.includes(dom)) : undefined;
-  if (onDomain) return { category: onDomain.c, platform: onDomain.p, source: "ocd", match: "domain" };
+  if (onDomain) return { cls: { category: onDomain.c, platform: onDomain.p, source: "ocd", match: "domain" }, details: details(onDomain, false) };
 
   const byName = exact[0] ?? prefixes.find((e) => usablePrefix(e.n));
   const fallback = byName ?? prefixes[0];
-  if (!fallback) return { category: "unknown", source: "none", match: "none" };
+  if (!fallback) return { cls: { category: "unknown", source: "none", match: "none" } };
   const weak = !byName || (exact.length > 0 && genericName(name));
   // A weak match is still fine when it says the cookie needs no consent.
   if (weak && NEEDS_CONSENT.includes(fallback.c)) {
     const where = fallback.domains.length ? ` on ${fallback.domains.join(" or ")}` : "";
-    return { category: "unknown", source: "none", match: "generic",
+    return { cls: { category: "unknown", source: "none", match: "generic",
       hint: byName
         ? `Name also used by ${fallback.p ?? "a vendor"}${where} (${fallback.c}); too generic to classify from the name alone`
-        : `Starts with "${fallback.n}" like ${fallback.p ?? "a vendor"} cookies${where} (${fallback.c}); too short a match to use` };
+        : `Starts with "${fallback.n}" like ${fallback.p ?? "a vendor"} cookies${where} (${fallback.c}); too short a match to use` } };
   }
-  return { category: fallback.c, platform: fallback.p, source: "ocd", match: weak ? "generic" : "name" };
+  return { cls: { category: fallback.c, platform: fallback.p, source: "ocd", match: weak ? "generic" : "name" }, details: weak ? undefined : details(fallback, false) };
+}
+
+/**
+ * The knowledge-base wildcard entry a cookie name falls under, e.g. "_ga_" (Google Analytics) for
+ * "_ga_ABC123XYZ". None when the name has its own entry for a different platform ("_gat_pro" is
+ * Snapwidget's, not one of Google's "_gat*" cookies).
+ */
+export function kbFamily(name: string): { prefix: string; platform?: string } | undefined {
+  const usable = (x: Indexed) => name.startsWith(x.n) && usablePrefix(x.n);
+  const e = OVR.prefix.find(usable) ?? OCD.prefix.find(usable);
+  if (!e) return undefined;
+  const own = OVR.exact.get(name)?.[0] ?? OCD.exact.get(name)?.[0];
+  if (own && own.p !== e.p) return undefined;
+  return { prefix: e.n, platform: e.p };
 }
 
 const trackers: TrackerEntry[] = [

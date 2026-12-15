@@ -140,6 +140,8 @@ export interface OneTrustObservation {
   /** Cookie name -> OneTrust group id, from the rule's published config. */
   cookieGroups?: Record<string, string>;
   groupNames?: Record<string, string>;
+  /** Cookie name -> the site's own description in its OneTrust cookie list. */
+  cookieDescriptions?: Record<string, string>;
   configUrls: string[];
   /** OneTrust's consent model for the served rule, e.g. "opt-in", "implied consent". */
   consentModel?: string;

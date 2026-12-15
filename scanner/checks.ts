@@ -5,6 +5,10 @@ import type { Category, Confidence, ControlLook, DesignProbe, Finding, Jurisdict
 export type CheckKind = "compliance" | "configuration" | "scanner";
 
 /** Check catalogue: id → title + default severity. The dashboard reads titles from here. */
+/** Checks whose subject is a cookie name (the Cookies page lists these per cookie). */
+export const COOKIE_CHECKS = new Set(["PRECONSENT_NONESSENTIAL_COOKIE", "COOKIE_AFTER_REJECT", "EXCESSIVE_COOKIE_LIFETIME",
+  "ONETRUST_GROUP_NOT_ENFORCED", "COOKIE_NOT_IN_ONETRUST", "MISCATEGORIZED_COOKIE", "UNCLASSIFIED_COOKIE"]);
+
 export const CHECKS: Record<string, { title: string; severity: Severity; help: string; kind?: CheckKind; confidence?: Confidence | "cookie" }> = {
   BANNER_MISSING: { title: "No consent banner", severity: "high", help: "Non-essential cookies or trackers were seen, but no consent banner was shown.", kind: "compliance", confidence: "check" },
   PRECONSENT_NONESSENTIAL_COOKIE: { title: "Non-essential cookie before consent", severity: "high", help: "Cookie set before the visitor made any choice.", kind: "compliance", confidence: "cookie" },

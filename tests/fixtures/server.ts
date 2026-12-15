@@ -167,7 +167,7 @@ export async function startFixtures(): Promise<Fixture> {
     if (/^site-[a-d]\.test$/.test(host) && path === "/dnss") return html(page("Your Privacy Choices", "<h1>Do Not Sell or Share My Personal Information</h1>"));
     switch (host) {
       case "tracker.test":
-        if (path === "/ga.js") return send(200, "application/javascript", `document.cookie='_ga=GA1.1.1234567890.1765670400; path=/; max-age=63072000'; new Image().src='${u("tracker.test", "/g/collect")}?v=2&gcs=G111&tid=G-TEST';`);
+        if (path === "/ga.js") return send(200, "application/javascript", `document.cookie='_ga=GA1.1.1234567890.1765670400; path=/; max-age=63072000'; var gid='Q'+(location.hostname.charCodeAt(5)*7919).toString(36).toUpperCase()+'9X7'; document.cookie='_ga_'+gid+'=GS1.1.1765670400.1.0; path=/; max-age=63072000'; new Image().src='${u("tracker.test", "/g/collect")}?v=2&gcs=G111&tid=G-TEST';`);
         if (path === "/fbq.js") return send(200, "application/javascript", `document.cookie='_fbp=fb.1.1765670400.987654321; path=/; max-age=7776000'; new Image().src='${u("ads.test", "/tr")}?id=1';`);
         return send(204, "text/plain", "");
       case "ads.test":

@@ -3,7 +3,9 @@ import express from "express";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { CHECKS, countsWhenConfirmedOnly, withConfidence } from "./scanner/checks";
+import { CHECKS, COOKIE_CHECKS, countsWhenConfirmedOnly, withConfidence } from "./scanner/checks";
+import { cookieFamily } from "./scanner/cookiefamily";
+import { buildCookieInventory } from "./scanner/cookies";
 import { JURISDICTIONS, PASSES, RULE_SET_VERSION, SETTINGS, jurisdiction } from "./scanner/config";
 import { checkEgress, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
@@ -27,7 +29,7 @@ let active: PassHandle | null = null;
 
 app.get("/api/meta", (_req, res) => {
   res.json({
-    jurisdictions: JURISDICTIONS, passes: PASSES, checks: CHECKS, ruleSetVersion: RULE_SET_VERSION, kb: KB_STATS,
+    jurisdictions: JURISDICTIONS, passes: PASSES, checks: CHECKS, cookieChecks: [...COOKIE_CHECKS], ruleSetVersion: RULE_SET_VERSION, kb: KB_STATS,
     settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel },
     activeRun: active && active.run.state === "running" ? active.run.id : null,
     // Local mode: scans run from this machine, so the dashboard shows its location and a "Scan now" button.
@@ -90,6 +92,25 @@ app.get("/api/results", (_req, res) => {
   });
 });
 
+// Cookie inventory across all sites. group=pattern (similar names together, default) or name.
+app.get("/api/cookies", (req, res) => {
+  res.json(buildCookieInventory(loadSites(), loadLatest(), req.query.group === "name" ? "name" : "pattern"));
+});
+
+app.get("/api/export/cookies.csv", (req, res) => {
+  const inv = buildCookieInventory(loadSites(), loadLatest(), req.query.group === "name" ? "name" : "pattern");
+  const cell = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const days = (e: (typeof inv.entries)[number]) => [e.expiresDays.session ? "session" : "", e.expiresDays.min === null ? "" : e.expiresDays.min === e.expiresDays.max ? `${e.expiresDays.min}d` : `${e.expiresDays.min}-${e.expiresDays.max}d`].filter(Boolean).join(", ");
+  const head = ["cookie", "names", "platform", "owner", "category", "description", "retention_kb", "lifetime_seen", "domains", "party", "sites", "set_before_choice", "set_after_reject",
+    "onetrust_groups", "onetrust_description", "findings", "privacy_page", "site_list"];
+  const lines = inv.entries.map((e) => [e.key, e.names.map((n) => n.name).join("; "), e.platform, e.kb?.owner, e.category, e.kb?.description, e.kb?.retention, days(e), e.domains.join("; "),
+    e.party.join("/"), e.sites.length, e.beforeChoice, e.afterReject, e.oneTrustGroups.join("; "), e.oneTrustDescriptions[0],
+    Object.entries(e.findingCounts).map(([k, n]) => `${CHECKS[k]?.title ?? k}: ${n}`).join("; "), e.kb?.privacyUrl, e.sites.map((s) => s.siteUrl).join("; ")].map(cell).join(","));
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="cookies-${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.send([head.join(","), ...lines].join("\n") + "\n");
+});
+
 // Sites that look dead, offline, blocked or otherwise unreachable, plus list rows with no usable URL.
 const unreachable = () => buildUnreachable(loadSites(), loadLatest(), loadListProblems());
 app.get("/api/unreachable", (_req, res) => res.json({ ...unreachable(), tags: REACH_TAGS, groups: REACH_GROUPS }));
@@ -114,6 +135,8 @@ function flatFindings() {
     regime: JURISDICTIONS.find((j) => j.id === scan.jurisdiction)?.regime ?? "", runId: scan.runId, finishedAt: scan.finishedAt,
     checkId: f.checkId, severity: f.severity, subject: f.subject, scenario: f.scenario ?? "", message: f.message, source: f.source,
     confidence: withConfidence(f).confidence!, counted: countsWhenConfirmedOnly(f),
+    // Cookie findings: the name pattern and platform, for grouping similar cookies and linking to the Cookies page.
+    ...(COOKIE_CHECKS.has(f.checkId) && f.subject !== "-" ? { cookie: cookieFamily(f.subject, typeof f.evidence?.kbPlatform === "string" ? f.evidence.kbPlatform : undefined) } : {}),
   })));
 }
 
@@ -121,9 +144,10 @@ app.get("/api/findings", (_req, res) => res.json(flatFindings()));
 
 app.get("/api/export/findings.csv", (_req, res) => {
   const rows = flatFindings();
-  const cols = ["siteUrl", "businessUnit", "environment", "jurisdiction", "checkId", "severity", "confidence", "subject", "scenario", "message", "runId", "finishedAt"] as const;
+  const cols = ["siteUrl", "businessUnit", "environment", "jurisdiction", "checkId", "severity", "confidence", "subject", "cookie_pattern", "platform", "scenario", "message", "runId", "finishedAt"] as const;
   const esc = (v: unknown) => { const s = String(v ?? ""); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-  const body = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
+  const val = (r: (typeof rows)[number], c: (typeof cols)[number]) => (c === "cookie_pattern" ? r.cookie?.pattern : c === "platform" ? r.cookie?.platform : r[c]);
+  const body = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(val(r, c))).join(","))].join("\n");
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="findings-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.send(body);
@@ -131,7 +155,12 @@ app.get("/api/export/findings.csv", (_req, res) => {
 
 app.get("/api/scans/:runId/:siteId", (req, res) => {
   const s = loadScan(req.params.runId, req.params.siteId);
-  return s ? res.json(s) : res.status(404).json({ error: "Not found" });
+  if (!s) return res.status(404).json({ error: "Not found" });
+  // Name pattern for each cookie seen, so the page can link to the Cookies list.
+  const cookiePatterns: Record<string, string> = {};
+  for (const sc of s.scenarios) for (const c of sc.cookies) cookiePatterns[c.name] ??= cookieFamily(c.name, c.kbPlatform).pattern;
+  for (const f of s.findings) if (COOKIE_CHECKS.has(f.checkId) && f.subject !== "-") cookiePatterns[f.subject] ??= cookieFamily(f.subject).pattern;
+  res.json({ ...s, cookiePatterns });
 });
 
 app.get("/api/sites/:id/history", (req, res) => res.json(siteHistory(req.params.id)));

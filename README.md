@@ -221,6 +221,29 @@ A summary in the terminal:
 npm run report
 ```
 
+### Cookies
+
+The **Cookies** tab lists every cookie seen on the scanned sites, from each site's latest scan
+in every location. By default, names that differ only by an ID are shown together: the GA4
+cookies `_ga_ABC123` and `_ga_XYZ789` are one entry, `_ga_*`. Choose **Each name** to split them.
+The patterns come from the cookie database's wildcard entries (`_ga_*`, `AMCV_*`,
+`_hjSession_*`, …); for cookies it doesn't know, ID-like parts of the name (numbers, hashes,
+tag IDs such as `G-…` or `UA-…`) become `*`.
+
+Each entry shows the platform, the owner (data controller), the category, a description, the
+stated retention and the lifetime actually seen, the domains it was set on, OneTrust's group and
+the site's own OneTrust description, and on how many sites it was set before any choice, after
+reject and with GPC on. Open an entry to see every site that sets it and every finding about it.
+Search by name, platform, owner, description, domain or site, and filter by category, platform,
+party, when it was set, findings, organization and location. **Export CSV** downloads the list.
+
+Cookie names in findings (the Issues view and each site's page) link to their entry here. The
+Issues view groups cookie findings the same way: **Group cookies by** similar names (default),
+platform, or exact name.
+
+Descriptions, owners and retention come from the Open Cookie Database. After pulling this
+change, the bundled copy already has them; `npm run kb:update` refreshes it.
+
 ### Unreachable sites
 
 The **Unreachable** tab lists sites the scanner couldn't reach in any location, from each

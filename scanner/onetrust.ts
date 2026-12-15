@@ -65,8 +65,9 @@ function findKey(o: any, re: RegExp, depth = 0): unknown {
 }
 
 /** Cookie name → group id and group names, from DomainData (in-page or captured JSON). Parsed defensively. */
-export function cookieGroupsFromDomainData(dd: any): { cookieGroups: Record<string, string>; groupNames: Record<string, string> } {
+export function cookieGroupsFromDomainData(dd: any): { cookieGroups: Record<string, string>; groupNames: Record<string, string>; cookieDescriptions: Record<string, string> } {
   const cookieGroups: Record<string, string> = {};
+  const cookieDescriptions: Record<string, string> = {};
   const groupNames: Record<string, string> = {};
   const groups: any[] = dd?.Groups || dd?.DomainData?.Groups || [];
   const walk = (g: any, parentId?: string) => {
@@ -78,11 +79,13 @@ export function cookieGroupsFromDomainData(dd: any): { cookieGroups: Record<stri
     for (const c of cookies) {
       const name = c?.Name || c?.name;
       if (name && !cookieGroups[name]) cookieGroups[name] = id;
+      const desc = String(c?.description ?? c?.Description ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (name && desc && !cookieDescriptions[name]) cookieDescriptions[name] = desc.slice(0, 400);
     }
     for (const sub of g.SubGroups || g.Children || []) walk(sub, id);
   };
   for (const g of groups) walk(g);
-  return { cookieGroups, groupNames };
+  return { cookieGroups, groupNames, cookieDescriptions };
 }
 
 /** Read OneTrust state from the page and combine with captured config. */
@@ -135,7 +138,11 @@ export async function observeOneTrust(page: Page, rec: OneTrustRecorder, geoOver
   const fromPage = inPage.groups ? cookieGroupsFromDomainData({ Groups: inPage.groups }) : null;
   const fromJson = rec.ruleData ? cookieGroupsFromDomainData(rec.ruleData.DomainData ?? rec.ruleData) : null;
   const best = fromPage && Object.keys(fromPage.cookieGroups).length ? fromPage : fromJson;
-  if (best) { obs.cookieGroups = best.cookieGroups; obs.groupNames = { ...fromJson?.groupNames, ...best.groupNames }; }
+  if (best) {
+    obs.cookieGroups = best.cookieGroups; obs.groupNames = { ...fromJson?.groupNames, ...best.groupNames };
+    const desc = { ...fromJson?.cookieDescriptions, ...best.cookieDescriptions };
+    if (Object.keys(desc).length) obs.cookieDescriptions = desc;
+  }
   // Banner behaviour: consent model, and whether browsing, scrolling, clicking or closing counts as accepting.
   const dd = rec.ruleData?.DomainData ?? rec.ruleData;
   const model = inPage.consentModel ?? dd?.ConsentModel?.Name ?? (typeof dd?.ConsentModel === "string" ? dd.ConsentModel : undefined);
