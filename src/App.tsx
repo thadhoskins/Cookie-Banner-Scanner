@@ -34,6 +34,8 @@ interface Run { id: string; passId: string; jurisdiction: string; startedAt: str
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(url, init);
   const body = await r.json().catch(() => ({}));
+  // The page is reloaded from disk after a git pull, but the server keeps running the old code until restarted.
+  if (r.status === 404 && body.error === "Unknown API route") throw new Error("The server is running older code than this page. Restart it: press Ctrl+C in the server window, then run npm run dev again (or npm run build, then npm start).");
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
   return body as T;
 }

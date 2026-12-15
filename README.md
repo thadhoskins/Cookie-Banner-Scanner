@@ -265,6 +265,13 @@ that the default. The Privacy team decides which is used for reporting.
 When the rules change, stored scans are re-scored when the server starts (no rescanning).
 To do it yourself: `npm run rescore`. It prints which statuses changed.
 
+## After pulling changes
+
+Restart the server after every `git pull`: press Ctrl+C in its window, then run `npm run dev`
+again (with `npm start`, run `npm run build` first). The page picks up new code by itself,
+but the server keeps running the old code until it restarts. A new tab then fails with a
+message that says so. Run `npm install` too if `package.json` changed.
+
 ## Tests
 
 ```bash
