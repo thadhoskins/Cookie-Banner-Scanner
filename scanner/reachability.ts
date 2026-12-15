@@ -6,12 +6,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { SETTINGS } from "./config";
 import type { ImportMode, ImportReport } from "./sites";
-import type { Site, SiteScan } from "./types";
+import type { RedirectHop, Site, SiteScan } from "./types";
 
 export type ReachGroup = "list" | "dead" | "offline" | "blocked" | "other";
 export type ReachTag =
   | "empty-url" | "invalid-url"
-  | "dns" | "not-found" | "parked" | "no-site"
+  | "dns" | "not-found" | "parked" | "no-site" | "broken-redirect"
   | "connection" | "timeout" | "tls" | "server-error"
   | "bot-blocked" | "sign-in"
   | "redirects-away" | "scan-error" | "some-locations" | "inventory-check";
@@ -30,6 +30,7 @@ export const REACH_TAGS: Record<ReachTag, { label: string; group: ReachGroup; he
   dns: { label: "Name doesn't resolve", group: "dead", help: "DNS has no address for the host." },
   "not-found": { label: "Start page 404/410", group: "dead", help: "The start page says it doesn't exist." },
   parked: { label: "Parked domain", group: "dead", help: "The domain shows a parking or for-sale page." },
+  "broken-redirect": { label: "Redirect to a broken page", group: "dead", help: "The start URL redirects, and the page it ends at fails (for example 404, no DNS or a server error). Fix the redirect or the page it points to." },
   "no-site": { label: "No site on host", group: "dead", help: "The hosting platform (for example GitHub Pages, Netlify, Azure, S3) says there is no site here." },
   connection: { label: "Connection failed", group: "offline", help: "The connection was refused, reset or couldn't be made." },
   timeout: { label: "Timed out", group: "offline", help: "The site didn't answer in time." },
@@ -68,6 +69,21 @@ export interface LocationResult {
   finalUrl?: string;
   finishedAt: string;
   runId: string;
+  /** Start page redirect chain, first URL to last, when it redirected. */
+  redirects?: RedirectHop[];
+}
+
+const hostOf = (u: string) => { try { return new URL(u).host.toLowerCase(); } catch { return ""; } };
+/** Same site for redirect purposes: identical host, or only a leading "www." apart (apex ↔ www). */
+export const sameSiteHost = (a: string, b: string) => a.replace(/^www\./, "") === b.replace(/^www\./, "");
+
+/** "a.example.com → (301) → b.example.com/x → 404" */
+export function describeChain(hops: RedirectHop[]): string {
+  return hops.map((h, i) => {
+    const end = i === hops.length - 1;
+    const what = h.error ? h.error.replace(/^net::/, "") : h.status ? String(h.status) : "";
+    return `${h.url}${what ? (end ? ` → ${what}` : ` (${what}${h.via === "script" ? ", script" : ""})`) : h.via === "script" ? " (script)" : ""}`;
+  }).join(" → ");
 }
 
 /** Whether one scan reached the site, and if not, why. */
@@ -93,14 +109,30 @@ export function classifyScan(scan: SiteScan): LocationResult {
     t.forEach((x) => tags.add(x));
     if (!t.length) tags.add("scan-error");
   }
-  const redirect = scan.findings.find((f) => f.checkId === "REDIRECTS_OFF_SITE");
-  if (redirect) {
-    tags.add("redirects-away");
-    reasons.push(redirect.message);
-    if (typeof redirect.evidence?.finalUrl === "string") base.finalUrl = redirect.evidence.finalUrl;
+  const hops = scan.live.redirects;
+  const startHost = hostOf(scan.siteUrl) || hostOf(hops?.[0]?.url ?? "");
+  if (hops?.length) {
+    const end = hops[hops.length - 1];
+    base.finalUrl = end.url;
+    // The redirect itself is fine when it stays on the site (or its www twin) and the end page works.
+    const broken = !scan.live.live || !!end.error || blocked?.kind === "error";
+    if (broken) tags.add("broken-redirect");
+    if (!sameSiteHost(hostOf(end.url), startHost)) {
+      tags.add("redirects-away");
+      if (!broken) reasons.push(`Start page redirects to ${end.url}.`);
+    }
+  } else {
+    // Scans from before redirect chains were recorded.
+    const redirect = scan.findings.find((f) => f.checkId === "REDIRECTS_OFF_SITE");
+    const to = typeof redirect?.evidence?.finalUrl === "string" ? redirect.evidence.finalUrl : "";
+    if (redirect && !sameSiteHost(hostOf(to), startHost)) {
+      tags.add("redirects-away");
+      reasons.push(redirect.message);
+      base.finalUrl = to || base.finalUrl;
+    }
   }
   if (!scan.live.live && tags.size === 0) tags.add("scan-error");
-  return { ...base, reachable: tags.size === 0, tags: [...tags], reason: reasons.join("; ") || undefined };
+  return { ...base, redirects: hops, reachable: tags.size === 0, tags: [...tags], reason: reasons.join("; ") || undefined };
 }
 
 // ---------------------------------------------------------------- list problems (from imports)
@@ -133,7 +165,8 @@ export function problemsFromReport(report: ImportReport, importedAt = new Date()
   for (const r of report.emptyRows) out.push({ kind: "empty-url", row: r.row, name: r.name, organization: r.organization, owners: r.owners, importedAt });
   for (const r of report.invalid) out.push({ kind: "invalid-url", row: r.row, value: r.value, name: r.name, organization: r.organization, importedAt });
   for (const r of report.excludedRows) {
-    if (r.probe === "not-live" || r.probe === "error") out.push({ kind: "inventory-dead", row: r.row, url: r.url, organization: r.organization, probe: r.probe, reason: r.reason, importedAt });
+    const brokenRedirect = r.probe === "redirect" && /, which returns (404|410|5\d\d)\b/.test(r.reason ?? "");
+    if (r.probe === "not-live" || r.probe === "error" || brokenRedirect) out.push({ kind: "inventory-dead", row: r.row, url: r.url, organization: r.organization, probe: r.probe, reason: r.reason, importedAt });
   }
   return out;
 }
@@ -202,7 +235,8 @@ export function buildUnreachable(sites: Site[], latest: SiteScan[], problems: Li
   for (const p of problems) {
     if (p.url && listed.has(p.url)) continue; // now in the list: its scans tell the story
     const tags: ReachTag[] = p.kind === "empty-url" ? ["empty-url"] : p.kind === "invalid-url" ? ["invalid-url"]
-      : ordered([...tagsForReason(p.reason), "inventory-check"]);
+      : ordered([...tagsForReason(p.reason), "inventory-check",
+        ...(p.probe === "redirect" ? ["redirects-away", "broken-redirect"] as ReachTag[] : / after redirect to /.test(p.reason ?? "") ? ["broken-redirect"] as ReachTag[] : [])]);
     const url = p.url ?? "";
     let host = "";
     try { host = url ? new URL(url).host : ""; } catch { /* keep empty */ }

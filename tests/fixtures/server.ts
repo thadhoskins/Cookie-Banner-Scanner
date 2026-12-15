@@ -197,6 +197,16 @@ export async function startFixtures(): Promise<Fixture> {
         if (path === "/privacy") return html(page("Page not found", "<h1>Oops! Page not found</h1>"));
         if (path === "/info") return html(page("Welcome to H", "<h1>Welcome</h1>"));
         return html(wallBanner());
+      case "site-i.test": // Redirects to a product page on another host, which is gone (404)
+        return send(301, "text/html", "", { location: u("product-i.test", "/en/products-and-solutions/product-i") });
+      case "product-i.test":
+        return send(404, "text/html", page("Page not found", "<h1>Page not found</h1>"));
+      case "site-k.test": // Redirects to a host that no longer resolves
+        return send(302, "text/html", "", { location: "http://retired-k.invalid/" });
+      case "site-l.test": // Two redirects on the same host, then a working page
+        if (path === "/") return send(301, "text/html", "", { location: u("site-l.test", "/en/") });
+        if (path === "/en/") return send(302, "text/html", "", { location: u("site-l.test", "/en/home") });
+        return html(page("Site L", `${nav()}<h1>L ${path}</h1>${footer()}`));
       case "site-e.test": // Bot challenge
         return send(403, "text/html", page("Just a moment...", "<p>Checking your browser before accessing the site.</p>"), { "cf-mitigated": "challenge" });
       case "site-f.test": // Platform not-found page

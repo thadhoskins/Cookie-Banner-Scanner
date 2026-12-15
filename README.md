@@ -227,13 +227,22 @@ The **Unreachable** tab lists sites the scanner couldn't reach in any location, 
 site's latest scan, plus rows of the imported list that have no usable URL. Each entry has
 one or more tags, grouped as:
 
-- **Dead:** name doesn't resolve, start page 404/410, parked domain, no site on the host.
+- **Dead:** name doesn't resolve, start page 404/410, parked domain, no site on the host,
+  redirect to a broken page.
 - **Offline:** connection failed, timed out, certificate/TLS problem, server error (5xx).
 - **Blocked:** bot protection (challenge, CAPTCHA, 403, 429), sign-in required.
 - **List problem:** empty URL, invalid URL (kept from the last imports).
 - **Other:** redirects to another site, scanner error, *Some locations only* (reachable from
   another location, which may mean geo-blocking), *Inventory check* (found dead by
   `npm run inventory -- --probe`, so the importer left it out of the list).
+
+**Redirects.** Every scan records the start page's redirect chain: each URL and the status it
+answered (301, 302 and so on), down to the page it ended at. A start URL that redirects to a
+page that fails gets both tags, for example *Redirects to another site* and *Start page
+404/410* plus *Redirect to a broken page*, and the row shows the whole chain. A redirect that
+stays on the same host, or only adds or drops `www.`, isn't counted as redirecting away. The
+site page shows the chain too. The inventory check reports the same case as "redirects to …,
+which returns 404" and no longer adds the broken target as a site to scan.
 
 Search by URL, name, organization, owner or reason. Filter by group (the cards at the
 top), tags (any or all of the ones picked), organization, the location that failed, and

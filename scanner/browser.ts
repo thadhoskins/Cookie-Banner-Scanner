@@ -1,4 +1,5 @@
-import { chromium, type Browser, type BrowserContext, type Page, type Response } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page, type Request, type Response } from "playwright";
+import type { RedirectHop } from "./types";
 import { CHROME_MAJOR_FALLBACK, SETTINGS } from "./config";
 import type { Jurisdiction, Site } from "./types";
 
@@ -78,10 +79,37 @@ export async function settle(page: Page, ms: number) {
 }
 
 /** Load a page; never throws. */
-export async function goto(page: Page, url: string): Promise<{ res: Response | null; err?: unknown }> {
+export async function goto(page: Page, url: string): Promise<{ res: Response | null; err?: unknown; redirects?: RedirectHop[] }> {
+  // Watch main-frame navigations so a chain that ends in a failure (no response) is still seen.
+  let lastNav: Request | undefined;
+  const onReq = (r: Request) => { if (r.isNavigationRequest() && r.frame() === page.mainFrame()) lastNav = r; };
+  page.on("request", onReq);
+  let res: Response | null = null;
+  let err: unknown;
   try {
-    const res = await page.goto(url, { waitUntil: "domcontentloaded" });
+    res = await page.goto(url, { waitUntil: "domcontentloaded" });
     await page.waitForLoadState("load", { timeout: 15_000 }).catch(() => undefined);
-    return { res };
-  } catch (err) { return { res: null, err }; }
+  } catch (e) { err = e; }
+  page.off("request", onReq);
+  const redirects = await redirectChain(res?.request() ?? lastNav, page, !!err).catch(() => undefined);
+  return { res, err, redirects };
+}
+
+/** The HTTP redirect chain ending at `last`, plus a script/meta-refresh hop if the page moved on afterwards. Undefined when nothing redirected. */
+async function redirectChain(last: Request | undefined, page: Page, failed: boolean): Promise<RedirectHop[] | undefined> {
+  if (!last) return undefined;
+  const reqs: Request[] = [last];
+  for (let r = last.redirectedFrom(); r; r = r.redirectedFrom()) reqs.unshift(r);
+  const hops: RedirectHop[] = [];
+  for (const r of reqs) {
+    const resp = await r.response().catch(() => null);
+    const hop: RedirectHop = { url: r.url(), status: resp?.status(), via: "http" };
+    const failure = r.failure()?.errorText;
+    if (failure && !resp) hop.error = failure;
+    hops.push(hop);
+  }
+  if (failed && !hops[hops.length - 1].error && !hops[hops.length - 1].status) hops[hops.length - 1].error = "failed to load";
+  const now = page.url();
+  if (!failed && now && now !== "about:blank" && now !== hops[hops.length - 1].url) hops.push({ url: now, via: "script" });
+  return hops.length > 1 ? hops : undefined;
 }

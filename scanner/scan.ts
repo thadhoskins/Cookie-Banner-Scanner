@@ -67,8 +67,14 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
     const home = pages?.[0] ?? site.url;
     rec.currentPage = home;
     opts.onStep?.(`${sid}: loading start page`);
-    const { res, err } = await goto(page, home);
+    const { res, err, redirects } = await goto(page, home);
     verdict = err ? classifyNavError(err) : await inspectPage(page, res);
+    if (sid === "S0" && redirects) {
+      result.redirects = redirects;
+      // Say where a dead start page actually failed: "HTTP 404 on start page (after redirect to …)".
+      const end = redirects[redirects.length - 1].url;
+      if (!verdict.live && end !== home) verdict.notLiveReason = `${verdict.notLiveReason} (after redirect to ${end})`;
+    }
     result.pages.push(home);
     if (!verdict.live || verdict.blocked) {
       if (verdict.blocked) result.blocked = verdict.blocked;
@@ -215,7 +221,7 @@ export async function scanSite(site: Site, pass: PassDef, opts: ScanOptions): Pr
   try {
     const cached = opts.freshCrawl ? null : cachedPages(site, maxPages);
     const s0 = await runScenario(site, j, pass, "S0", cached, { ...opts, maxPages });
-    scan.live = { live: s0.verdict.live, reason: s0.verdict.notLiveReason, finalUrl: s0.verdict.finalUrl, status: s0.verdict.status };
+    scan.live = { live: s0.verdict.live, reason: s0.verdict.notLiveReason, finalUrl: s0.verdict.finalUrl ?? s0.result.redirects?.at(-1)?.url, status: s0.verdict.status, redirects: s0.result.redirects };
     scan.scenarios.push(s0.result);
     scan.cmpVendor = s0.result.cmp.vendor;
     if (s0.verdict.live && !s0.verdict.blocked) {

@@ -91,3 +91,33 @@ test("an inventory-dead host drops off once it is in the list (its scans tell th
   const p = [{ kind: "inventory-dead" as const, row: 2, url: "https://gone.example.com/", reason: "name does not resolve", importedAt: "2026-12-01T00:00:00Z" }];
   assert.equal(R.buildUnreachable([site("gone.example.com")], [], p).rows.length, 0);
 });
+
+test("inventory check: a redirect to a page that returns 404 is reported with both", async () => {
+  const inv = await import("../scanner/inventory");
+  const routes: Record<string, { status: number; location?: string }> = {
+    "https://access.example.com/": { status: 301, location: "https://products.example.com/en/access" },
+    "https://products.example.com/en/access": { status: 404 },
+  };
+  const fakeFetch = async (url: string) => {
+    const r = routes[url] ?? { status: 200 };
+    return { status: r.status, headers: { get: (n: string) => (n === "location" ? r.location ?? null : n === "content-type" ? "text/html" : null) } };
+  };
+  const cands = [
+    { host: "access.example.com", organization: "Org", source: "dns" as const, include: true, reason: "DNS CNAME record", trimbleOwned: true },
+    { host: "products.example.com", organization: "Org", source: "dns" as const, include: true, reason: "DNS CNAME record", trimbleOwned: true },
+  ];
+  const out = await inv.probeCandidates(cands as any, { fetch: fakeFetch as any });
+  const a = out.find((c) => c.host === "access.example.com")!;
+  assert.equal(a.include, false);
+  assert.equal(a.reason, "redirects to https://products.example.com/en/access, which returns 404");
+  assert.equal(out.length, 2, "the broken target isn't added as a site to scan");
+  importSites(inv.toSiteListCsv(out), { mode: "replace", dryRun: false });
+  const row = R.buildUnreachable([], [], R.loadListProblems()).rows.find((r) => r.host === "access.example.com")!;
+  assert.deepEqual(row.tags, ["not-found", "broken-redirect", "redirects-away", "inventory-check"]);
+});
+
+test("apex ↔ www redirects aren't 'redirects away'", () => {
+  const a = site("example.org");
+  const s = scan(a.id, "EU", { siteUrl: a.url, live: { live: true, redirects: [{ url: a.url, status: 301 }, { url: "https://www.example.org/", status: 200 }] } });
+  assert.equal(R.classifyScan(s).reachable, true);
+});

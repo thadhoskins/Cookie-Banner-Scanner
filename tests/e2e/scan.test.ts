@@ -23,7 +23,7 @@ const { closeBrowser } = await import("../../scanner/browser");
 const { pass } = await import("../../scanner/config");
 const { loadLatest } = await import("../../scanner/store");
 
-const csv = ["url,business_unit", ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f", "site-g", "site-h"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
+const csv = ["url,business_unit", ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f", "site-g", "site-h", "site-i", "site-k", "site-l"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
 const { sites } = parseSitesCsv(csv);
 const site = (h: string) => sites.find((s) => s.host.startsWith(h))!;
 const ids = (scan: { findings: { checkId: string; subject: string }[] }) => scan.findings.map((f) => `${f.checkId}:${f.subject}`);
@@ -179,6 +179,27 @@ test("blocked and not-live sites", async () => {
   const nx = await scanSite(site("does-not-exist"), pass("eu"), { runId: "t-eu" });
   assert.equal(nx.status, "not-live");
   assert.match(nx.live.reason!, /ERR_NAME_NOT_RESOLVED/);
+});
+
+test("redirects: the chain is recorded, and a redirect to a dead page shows both", async () => {
+  const { classifyScan } = await import("../../scanner/reachability");
+  const i = await scanSite(site("site-i"), pass("eu"), { runId: "t-eu" });
+  assert.equal(i.status, "not-live");
+  assert.deepEqual(i.live.redirects?.map((h) => [new URL(h.url).hostname, h.status]), [["site-i.test", 301], ["product-i.test", 404]]);
+  assert.match(i.live.reason!, /HTTP 404 on start page \(after redirect to http:\/\/product-i\.test:\d+\/en\/products-and-solutions\/product-i\)/);
+  assert.deepEqual(classifyScan(i).tags.sort(), ["broken-redirect", "not-found", "redirects-away"]);
+
+  const k = await scanSite(site("site-k"), pass("eu"), { runId: "t-eu" });
+  assert.equal(k.status, "not-live");
+  assert.equal(k.live.redirects?.length, 2, JSON.stringify(k.live));
+  assert.equal(k.live.redirects![0].status, 302);
+  assert.match(k.live.redirects![1].error!, /ERR_NAME_NOT_RESOLVED/);
+  assert.deepEqual(classifyScan(k).tags.sort(), ["broken-redirect", "dns", "redirects-away"]);
+
+  const l = await scanSite(site("site-l"), pass("eu"), { runId: "t-eu" });
+  assert.notEqual(l.status, "not-live");
+  assert.deepEqual(l.live.redirects?.map((h) => [new URL(h.url).pathname, h.status]), [["/", 301], ["/en/", 302], ["/en/home", 200]]);
+  assert.equal(classifyScan(l).reachable, true, "a same-host redirect to a working page is fine");
 });
 
 test("a pass pauses when the location is wrong, then resumes", async () => {

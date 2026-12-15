@@ -147,8 +147,21 @@ export interface OneTrustObservation {
   consentFlags?: string[];
 }
 
+/** One step of the start page's redirect chain: the first entry is the URL asked for, the last is where it ended. */
+export interface RedirectHop {
+  url: string;
+  /** HTTP status this URL answered with (3xx for a redirect step). */
+  status?: number;
+  /** Set when this URL failed to load, e.g. net::ERR_NAME_NOT_RESOLVED. */
+  error?: string;
+  /** "script": reached by a page script or meta refresh, not an HTTP redirect. */
+  via?: "http" | "script";
+}
+
 export interface ScenarioResult {
   scenario: ScenarioId;
+  /** Start page redirect chain (S0 only, and only when it redirected). */
+  redirects?: RedirectHop[];
   geoMethod: GeoMethod;
   pages: string[];
   pageErrors: { url: string; error: string }[];
@@ -252,7 +265,7 @@ export interface SiteScan {
   passId: string;
   geoMethod: GeoMethod;
   egress?: EgressInfo;
-  live: { live: boolean; reason?: string; finalUrl?: string; status?: number };
+  live: { live: boolean; reason?: string; finalUrl?: string; status?: number; redirects?: RedirectHop[] };
   scenarios: ScenarioResult[];
   overrideCheck?: { ruleId?: string; ruleName?: string; ruleType?: string };
   design?: DesignProbe;

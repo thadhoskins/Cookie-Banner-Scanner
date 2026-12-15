@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, Download, ExternalLink, Eye, Globe, HelpCircle,
   Play, RefreshCw, Square, Upload, XCircle,
@@ -21,12 +21,33 @@ interface Finding { checkId: string; severity: Severity; subject: string; scenar
 interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; kbMatch?: string; kbHint?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
 interface Req { url: string; host: string; party: string; tracker?: { vendor: string; category: string }; loader?: boolean; afterAction?: boolean; consentMode?: { gcs?: string }; page: string }
 interface Scenario { scenario: string; pages: string[]; pageErrors: { url: string; error: string }[]; cookies: Cookie[]; requests: Req[]; cmp: any; links: { dnss: string[]; privacy: string[]; withdraw?: string[] }; linkChecks?: LinkCheck[]; screenshots: string[]; blocked?: { kind: string; detail: string }; durationMs: number }
+interface Hop { url: string; status?: number; error?: string; via?: "http" | "script" }
+/** A start page redirect chain: each URL with the status it answered, the last one red when it failed. */
+function RedirectChain({ hops, className = "" }: { hops: Hop[]; className?: string }) {
+  return (
+    <ol className={`space-y-0.5 ${className}`} aria-label="Redirect chain">
+      {hops.map((h, i) => {
+        const end = i === hops.length - 1;
+        const bad = !!h.error || (h.status ?? 0) >= 400;
+        return (
+          <li key={i} className="flex items-baseline gap-1.5">
+            <span className="w-4 shrink-0 text-right text-zinc-400">{i === 0 ? "" : "→"}</span>
+            <span className="break-all font-mono">{h.url}</span>
+            <span className={`shrink-0 whitespace-nowrap ${bad ? "font-medium text-[#a12324]" : "text-zinc-500"}`}>
+              {h.error ? h.error.replace(/^net::/, "") : h.status ?? ""}{h.via === "script" ? (h.status || h.error ? ", " : "") + "script redirect" : ""}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
 interface LinkCheck { kind: string; text: string; href: string; ok: boolean; status?: number; finalUrl?: string; title?: string; problem?: string; unexpectedTarget?: boolean; blocked?: boolean }
 interface ControlLook { text: string; width: number; height: number; fontSize: number; fontWeight: number; filled: boolean; bordered: boolean; contrast: number }
 interface DesignProbe { accept?: ControlLook; reject?: ControlLook; settings?: ControlLook; blocksPage?: boolean; scrollLocked?: boolean; impliedWording?: string;
   navigation?: { toPage: string; bannerGone: boolean; trackers: string[]; cookies: string[] }; closeTest?: { method: string; trackers: string[]; cookies: string[]; bannerGone: boolean };
   toggles?: { via: string; items: { label: string; checked: boolean; disabled: boolean }[] }; screenshots: string[]; errors: string[] }
-interface SiteScan { design?: DesignProbe; runId: string; siteId: string; siteUrl: string; jurisdiction: string; passId: string; geoMethod: string; egress?: any; live: { live: boolean; reason?: string; finalUrl?: string; status?: number }; scenarios: Scenario[]; findings: Finding[]; status: Status; statusConfirmed?: Status; cmpVendor: string; startedAt: string; finishedAt: string; error?: string; overrideCheck?: { ruleId?: string }; ruleSetVersion: string }
+interface SiteScan { design?: DesignProbe; runId: string; siteId: string; siteUrl: string; jurisdiction: string; passId: string; geoMethod: string; egress?: any; live: { live: boolean; reason?: string; finalUrl?: string; status?: number; redirects?: Hop[] }; scenarios: Scenario[]; findings: Finding[]; status: Status; statusConfirmed?: Status; cmpVendor: string; startedAt: string; finishedAt: string; error?: string; overrideCheck?: { ruleId?: string }; ruleSetVersion: string }
 interface Run { id: string; passId: string; jurisdiction: string; startedAt: string; finishedAt?: string; state: string; pauseReason?: string; siteIds: string[]; completed: string[]; failed: string[]; progress: { siteId: string; step: string }[]; log?: string[]; logTail?: string[]; egress?: any }
 
 // ------------------------------------------------------------------ helpers
@@ -542,6 +563,7 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
         <div>CMP: {scan.cmpVendor}{ot?.ruleName ? ` · OneTrust rule “${ot.ruleName}”${ot.ruleType ? ` (${ot.ruleType})` : ""}` : ""}</div>
         <div>Pages: {scan.scenarios[0]?.pages.length ?? 0} · Rules {scan.ruleSetVersion}</div>
         {!scan.live.live && <div className="text-zinc-800">Not live: {scan.live.reason}</div>}
+        {scan.live.redirects && <div className="md:col-span-3"><span>Start page redirects:</span><RedirectChain hops={scan.live.redirects} className="mt-0.5" /></div>}
         {scan.error && <div className="text-[#a12324]">Error: {scan.error}</div>}
       </div>
       <div className="mb-3 flex gap-1 border-b border-zinc-200">
@@ -795,7 +817,7 @@ function RunsView({ meta }: { meta: Meta }) {
 // ------------------------------------------------------------------ unreachable sites
 
 type ReachGroup = "list" | "dead" | "offline" | "blocked" | "other";
-interface ReachLocation { jurisdiction: string; reachable: boolean; tags: string[]; reason?: string; status?: number; finalUrl?: string; finishedAt: string; runId: string }
+interface ReachLocation { redirects?: Hop[]; jurisdiction: string; reachable: boolean; tags: string[]; reason?: string; status?: number; finalUrl?: string; finishedAt: string; runId: string }
 interface ReachRow { key: string; source: "scan" | "list" | "inventory"; siteId?: string; url: string; host: string; name: string; organization: string; owners: string[]; tags: string[]; groups: ReachGroup[]; reason: string; locations: ReachLocation[]; lastChecked?: string; row?: number }
 interface ReachReport { rows: ReachRow[]; notScanned: number; listSize: number; tags: Record<string, { label: string; group: ReachGroup; help: string }>; groups: Record<ReachGroup, { label: string; help: string }> }
 const GROUP_CLS: Record<ReachGroup, string> = {
@@ -905,27 +927,51 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((r) => (
-                  <tr key={r.key} className={`border-b border-zinc-100 align-top ${r.siteId ? "cursor-pointer hover:bg-zinc-50" : ""}`} onClick={() => r.siteId && go(`site/${r.siteId}`)}>
-                    <td className="min-w-[16rem] px-3 py-2">
-                      <div className="font-medium">{r.name}</div>
-                      {r.url ? <div className="whitespace-nowrap font-mono text-xs text-zinc-500">{r.url}</div> : <div className="text-xs text-zinc-400">no URL</div>}
-                      <div className="text-[11px] text-zinc-400">{SOURCE_LABEL[r.source]}{r.row ? ` · row ${r.row}` : ""}</div>
-                    </td>
-                    <td className="px-3 py-2 text-zinc-600">{r.organization || "—"}{r.owners.length > 0 && <div className="text-xs text-zinc-500">{r.owners.join(", ")}</div>}</td>
-                    <td className="px-3 py-2"><div className="flex max-w-xs flex-wrap gap-1">{r.tags.map((t) => <TagChip key={t} tag={t} info={T[t]} on={tags.includes(t)} onClick={() => toggle(t)} />)}</div></td>
-                    <td className="px-3 py-2 text-xs">
-                      {r.locations.length === 0 ? <span className="text-zinc-400">not scanned</span> : r.locations.map((l) => (
-                        <div key={l.jurisdiction} className="whitespace-nowrap" title={l.reason}>
-                          <span className="inline-block w-12 font-medium">{l.jurisdiction}</span>
-                          {l.reachable ? <span className="text-[#006c10]">reachable</span> : <span className="text-[#a12324]">{l.tags.map((t) => T[t]?.label ?? t).join(" + ")}</span>}
-                        </div>
-                      ))}
-                    </td>
-                    <td className="px-3 py-2 text-xs text-zinc-600 max-w-sm">{r.reason}{r.locations.find((l) => l.finalUrl && l.finalUrl !== r.url && l.tags.includes("redirects-away")) && <div className="text-zinc-500">→ {r.locations.find((l) => l.tags.includes("redirects-away"))!.finalUrl}</div>}</td>
-                    <td className="px-3 py-2 text-xs text-zinc-500 whitespace-nowrap">{r.source === "scan" ? fmtDate(r.lastChecked) : <>imported<br />{fmtDate(r.lastChecked)}</>}</td>
-                  </tr>
-                ))}
+                {filtered.map((r) => {
+                  // Each distinct redirect chain once, labelled with the locations that saw it.
+                  const chains = new Map<string, { hops: Hop[]; where: string[] }>();
+                  for (const l of r.locations) if (!l.reachable && l.redirects?.length) {
+                    const k = JSON.stringify(l.redirects.map((h) => [h.url, h.status, h.error]));
+                    const c = chains.get(k) ?? { hops: l.redirects, where: [] }; c.where.push(l.jurisdiction); chains.set(k, c);
+                  }
+                  const open = () => r.siteId && go(`site/${r.siteId}`);
+                  const rowCls = r.siteId ? "cursor-pointer hover:bg-zinc-50" : "";
+                  return (
+                    <Fragment key={r.key}>
+                      <tr className={`align-top ${chains.size ? "" : "border-b border-zinc-100"} ${rowCls}`} onClick={open}>
+                        <td className="min-w-[16rem] px-3 py-2">
+                          <div className="font-medium">{r.name}</div>
+                          {r.url ? <div className="whitespace-nowrap font-mono text-xs text-zinc-500">{r.url}</div> : <div className="text-xs text-zinc-400">no URL</div>}
+                          <div className="text-[11px] text-zinc-400">{SOURCE_LABEL[r.source]}{r.row ? ` · row ${r.row}` : ""}</div>
+                        </td>
+                        <td className="px-3 py-2 text-zinc-600">{r.organization || "—"}{r.owners.length > 0 && <div className="text-xs text-zinc-500">{r.owners.join(", ")}</div>}</td>
+                        <td className="px-3 py-2"><div className="flex max-w-xs flex-wrap gap-1">{r.tags.map((t) => <TagChip key={t} tag={t} info={T[t]} on={tags.includes(t)} onClick={() => toggle(t)} />)}</div></td>
+                        <td className="px-3 py-2 text-xs">
+                          {r.locations.length === 0 ? <span className="text-zinc-400">not scanned</span> : r.locations.map((l) => (
+                            <div key={l.jurisdiction} className="flex max-w-xs gap-2" title={l.reason}>
+                              <span className="w-12 shrink-0 font-medium">{l.jurisdiction}</span>
+                              {l.reachable ? <span className="text-[#006c10]">reachable</span> : <span className="text-[#a12324]">{l.tags.map((t) => T[t]?.label ?? t).join(", ")}</span>}
+                            </div>
+                          ))}
+                        </td>
+                        <td className="max-w-sm break-words px-3 py-2 text-xs text-zinc-600">{r.reason}</td>
+                        <td className="px-3 py-2 text-xs text-zinc-500 whitespace-nowrap">{r.source === "scan" ? fmtDate(r.lastChecked) : <>imported<br />{fmtDate(r.lastChecked)}</>}</td>
+                      </tr>
+                      {chains.size > 0 && (
+                        <tr className={`border-b border-zinc-100 ${rowCls}`} onClick={open}>
+                          <td colSpan={6} className="px-3 pb-2.5 pt-0">
+                            {[...chains.values()].map((c, i) => (
+                              <div key={i} className="rounded bg-zinc-50 px-2 py-1.5 text-xs text-zinc-700">
+                                <div className="mb-0.5 text-[11px] text-zinc-500">Redirect chain{r.locations.length > 1 ? ` (${c.where.join(", ")})` : ""}</div>
+                                <RedirectChain hops={c.hops} />
+                              </div>
+                            ))}
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
                 {filtered.length === 0 && <tr><td colSpan={6} className="px-3 py-4 text-sm text-zinc-500">Nothing matches these filters.</td></tr>}
               </tbody>
             </table>

@@ -169,15 +169,19 @@ export async function probeHost(host: string, opts: { fetch?: FetchLike; timeout
   if (SETTINGS.markerHeader) headers[SETTINGS.markerHeaderName] = "1";
   const attempt = async (start: string): Promise<ProbeResult> => {
     let url = start;
+    const after = () => (url !== start ? ` after redirect to ${url}` : "");
     for (let hop = 0; hop <= 6; hop++) {
       const res = await doFetch(url, { method: "GET", redirect: "manual", headers, signal: AbortSignal.timeout(timeoutMs) });
       const loc = res.headers.get("location");
       if (res.status >= 300 && res.status < 400 && loc) { url = new URL(loc, url).toString(); continue; }
       const finalHost = new URL(url).host.toLowerCase();
       const type = res.headers.get("content-type") || "";
-      if (finalHost !== host) return { state: "redirect", status: res.status, finalUrl: url, detail: `redirects to ${finalHost}` };
-      if (res.status >= 500) return { state: "error", status: res.status, finalUrl: url, detail: `server error ${res.status}` };
-      if (res.status === 404 || res.status === 410) return { state: "not-live", status: res.status, finalUrl: url, detail: `home page returns ${res.status}` };
+      if (finalHost !== host) {
+        const broken = res.status === 404 || res.status === 410 || res.status >= 500;
+        return { state: "redirect", status: res.status, finalUrl: url, detail: broken ? `redirects to ${url}, which returns ${res.status}` : `redirects to ${finalHost}` };
+      }
+      if (res.status >= 500) return { state: "error", status: res.status, finalUrl: url, detail: `server error ${res.status}${after()}` };
+      if (res.status === 404 || res.status === 410) return { state: "not-live", status: res.status, finalUrl: url, detail: `home page returns ${res.status}${after()}` };
       if (type && !/html/i.test(type)) return { state: "not-html", status: res.status, finalUrl: url, detail: `not a web page (${type.split(";")[0]})` };
       return { state: "live", status: res.status, finalUrl: url, detail: res.status >= 400 ? `answers ${res.status} (may need sign-in)` : `answers ${res.status}` };
     }
@@ -229,7 +233,11 @@ export function applyProbeResults(cands: Candidate[]): Candidate[] {
     const p = c.probe;
     if (!p || !c.include) continue;
     if (p.state === "live") { c.reason = `${c.reason}; ${p.detail}`; continue; }
-    if (p.state === "redirect" && p.finalUrl) {
+    if (p.state === "redirect" && p.finalUrl && /, which returns \d+$/.test(p.detail)) {
+      // Redirects to a page that fails: not scanned, and the target isn't added as a site.
+      c.include = false;
+      c.reason = p.detail;
+    } else if (p.state === "redirect" && p.finalUrl) {
       const target = new URL(p.finalUrl).host.toLowerCase();
       const targetDomain = getDomain(target) || target;
       const owned = knownDomains.has(targetDomain);
