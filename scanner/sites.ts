@@ -17,11 +17,14 @@ const HEADER_MAP: Record<string, keyof RawRow> = {
   acceptselector: "acceptSelector",
   trimbleowned: "trimbleOwned", owned: "trimbleOwned",
   include: "include", scan: "include",
+  // Written by `npm run inventory -- --probe`; kept so dead hosts show on the Unreachable page.
+  probe: "probe", reason: "reason", finalurl: "finalUrl",
 };
 
 interface RawRow {
   url?: string; name?: string; businessUnit?: string; owners?: string; environment?: string;
   seedPaths?: string; maxPages?: string; rejectSelector?: string; acceptSelector?: string; trimbleOwned?: string; include?: string;
+  probe?: string; reason?: string; finalUrl?: string;
 }
 
 const NON_PROD = /(^|[.-])(dev|develop|stage|staging|stg|uat|preprod|pre-prod|qa|sandbox|e2e|test|int)([.-]|\d|$)|\.netlify\.app$|\.azurewebsites\.net$|\.sandbox\.my\.site\.com$|\.vercel\.app$|\.herokuapp\.com$/i;
@@ -60,7 +63,11 @@ export interface ImportReport {
   skippedEmpty: number;
   /** Rows marked include = no (for example by the inventory command). */
   excluded: number;
-  invalid: { row: number; value: string }[];
+  invalid: { row: number; value: string; name?: string; organization?: string }[];
+  /** Rows with other details filled in but no URL. */
+  emptyRows: { row: number; name?: string; organization?: string; owners?: string }[];
+  /** Rows marked include = no, with the inventory check's result when the file has one. */
+  excludedRows: { row: number; url: string; organization?: string; probe?: string; reason?: string; finalUrl?: string }[];
   duplicates: { url: string; rows: number[] }[];
   removed: { url: string; reason: string }[];
   held: { url: string; reason: string }[];
@@ -91,7 +98,7 @@ const FIELD_COLUMN: Record<SiteField, keyof RawRow> = {
 export function parseSitesCsv(text: string, removed: Set<string> = new Set()): { sites: Site[]; report: ImportReport; given: Map<string, Set<SiteField>> } {
   const records: string[][] = parse(text, { bom: true, relax_column_count: true, skip_empty_lines: true, trim: true });
   const report: ImportReport = {
-    totalRows: 0, imported: 0, skippedEmpty: 0, excluded: 0, invalid: [], duplicates: [], removed: [], held: [],
+    totalRows: 0, imported: 0, skippedEmpty: 0, excluded: 0, invalid: [], emptyRows: [], excludedRows: [], duplicates: [], removed: [], held: [],
     wwwPairs: [], pathScoped: [], sharedHosts: [], nonProduction: [], archivedOrg: [], noOwner: 0, mapping: {},
   };
   const given = new Map<string, Set<SiteField>>();
@@ -116,10 +123,18 @@ export function parseSitesCsv(text: string, removed: Set<string> = new Set()): {
     report.totalRows++;
     const raw: RawRow = {};
     cells.forEach((c, i) => { const k = cols[i]; if (k && c && raw[k] === undefined) raw[k] = c; });
-    if (!raw.url) { report.skippedEmpty++; return; }
-    if (raw.include !== undefined && /^(no|false|0|n)$/i.test(raw.include)) { report.excluded++; return; }
+    if (!raw.url) {
+      report.skippedEmpty++;
+      if (raw.name || raw.businessUnit || raw.owners) report.emptyRows.push({ row: rowNo, name: raw.name, organization: raw.businessUnit, owners: raw.owners });
+      return;
+    }
+    if (raw.include !== undefined && /^(no|false|0|n)$/i.test(raw.include)) {
+      report.excluded++;
+      report.excludedRows.push({ row: rowNo, url: normalizeUrl(raw.url)?.url ?? raw.url, organization: raw.businessUnit, probe: raw.probe, reason: raw.reason, finalUrl: raw.finalUrl });
+      return;
+    }
     const n = normalizeUrl(raw.url);
-    if (!n) { report.invalid.push({ row: rowNo, value: raw.url }); return; }
+    if (!n) { report.invalid.push({ row: rowNo, value: raw.url, name: raw.name, organization: raw.businessUnit }); return; }
     if (removed.has(n.url) || removed.has(n.host)) { report.removed.push({ url: n.url, reason: "on removed list" }); return; }
     const existing = byUrl.get(n.url);
     if (existing) { existing.rows.push(rowNo); return; }

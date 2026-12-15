@@ -9,6 +9,7 @@ import { checkEgress, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
 import { startPass, type PassHandle } from "./scanner/pass";
 import { importSites } from "./scanner/importer";
+import { REACH_GROUPS, REACH_TAGS, buildUnreachable, loadListProblems } from "./scanner/reachability";
 import { TEMPLATE_CSV, loadSites, sitesToCsv } from "./scanner/sites";
 import { evidencePath, listRuns, loadLatest, loadRun, loadScan, siteHistory } from "./scanner/store";
 import type { SiteScan } from "./scanner/types";
@@ -87,6 +88,21 @@ app.get("/api/results", (_req, res) => {
     sites: sites.map((site) => ({ site, results: bySite.get(site.id) || {} })),
     orphans: latest.filter((s) => !known.has(s.siteId)).map((s) => s.siteId),
   });
+});
+
+// Sites that look dead, offline, blocked or otherwise unreachable, plus list rows with no usable URL.
+const unreachable = () => buildUnreachable(loadSites(), loadLatest(), loadListProblems());
+app.get("/api/unreachable", (_req, res) => res.json({ ...unreachable(), tags: REACH_TAGS, groups: REACH_GROUPS }));
+
+app.get("/api/export/unreachable.csv", (_req, res) => {
+  const cell = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  const head = ["url", "name", "organization", "owners", "groups", "tags", "reason", "locations", "last_checked", "source"];
+  const lines = unreachable().rows.map((r) => [r.url, r.name, r.organization, r.owners.join("; "), r.groups.map((g) => REACH_GROUPS[g].label).join("; "),
+    r.tags.map((t) => REACH_TAGS[t].label).join("; "), r.reason, r.locations.map((l) => `${l.jurisdiction}: ${l.reachable ? "reachable" : l.tags.map((t) => REACH_TAGS[t].label).join(" + ")}`).join("; "),
+    r.lastChecked ?? "", r.source].map(cell).join(","));
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="unreachable-${new Date().toISOString().slice(0, 10)}.csv"`);
+  res.send([head.join(","), ...lines].join("\n") + "\n");
 });
 
 function flatFindings() {

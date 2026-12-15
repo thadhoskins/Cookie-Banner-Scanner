@@ -3,6 +3,7 @@
 // which is converted first. Inventory rows are not probed here; run `npm run inventory -- --probe`
 // for that.
 import { fromDns, fromRegistrar, detectInventoryKind, mergeCandidates, toSiteListCsv } from "./inventory";
+import { saveListProblems } from "./reachability";
 import { loadSites, parseSitesCsv, planImport, readRemovedList, saveSites, type ImportMode, type ImportPlan, type ImportReport } from "./sites";
 
 export interface ImportResult {
@@ -25,6 +26,6 @@ export function importSites(text: string, opts: { mode: ImportMode; dryRun: bool
   }
   const { sites, report, given } = parseSitesCsv(csv, readRemovedList());
   const plan = planImport(loadSites(), sites, given, opts.mode);
-  if (!opts.dryRun) saveSites(plan.sites);
+  if (!opts.dryRun) { saveSites(plan.sites); saveListProblems(report, opts.mode); }
   return { saved: !opts.dryRun, plan, report, converted };
 }

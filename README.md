@@ -221,6 +221,26 @@ A summary in the terminal:
 npm run report
 ```
 
+### Unreachable sites
+
+The **Unreachable** tab lists sites the scanner couldn't reach in any location, from each
+site's latest scan, plus rows of the imported list that have no usable URL. Each entry has
+one or more tags, grouped as:
+
+- **Dead:** name doesn't resolve, start page 404/410, parked domain, no site on the host.
+- **Offline:** connection failed, timed out, certificate/TLS problem, server error (5xx).
+- **Blocked:** bot protection (challenge, CAPTCHA, 403, 429), sign-in required.
+- **List problem:** empty URL, invalid URL (kept from the last imports).
+- **Other:** redirects to another site, scanner error, *Some locations only* (reachable from
+  another location, which may mean geo-blocking), *Inventory check* (found dead by
+  `npm run inventory -- --probe`, so the importer left it out of the list).
+
+Search by URL, name, organization, owner or reason. Filter by group (the cards at the
+top), tags (any or all of the ones picked), organization, the location that failed, and
+where the problem was found. Sort by any column. **Export CSV** downloads the whole report
+(not only the filtered rows). Replacing the list clears the kept list problems; adding and updating
+keeps them.
+
 ### How much to trust a finding
 
 Each finding has a confidence level:

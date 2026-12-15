@@ -19,13 +19,15 @@ if (flag("headful")) process.env.HEADFUL = "true";
 
 const { SETTINGS, PASSES, jurisdiction, pass: passDef } = await import("./scanner/config");
 const sitesMod = await import("./scanner/sites");
+const { importSites } = await import("./scanner/importer");
 
 function importFile(file: string, save: boolean) {
   if (!fs.existsSync(file)) { console.error(`File not found: ${file}`); process.exit(1); }
-  const { sites, report } = sitesMod.parseSitesCsv(fs.readFileSync(file, "utf8"), sitesMod.readRemovedList());
-  console.log(sitesMod.formatReport(report));
-  if (save) { sitesMod.saveSites(sites); console.log(`\nSaved ${sites.length} site(s) to ${path.join(SETTINGS.dataDir, "sites", "sites.json")}`); }
-  return sites;
+  const r = importSites(fs.readFileSync(file, "utf8"), { mode: "replace", dryRun: !save });
+  if (r.converted) console.log(`Converted a ${r.converted.kind} inventory export: ${r.converted.included} of ${r.converted.candidates} host(s) kept.`);
+  console.log(sitesMod.formatReport(r.report));
+  if (save) console.log(`\nSaved ${r.plan.sites.length} site(s) to ${path.join(SETTINGS.dataDir, "sites", "sites.json")}`);
+  return r.plan.sites;
 }
 
 function defaultSitesFile(): string | undefined {
@@ -40,7 +42,6 @@ async function main() {
       if (!file) { console.error("Usage: npm run import -- <file.csv> [--merge] [--dry-run]"); process.exit(1); }
       if (!flag("merge")) { importFile(file, !flag("dry-run")); return; }
       if (!fs.existsSync(file)) { console.error(`File not found: ${file}`); process.exit(1); }
-      const { importSites } = await import("./scanner/importer");
       const r = importSites(fs.readFileSync(file, "utf8"), { mode: "merge", dryRun: flag("dry-run") });
       if (r.converted) console.log(`Converted a ${r.converted.kind} inventory export: ${r.converted.included} of ${r.converted.candidates} host(s) kept.`);
       console.log(sitesMod.formatReport(r.report));

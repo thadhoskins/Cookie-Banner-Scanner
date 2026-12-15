@@ -143,7 +143,7 @@ export default function App() {
   const [route, go] = useHashRoute();
   const meta = useLoad<Meta>("/api/meta", [route[0]]);
   const siteList = useLoad<Site[]>("/api/sites", [route[0]]);
-  const nav: [string, string][] = [["overview", "Overview"], ["sites", "Sites"], ["issues", "Issues"], ["runs", "Scans"], ["import", "Site list"]];
+  const nav: [string, string][] = [["overview", "Overview"], ["sites", "Sites"], ["issues", "Issues"], ["runs", "Scans"], ["unreachable", "Unreachable"], ["import", "Site list"]];
   const local = !!meta.data?.localMode;
   const [modePick, setModePick] = useState<CountMode | null>(() => (localStorage.getItem("countMode") as CountMode | null));
   const mode: CountMode = modePick ?? meta.data?.statusMode ?? "all";
@@ -185,6 +185,7 @@ export default function App() {
           route[0] === "site" ? <SiteView meta={meta.data} id={route[1]} initialJ={route[2]} /> :
           route[0] === "issues" ? <IssuesView meta={meta.data} /> :
           route[0] === "runs" ? <RunsView meta={meta.data} /> :
+          route[0] === "unreachable" ? <UnreachableView meta={meta.data} go={go} /> :
           route[0] === "import" ? <ImportView /> :
           <Overview meta={meta.data} go={go} />}
       </main>
@@ -788,6 +789,155 @@ function RunsView({ meta }: { meta: Meta }) {
 }
 
 // ------------------------------------------------------------------ import
+
+// ------------------------------------------------------------------ unreachable sites
+
+type ReachGroup = "list" | "dead" | "offline" | "blocked" | "other";
+interface ReachLocation { jurisdiction: string; reachable: boolean; tags: string[]; reason?: string; status?: number; finalUrl?: string; finishedAt: string; runId: string }
+interface ReachRow { key: string; source: "scan" | "list" | "inventory"; siteId?: string; url: string; host: string; name: string; organization: string; owners: string[]; tags: string[]; groups: ReachGroup[]; reason: string; locations: ReachLocation[]; lastChecked?: string; row?: number }
+interface ReachReport { rows: ReachRow[]; notScanned: number; listSize: number; tags: Record<string, { label: string; group: ReachGroup; help: string }>; groups: Record<ReachGroup, { label: string; help: string }> }
+const GROUP_CLS: Record<ReachGroup, string> = {
+  list: "bg-violet-50 text-violet-800 ring-violet-200",
+  dead: "bg-[#dc3c3d]/10 text-[#a12324] ring-[#dc3c3d]/30",
+  offline: "bg-[#fbb315]/15 text-[#7a5200] ring-[#fbb315]/50",
+  blocked: "bg-sky-50 text-sky-800 ring-sky-200",
+  other: "bg-zinc-100 text-zinc-700 ring-zinc-300",
+};
+const GROUP_ORDER: ReachGroup[] = ["dead", "offline", "blocked", "list", "other"];
+const SOURCE_LABEL: Record<ReachRow["source"], string> = { scan: "Scan", list: "Site list", inventory: "Inventory check" };
+
+function TagChip({ tag, info, on, count, onClick }: { tag: string; info: ReachReport["tags"][string]; on?: boolean; count?: number; onClick?: () => void }) {
+  const cls = `inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs ring-1 whitespace-nowrap ${GROUP_CLS[info.group]} ${on ? "ring-2 ring-zinc-900 font-medium" : ""}`;
+  return onClick
+    ? <button type="button" onClick={(e) => { e.stopPropagation(); onClick(); }} aria-pressed={on} title={info.help} className={cls}>{info.label}{count !== undefined && <span className="tabular-nums opacity-70">{count}</span>}</button>
+    : <span title={info.help} className={cls}>{info.label}</span>;
+}
+
+function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
+  const res = useLoad<ReachReport>("/api/unreachable");
+  const [q, setQ] = useState("");
+  const [tags, setTags] = useState<string[]>([]);
+  const [match, setMatch] = useState<"any" | "all">("any");
+  const [group, setGroup] = useState<ReachGroup | "">("");
+  const [org, setOrg] = useState("");
+  const [loc, setLoc] = useState("");
+  const [src, setSrc] = useState("");
+  const [sort, setSort] = useState<[string, number]>(["group", 1]);
+  const rows = res.data?.rows ?? [];
+  const T = res.data?.tags ?? {};
+  const orgs = [...new Set(rows.map((r) => r.organization).filter(Boolean))].sort();
+  const toggle = (t: string) => setTags((x) => (x.includes(t) ? x.filter((y) => y !== t) : [...x, t]));
+  const clear = () => { setQ(""); setTags([]); setGroup(""); setOrg(""); setLoc(""); setSrc(""); };
+  const filtered = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (needle && !`${r.url} ${r.name} ${r.organization} ${r.owners.join(" ")} ${r.reason} ${r.tags.map((t) => T[t]?.label).join(" ")}`.toLowerCase().includes(needle)) return false;
+      if (group && !r.groups.includes(group)) return false;
+      if (tags.length && !(match === "all" ? tags.every((t) => r.tags.includes(t)) : tags.some((t) => r.tags.includes(t)))) return false;
+      if (org && r.organization !== org) return false;
+      if (src && r.source !== src) return false;
+      if (loc && !r.locations.some((l) => l.jurisdiction === loc && !l.reachable)) return false;
+      return true;
+    }).sort((a, b) => {
+      const [k, d] = sort;
+      const v = (r: ReachRow): string | number => k === "site" ? (r.url || r.name) : k === "org" ? (r.organization || "~") : k === "tags" ? -r.tags.length
+        : k === "last" ? -Date.parse(r.lastChecked ?? "1970") : Math.min(...r.groups.map((g) => GROUP_ORDER.indexOf(g)));
+      const A = v(a), B = v(b);
+      return (A < B ? -1 : A > B ? 1 : (a.url || a.name).localeCompare(b.url || b.name)) * d;
+    });
+  }, [rows, q, tags, match, group, org, loc, src, sort]);
+
+  if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
+  const { groups } = res.data;
+  // How many listed rows carry each tag (whatever the other filters).
+  const tagCount = (t: string) => rows.filter((r) => r.tags.includes(t)).length;
+  const usedTags = Object.keys(T).filter((t) => tagCount(t) > 0);
+  const filtering = !!(q || tags.length || group || org || loc || src);
+  return (
+    <div className="space-y-4">
+      <div className="grid gap-3 sm:grid-cols-5">
+        {GROUP_ORDER.map((g) => {
+          const n = rows.filter((r) => r.groups.includes(g)).length;
+          return (
+            <button key={g} type="button" onClick={() => setGroup(group === g ? "" : g)} aria-pressed={group === g} title={groups[g].help}
+              className={`rounded-lg border bg-white p-3 text-left ${group === g ? "border-zinc-900 ring-1 ring-zinc-900" : "border-zinc-200 hover:border-zinc-400"}`}>
+              <div className="text-xs text-zinc-500">{groups[g].label}</div>
+              <div className="text-2xl font-semibold tabular-nums">{n}</div>
+            </button>
+          );
+        })}
+      </div>
+      <Card title={`Unreachable sites and list rows (${filtered.length} of ${rows.length})`}
+        right={<a href="/api/export/unreachable.csv" className="inline-flex items-center gap-1 text-xs text-sky-700"><Download size={12} /> Export CSV</a>}>
+        <div className="mb-3 flex flex-wrap items-center gap-3">
+          <input type="search" className="w-72 rounded border border-zinc-300 px-2 py-1 text-sm" placeholder="Search URL, name, organization, owner, reason" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search" />
+          <Select label="Organization" value={org} onChange={setOrg} options={[["", "All"], ...orgs.map((o) => [o, o] as [string, string])]} />
+          <Select label="Failed in" value={loc} onChange={setLoc} options={[["", "Any location"], ...meta.jurisdictions.map((j) => [j.id, j.id] as [string, string])]} />
+          <Select label="Found by" value={src} onChange={setSrc} options={[["", "Anything"], ["scan", "Scan"], ["list", "Site list"], ["inventory", "Inventory check"]]} />
+          {filtering && <button type="button" onClick={clear} className="text-xs text-sky-700">Clear filters</button>}
+        </div>
+        <div className="mb-3 flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 text-xs text-zinc-600">Tags</span>
+          {usedTags.length === 0 && <span className="text-xs text-zinc-400">none</span>}
+          {usedTags.map((t) => <TagChip key={t} tag={t} info={T[t]} on={tags.includes(t)} count={tagCount(t)} onClick={() => toggle(t)} />)}
+          {tags.length > 1 && (
+            <span role="group" aria-label="Tag match" className="ml-2 inline-flex overflow-hidden rounded border border-zinc-300 text-xs">
+              {(["any", "all"] as const).map((m) => <button key={m} type="button" onClick={() => setMatch(m)} aria-pressed={match === m}
+                className={`px-2 py-0.5 ${match === m ? "bg-zinc-900 text-white" : "bg-white text-zinc-600"}`}>{m === "any" ? "Any tag" : "All tags"}</button>)}
+            </span>
+          )}
+        </div>
+        {rows.length === 0 ? (
+          <p className="text-sm text-zinc-500">Nothing unreachable{res.data.notScanned ? " among the scanned sites" : ""}.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="border-b border-zinc-200 bg-zinc-50">
+                <tr>
+                  <Th label="Site" k="site" sort={sort} setSort={setSort} />
+                  <Th label="Organization" k="org" sort={sort} setSort={setSort} />
+                  <Th label="Tags" k="group" sort={sort} setSort={setSort} />
+                  <th className="px-3 py-2 text-left text-xs font-semibold text-zinc-600">By location</th>
+                  <th className="px-3 py-2 text-left text-xs font-semibold text-zinc-600">Details</th>
+                  <Th label="Last checked" k="last" sort={sort} setSort={setSort} />
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((r) => (
+                  <tr key={r.key} className={`border-b border-zinc-100 align-top ${r.siteId ? "cursor-pointer hover:bg-zinc-50" : ""}`} onClick={() => r.siteId && go(`site/${r.siteId}`)}>
+                    <td className="min-w-[16rem] px-3 py-2">
+                      <div className="font-medium">{r.name}</div>
+                      {r.url ? <div className="whitespace-nowrap font-mono text-xs text-zinc-500">{r.url}</div> : <div className="text-xs text-zinc-400">no URL</div>}
+                      <div className="text-[11px] text-zinc-400">{SOURCE_LABEL[r.source]}{r.row ? ` · row ${r.row}` : ""}</div>
+                    </td>
+                    <td className="px-3 py-2 text-zinc-600">{r.organization || "—"}{r.owners.length > 0 && <div className="text-xs text-zinc-500">{r.owners.join(", ")}</div>}</td>
+                    <td className="px-3 py-2"><div className="flex max-w-xs flex-wrap gap-1">{r.tags.map((t) => <TagChip key={t} tag={t} info={T[t]} on={tags.includes(t)} onClick={() => toggle(t)} />)}</div></td>
+                    <td className="px-3 py-2 text-xs">
+                      {r.locations.length === 0 ? <span className="text-zinc-400">not scanned</span> : r.locations.map((l) => (
+                        <div key={l.jurisdiction} className="whitespace-nowrap" title={l.reason}>
+                          <span className="inline-block w-12 font-medium">{l.jurisdiction}</span>
+                          {l.reachable ? <span className="text-[#006c10]">reachable</span> : <span className="text-[#a12324]">{l.tags.map((t) => T[t]?.label ?? t).join(" + ")}</span>}
+                        </div>
+                      ))}
+                    </td>
+                    <td className="px-3 py-2 text-xs text-zinc-600 max-w-sm">{r.reason}{r.locations.find((l) => l.finalUrl && l.finalUrl !== r.url && l.tags.includes("redirects-away")) && <div className="text-zinc-500">→ {r.locations.find((l) => l.tags.includes("redirects-away"))!.finalUrl}</div>}</td>
+                    <td className="px-3 py-2 text-xs text-zinc-500 whitespace-nowrap">{r.source === "scan" ? fmtDate(r.lastChecked) : <>imported<br />{fmtDate(r.lastChecked)}</>}</td>
+                  </tr>
+                ))}
+                {filtered.length === 0 && <tr><td colSpan={6} className="px-3 py-4 text-sm text-zinc-500">Nothing matches these filters.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="mt-3 text-xs text-zinc-500">
+          Built from each site's latest scan in every location, and from rows of the last imports that had no usable URL.
+          {res.data.notScanned > 0 && <> {res.data.notScanned} of {res.data.listSize} site(s) in the list haven't been scanned yet, so they can't show here.</>}
+          {" "}A site is listed when any location couldn't reach it; <i>Some locations only</i> marks one that worked elsewhere.
+        </p>
+      </Card>
+    </div>
+  );
+}
 
 function ImportView() {
   const sites = useLoad<Site[]>("/api/sites");
