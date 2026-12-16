@@ -1182,6 +1182,9 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
   const [job, setJob] = useState<CheckJob | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
+  // Collapsed or open, remembered across visits.
+  const [open, setOpen] = useState(() => localStorage.getItem("reachChecksOpen") !== "0");
+  const toggle = () => setOpen((o) => { localStorage.setItem("reachChecksOpen", o ? "0" : "1"); return !o; });
   const running = job?.state === "running";
   useEffect(() => { api<{ job: CheckJob | null }>("/api/reachability/check").then((r) => setJob(r.job)).catch(() => undefined); }, []);
   useEffect(() => {
@@ -1200,8 +1203,25 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
   const counts = job ? Object.entries(job.rows.reduce<Record<string, number>>((m, r) => ((m[r.result] = (m[r.result] ?? 0) + 1), m), {})) : [];
   const notable = job ? job.rows.filter((r) => showAll || r.result !== "answers" || r.change) : [];
   const btn = "inline-flex items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm hover:bg-zinc-50 disabled:opacity-40";
+  const jobName = job?.scope === "dead" ? "Recheck of dead sites" : "Quick check";
   return (
-    <Card title="Reachability checks">
+    <section className="rounded-lg border border-zinc-200 bg-white">
+      <header className={open ? "border-b border-zinc-100" : ""}>
+        <button type="button" onClick={toggle} aria-expanded={open} aria-controls="reach-checks-body"
+          className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-left hover:bg-zinc-50">
+          {open ? <ChevronDown size={14} aria-hidden className="text-zinc-500" /> : <ChevronRight size={14} aria-hidden className="text-zinc-500" />}
+          <h2 className="text-sm font-semibold text-zinc-800">Reachability checks</h2>
+          {!open && (job ? (
+            <span className="flex flex-wrap items-center gap-x-3 text-xs">
+              <span className="text-zinc-600">{running ? `${jobName} running: ${job.rows.length} of ${job.total}…` : `Last ${jobName.toLowerCase()}: ${job.state}, ${fmtDate(job.finishedAt ?? job.startedAt)}`}</span>
+              {counts.map(([k, n]) => <span key={k} className={CHECK_RESULT[k as CheckRow["result"]].cls}>{CHECK_RESULT[k as CheckRow["result"]].label}: {n}</span>)}
+            </span>
+          ) : <span className="text-xs text-zinc-500">Check reachability, recheck dead sites ({deadCount})</span>)}
+          <span className="ml-auto text-xs text-sky-700">{open ? "Collapse" : "Expand"}</span>
+        </button>
+        {!open && running && <div className="h-1 bg-zinc-100"><div className="h-full bg-sky-600" style={{ width: `${(100 * job!.rows.length) / Math.max(1, job!.total)}%` }} /></div>}
+      </header>
+      {open && <div id="reach-checks-body" className="p-4">
       <div className="flex flex-wrap items-center gap-3">
         <button type="button" className={btn} disabled={running || !meta.localMode} onClick={() => start("active")}
           title="One plain request to every active site from this machine. Sites whose name doesn't resolve or that refuse connections count a failure.">
@@ -1216,7 +1236,7 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
       {job && (
         <div className="mt-3 rounded bg-zinc-50 p-2.5 text-xs">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span className="font-medium">{job.scope === "dead" ? "Recheck of dead sites" : "Quick check"}: {running ? `${job.rows.length} of ${job.total}…` : `${job.state}, ${job.rows.length} of ${job.total}`}</span>
+            <span className="font-medium">{jobName}: {running ? `${job.rows.length} of ${job.total}…` : `${job.state}, ${job.rows.length} of ${job.total}`}</span>
             <span className="text-zinc-500">{fmtDate(job.finishedAt ?? job.startedAt)}</span>
             {counts.map(([k, n]) => <span key={k} className={CHECK_RESULT[k as CheckRow["result"]].cls}>{CHECK_RESULT[k as CheckRow["result"]].label}: {n}</span>)}
           </div>
@@ -1241,7 +1261,8 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
           )}
         </div>
       )}
-    </Card>
+      </div>}
+    </section>
   );
 }
 

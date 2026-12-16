@@ -308,7 +308,9 @@ example, a site that was retired), with an optional note.
   back this way. A recheck that finds it working says so, but leaves it dead.
 
 *Check reachability*, at the top of this tab, runs the quick check on every active site
-without scanning. Sites that don't resolve or that refuse connections count a failure.
+without scanning. Sites that don't resolve or that refuse connections count a failure. Click the
+section's header to collapse it. Collapsed, it shows the last check's result in one line,
+or its progress while one runs. The page remembers whether it was open.
 
 From the command line:
 
