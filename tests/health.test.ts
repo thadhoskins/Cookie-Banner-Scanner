@@ -1,0 +1,123 @@
+// Site health (dead-site lifecycle) and the quick reachability probe.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "ccm-health-"));
+const h = await import("../scanner/health");
+const { probeUrl, resolverRules } = await import("../scanner/probe");
+const { shouldSkip } = await import("../scanner/quickcheck");
+const { buildUnreachable } = await import("../scanner/reachability");
+import type { SiteScan } from "../scanner/types";
+import type { HealthEvent, HealthSource } from "../scanner/health";
+
+const rules = { failures: 3, days: 2 };
+const fail = (at: string, tags = ["dns"] as HealthEvent["tags"]): HealthEvent => ({ at, source: "scan", outcome: "fail", tags, detail: "name does not resolve" });
+const ok = (at: string, source: HealthSource = "scan"): HealthEvent => ({ at, source, outcome: "ok", tags: [] });
+const run = (events: HealthEvent[], start = h.newHealth("s")) => events.reduce((x, e) => h.applyEvent(x, e, rules), start);
+
+test("three failures on one day: failing, not dead", () => {
+  const x = run([fail("2026-12-01T08:00:00Z"), fail("2026-12-01T09:00:00Z"), fail("2026-12-01T10:00:00Z")]);
+  assert.equal(x.state, "failing");
+  assert.equal(x.failures, 3);
+});
+
+test("three failures in a row over two days: dead; a success restores it", () => {
+  const x = run([fail("2026-12-01T08:00:00Z"), fail("2026-12-02T08:00:00Z"), fail("2026-12-03T08:00:00Z")]);
+  assert.equal(x.state, "dead");
+  assert.equal(x.deadBy, "auto");
+  assert.match(x.deadReason!, /3 failed scans\/checks in a row since 2026-12-01/);
+  const y = h.applyEvent(x, ok("2026-12-04T08:00:00Z", "recheck"), rules);
+  assert.equal(y.state, "active");
+  assert.equal(y.failures, 0);
+  assert.equal(y.restoredAt, "2026-12-04T08:00:00Z");
+});
+
+test("a success in between resets the count (reachable from another location means not dead)", () => {
+  const x = run([fail("2026-12-01T08:00:00Z"), fail("2026-12-02T08:00:00Z"), ok("2026-12-02T09:00:00Z"), fail("2026-12-04T08:00:00Z")]);
+  assert.equal(x.state, "failing");
+  assert.equal(x.failures, 1);
+  assert.equal(x.firstFailureAt, "2026-12-04T08:00:00Z");
+});
+
+test("neutral events change nothing; marked dead by hand stays dead until brought back", () => {
+  const n: HealthEvent = { at: "2026-12-01T08:00:00Z", source: "scan", outcome: "neutral", tags: ["scan-error"] };
+  assert.equal(run([fail("2026-12-01T07:00:00Z"), n]).failures, 1);
+  const m = h.applyManual(h.newHealth("s"), "mark-dead", "retired", "2026-12-01T08:00:00Z");
+  assert.equal(m.state, "dead");
+  assert.equal(m.deadBy, "manual");
+  assert.equal(h.applyEvent(m, ok("2026-12-02T08:00:00Z", "recheck"), rules).state, "dead");
+  const back = h.applyManual(m, "restore", undefined, "2026-12-03T08:00:00Z");
+  assert.equal(back.state, "active");
+  assert.equal(back.deadReason, undefined);
+});
+
+const scan = (live: SiteScan["live"], extra: Partial<SiteScan> = {}): SiteScan => ({
+  runId: "r", siteId: "s", siteUrl: "https://a.example.com/", jurisdiction: "EU", passId: "eu", geoMethod: "vpn", live,
+  scenarios: [], findings: [], status: "unknown", cmpVendor: "none", startedAt: "2026-12-01T00:00:00Z", finishedAt: "2026-12-01T00:01:00Z", ruleSetVersion: "x", ...extra,
+});
+
+test("what a scan counts as: dead/offline fail, bot walls and sign-in answer, scanner errors are neutral", () => {
+  assert.equal(h.eventForScan(scan({ live: false, reason: "ERR_NAME_NOT_RESOLVED" })).outcome, "fail");
+  assert.equal(h.eventForScan(scan({ live: false, reason: "Parked domain" })).outcome, "fail");
+  assert.equal(h.eventForScan(scan({ live: true })).outcome, "ok");
+  const blocked = (kind: string, detail: string) => scan({ live: true }, { scenarios: [{ scenario: "S0", blocked: { kind, detail } } as any] });
+  assert.equal(h.eventForScan(blocked("challenge", "Cloudflare challenge")).outcome, "ok");
+  assert.equal(h.eventForScan(blocked("denied", "Sign-in required (401)")).outcome, "ok");
+  assert.equal(h.eventForScan(blocked("error", "HTTP 503")).outcome, "fail");
+  assert.equal(h.eventForScan(scan({ live: true }, { error: "page.evaluate: Target closed" })).outcome, "neutral");
+  assert.equal(h.eventForScan(scan({ live: false, reason: "Quick check: connection refused" }, { quickCheck: { detail: "x", failure: "refused" } })).source, "quick-check");
+});
+
+test("health is stored per site and dead sites show in the Unreachable report even with clean scans", () => {
+  h.setManual("site-x", "mark-dead", "retired");
+  assert.equal(h.getHealth("site-x").state, "dead");
+  assert.ok(h.deadSiteIds().has("site-x"));
+  const site = { id: "site-x", url: "https://x.example.com/", host: "x.example.com", name: "X", businessUnit: "", ownerNames: [] } as any;
+  const rep = buildUnreachable([site], [scan({ live: true }, { siteId: "site-x" })], [], h.loadHealth());
+  assert.equal(rep.rows.length, 1);
+  assert.deepEqual(rep.rows[0].tags, ["marked-dead"]);
+  assert.match(rep.rows[0].reason, /Marked dead by hand: retired/);
+  h.setManual("site-x", "restore");
+  assert.equal(buildUnreachable([site], [scan({ live: true }, { siteId: "site-x" })], [], h.loadHealth()).rows.length, 0);
+});
+
+// Fake network for the probe.
+type Route = { status: number; location?: string; type?: string } | "dns" | "refused" | "reset";
+const fake = (routes: Record<string, Route>) => async (url: string) => {
+  const r = routes[url] ?? "refused";
+  if (r === "dns") throw Object.assign(new Error("fetch failed"), { cause: { code: "ENOTFOUND" } });
+  if (r === "refused") throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED" } });
+  if (r === "reset") throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNRESET" } });
+  return { status: r.status, headers: { get: (n: string) => (n === "location" ? r.location ?? null : n === "content-type" ? r.type ?? "text/html" : null) } };
+};
+
+test("quick check: only no-DNS and refused-on-both are skipped", async () => {
+  const dns = await probeUrl("https://gone.example.com/", { fetch: fake({ "https://gone.example.com/": "dns" }) });
+  assert.equal(dns.failure, "dns");
+  assert.equal(shouldSkip(dns), true);
+  const refused = await probeUrl("https://off.example.com/", { fetch: fake({}) });
+  assert.equal(refused.failure, "refused");
+  assert.match(refused.detail, /HTTPS: connection refused; HTTP: connection refused/);
+  assert.equal(shouldSkip(refused), true);
+  const httpOnly = await probeUrl("https://old.example.com/shop/", { fetch: fake({ "http://old.example.com/shop/": { status: 200 } }) });
+  assert.equal(httpOnly.state, "live");
+  assert.equal(shouldSkip(httpOnly), false);
+  const reset = await probeUrl("https://waf.example.com/", { fetch: fake({ "https://waf.example.com/": "reset", "http://waf.example.com/": "refused" }) });
+  assert.equal(reset.failure, "reset");
+  assert.equal(shouldSkip(reset), false, "a reset may be a firewall turning away plain requests: let the browser try");
+  const notFound = await probeUrl("https://a.example.com/", { fetch: fake({ "https://a.example.com/": { status: 404 } }) });
+  assert.equal(notFound.state, "not-live");
+  assert.equal(shouldSkip(notFound), false, "404s are left to the browser scan, which records the details");
+});
+
+test("resolver rules from the browser args apply to the probe", () => {
+  const r = resolverRules(["--host-resolver-rules=MAP *.test 127.0.0.1", "--no-proxy-server"]);
+  assert.equal(r.length, 1);
+  assert.ok(r[0].pattern.test("site-a.test"));
+  assert.ok(!r[0].pattern.test("site-a.test.example.com"));
+  assert.equal(r[0].target, "127.0.0.1");
+  assert.deepEqual(resolverRules([]), []);
+});

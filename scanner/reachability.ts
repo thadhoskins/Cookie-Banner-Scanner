@@ -14,7 +14,7 @@ export type ReachTag =
   | "dns" | "not-found" | "parked" | "no-site" | "broken-redirect"
   | "connection" | "timeout" | "tls" | "server-error"
   | "bot-blocked" | "sign-in"
-  | "redirects-away" | "scan-error" | "some-locations" | "inventory-check";
+  | "redirects-away" | "scan-error" | "some-locations" | "inventory-check" | "quick-check" | "marked-dead";
 
 export const REACH_GROUPS: Record<ReachGroup, { label: string; help: string }> = {
   list: { label: "List problem", help: "The row in the imported list has no usable URL." },
@@ -41,6 +41,8 @@ export const REACH_TAGS: Record<ReachTag, { label: string; group: ReachGroup; he
   "redirects-away": { label: "Redirects to another site", group: "other", help: "The start page sends visitors to a different host, so this site itself can't be scanned." },
   "scan-error": { label: "Scanner error", group: "other", help: "The scanner failed on this site; scanning again may work." },
   "some-locations": { label: "Some locations only", group: "other", help: "Unreachable from some scan locations but reachable from others (possible geo-blocking)." },
+  "quick-check": { label: "Quick check", group: "other", help: "Found by the quick reachability check (one plain request before a pass, or the Check reachability button), so no browser scan ran." },
+  "marked-dead": { label: "Marked dead", group: "dead", help: "Marked dead after repeated failures, or by hand. Passes skip it; Recheck brings it back if it works again." },
   "inventory-check": { label: "Inventory check", group: "other", help: "Found by the domain-inventory liveness check (`npm run inventory -- --probe`), not by a scan." },
 };
 
@@ -183,6 +185,9 @@ export function saveListProblems(report: ImportReport, mode: ImportMode) {
 
 // ---------------------------------------------------------------- the report
 
+/** The health fields the report shows (kept loose so this module needn't import health.ts). */
+export interface RowHealth { state: "active" | "failing" | "dead"; failures: number; firstFailureAt?: string; deadSince?: string; deadBy?: "auto" | "manual"; deadReason?: string; restoredAt?: string }
+
 export interface UnreachableRow {
   key: string;
   source: "scan" | "list" | "inventory";
@@ -198,6 +203,7 @@ export interface UnreachableRow {
   locations: LocationResult[];
   lastChecked?: string;
   row?: number;
+  health?: RowHealth;
 }
 
 export interface UnreachableReport {
@@ -210,25 +216,30 @@ const groupsOf = (tags: ReachTag[]) => [...new Set(tags.map((t) => REACH_TAGS[t]
 const TAG_ORDER = Object.keys(REACH_TAGS) as ReachTag[];
 const ordered = (tags: Iterable<ReachTag>) => [...new Set(tags)].sort((a, b) => TAG_ORDER.indexOf(a) - TAG_ORDER.indexOf(b));
 
-export function buildUnreachable(sites: Site[], latest: SiteScan[], problems: ListProblem[]): UnreachableReport {
+export function buildUnreachable(sites: Site[], latest: SiteScan[], problems: ListProblem[], health: Record<string, RowHealth> = {}): UnreachableReport {
   const bySite = new Map<string, SiteScan[]>();
   for (const s of latest) bySite.set(s.siteId, [...(bySite.get(s.siteId) ?? []), s]);
   const rows: UnreachableRow[] = [];
   let notScanned = 0;
   for (const site of sites) {
     const scans = bySite.get(site.id) ?? [];
-    if (!scans.length) { notScanned++; continue; }
+    const h = health[site.id];
+    const dead = h?.state === "dead";
+    if (!scans.length && !dead) { notScanned++; continue; }
     const locations = scans.map(classifyScan).sort((a, b) => a.jurisdiction.localeCompare(b.jurisdiction));
     const bad = locations.filter((l) => !l.reachable);
-    if (!bad.length) continue;
+    if (!bad.length && !dead) continue;
     const tags = new Set(bad.flatMap((l) => l.tags));
-    if (bad.length < locations.length) tags.add("some-locations");
+    if (bad.length && bad.length < locations.length) tags.add("some-locations");
+    if (scans.some((s) => s.quickCheck && !classifyScan(s).reachable)) tags.add("quick-check");
+    if (dead) tags.add("marked-dead");
     const t = ordered(tags);
     rows.push({
       key: `site:${site.id}`, source: "scan", siteId: site.id, url: site.url, host: site.host, name: site.name,
       organization: site.businessUnit, owners: site.ownerNames, tags: t, groups: groupsOf(t),
-      reason: [...new Set(bad.map((l) => l.reason).filter(Boolean))].join(" · "),
+      reason: [...new Set([...(dead && h.deadReason ? [h.deadReason] : []), ...bad.map((l) => l.reason).filter(Boolean)])].join(" · "),
       locations, lastChecked: locations.map((l) => l.finishedAt).sort().pop(),
+      health: h ? { state: h.state, failures: h.failures, firstFailureAt: h.firstFailureAt, deadSince: h.deadSince, deadBy: h.deadBy, deadReason: h.deadReason, restoredAt: h.restoredAt } : undefined,
     });
   }
   const listed = new Set(sites.map((s) => s.url));

@@ -268,10 +268,64 @@ site page shows the chain too. The inventory check reports the same case as "red
 which returns 404" and no longer adds the broken target as a site to scan.
 
 Search by URL, name, organization, owner or reason. Filter by group (the cards at the
-top), tags (any or all of the ones picked), organization, the location that failed, and
-where the problem was found. Sort by any column. **Export CSV** downloads the whole report
+top), tags (any or all of the ones picked), organization, the location that failed,
+where the problem was found, and status (dead, failing, active). Sort by any column. **Export CSV** downloads the whole report
 (not only the filtered rows). Replacing the list clears the kept list problems; adding and updating
 keeps them.
+
+### Quick check and dead sites
+
+**Quick check.** Before a pass scans anything, it sends one plain request to every site
+(16 at a time, about a minute for 500 sites). A site whose name doesn't resolve, or that
+refuses connections over both HTTPS and HTTP, is skipped: its result says *Not live: Quick
+check: …* and it carries the *Quick check* tag here. Every other site still gets the full
+browser scan, which decides, so a site behind bot protection or one that only works in a
+browser is never skipped. Untick *Quick check first* in the Scan now dialog, or set
+`QUICK_CHECK=false`, to turn it off.
+
+**Failing and dead.** Each site keeps a record of its scans and checks:
+- A scan or check that finds the site dead or offline is a **failure**: name doesn't resolve,
+  connection refused or failed, timed out, certificate problem, start page 404/410, parked,
+  no site on the host, redirect to a broken page, server error (5xx).
+- Bot protection, sign-in pages and redirects to a working site count as **answering**. A
+  scanner error counts as neither.
+- Any answer resets the count. So a site that answers from one location and fails from
+  another is never marked dead.
+- After **3 failures in a row spread over at least 2 days**, the site is marked **dead**.
+  Set `DEAD_AFTER_FAILURES` and `DEAD_AFTER_DAYS` to change this.
+
+A failing site shows *Failing 2 of 3* on the Sites list, the site page and here. A dead site
+stays in the list with all its history, but passes skip it, and the Sites list hides it
+unless you tick *Show dead sites*. You can also mark a site dead by hand from its page (for
+example, a site that was retired), with an optional note.
+
+**Bringing a site back.**
+- **One site:** *Recheck now* on its page. It sends a plain request and, if the site
+  answers, loads it once in the browser, so a parked page or a hosting "no site here" page
+  doesn't count as back. A site that works again is restored, and the next pass scans it.
+- **All dead sites:** *Recheck dead sites* at the top of this tab.
+- **By hand:** *Bring back* on the site page. A site someone marked dead by hand only comes
+  back this way. A recheck that finds it working says so, but leaves it dead.
+
+*Check reachability*, at the top of this tab, runs the quick check on every active site
+without scanning. Sites that don't resolve or that refuse connections count a failure.
+
+From the command line:
+
+```bash
+npm run check
+```
+
+```bash
+npm run check -- --dead
+```
+
+```bash
+npm run check -- --list
+```
+
+`--site <id or host>` checks one site (a recheck if it's dead). `--mark-dead <id or host>
+--note "retired"` and `--restore <id or host>` do what the buttons do.
 
 ### How much to trust a finding
 
@@ -323,7 +377,9 @@ challenge; a not-found page) and scan them with real Chromium. They need no inte
 See `.env.example`. Common settings: `MAX_PAGES`, `SCAN_CONCURRENCY`, `SETTLE_MS`,
 `BROWSER_CHANNEL`, `HEADFUL`, and `JURISDICTION_US_TX_REGIME=opt-out` to score Texas.
 `DARK_PATTERN_CHECKS=false` skips the three banner-design visits, and `LINK_CHECKS=false`
-skips opening links, for a faster scan.
+skips opening links, for a faster scan. `QUICK_CHECK=false` turns off the quick check before
+a pass. `DEAD_AFTER_FAILURES` (default 3) and `DEAD_AFTER_DAYS` (default 2) set when a site
+is marked dead.
 
 The cookie knowledge base is the Open Cookie Database (`kb/ocd-cookies.json`,
 Apache-2.0), plus Privacy-owned overrides in `kb/overrides.json`. The tracker list is in

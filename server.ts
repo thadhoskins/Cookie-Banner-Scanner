@@ -9,7 +9,10 @@ import { buildCookieInventory } from "./scanner/cookies";
 import { JURISDICTIONS, PASSES, RULE_SET_VERSION, SETTINGS, jurisdiction } from "./scanner/config";
 import { checkEgress, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
+import { deadSiteIds, getHealth, healthRules, loadHealth, setManual } from "./scanner/health";
 import { startPass, type PassHandle } from "./scanner/pass";
+import { checkSites, recheckSite, type CheckRow, type CheckScope } from "./scanner/quickcheck";
+import { closeBrowser } from "./scanner/browser";
 import { importSites } from "./scanner/importer";
 import { REACH_GROUPS, REACH_TAGS, buildUnreachable, describeChain, loadListProblems } from "./scanner/reachability";
 import { TEMPLATE_CSV, loadSites, sitesToCsv } from "./scanner/sites";
@@ -30,8 +33,9 @@ let active: PassHandle | null = null;
 app.get("/api/meta", (_req, res) => {
   res.json({
     jurisdictions: JURISDICTIONS, passes: PASSES, checks: CHECKS, cookieChecks: [...COOKIE_CHECKS], ruleSetVersion: RULE_SET_VERSION, kb: KB_STATS,
-    settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel },
+    settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel, quickCheck: SETTINGS.quickCheck, dead: healthRules() },
     activeRun: active && active.run.state === "running" ? active.run.id : null,
+    deadSites: deadSiteIds().size,
     // Local mode: scans run from this machine, so the dashboard shows its location and a "Scan now" button.
     localMode: process.env.SCANNER_MODE !== "cloud",
     // Default for the dashboard's "Count" switch: all findings, or confirmed findings only.
@@ -76,6 +80,8 @@ function summary(scan: SiteScan) {
     blocked: scan.scenarios.find((s) => s.blocked)?.blocked?.detail };
 }
 
+const slimHealth = ({ events, ...h }: ReturnType<typeof getHealth>) => h;
+
 app.get("/api/results", (_req, res) => {
   const sites = loadSites();
   const latest = loadLatest();
@@ -86,8 +92,9 @@ app.get("/api/results", (_req, res) => {
     bySite.set(s.siteId, m);
   }
   const known = new Set(sites.map((s) => s.id));
+  const health = loadHealth();
   res.json({
-    sites: sites.map((site) => ({ site, results: bySite.get(site.id) || {} })),
+    sites: sites.map((site) => ({ site, results: bySite.get(site.id) || {}, health: health[site.id] && slimHealth(health[site.id]) })),
     orphans: latest.filter((s) => !known.has(s.siteId)).map((s) => s.siteId),
   });
 });
@@ -112,16 +119,16 @@ app.get("/api/export/cookies.csv", (req, res) => {
 });
 
 // Sites that look dead, offline, blocked or otherwise unreachable, plus list rows with no usable URL.
-const unreachable = () => buildUnreachable(loadSites(), loadLatest(), loadListProblems());
+const unreachable = () => buildUnreachable(loadSites(), loadLatest(), loadListProblems(), loadHealth());
 app.get("/api/unreachable", (_req, res) => res.json({ ...unreachable(), tags: REACH_TAGS, groups: REACH_GROUPS }));
 
 app.get("/api/export/unreachable.csv", (_req, res) => {
   const cell = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
-  const head = ["url", "name", "organization", "owners", "groups", "tags", "reason", "redirect_chain", "locations", "last_checked", "source"];
+  const head = ["url", "name", "organization", "owners", "groups", "tags", "reason", "redirect_chain", "locations", "last_checked", "source", "status", "failures_in_a_row", "dead_since"];
   const lines = unreachable().rows.map((r) => [r.url, r.name, r.organization, r.owners.join("; "), r.groups.map((g) => REACH_GROUPS[g].label).join("; "),
     r.tags.map((t) => REACH_TAGS[t].label).join("; "), r.reason,
     [...new Set(r.locations.filter((l) => !l.reachable && l.redirects?.length).map((l) => describeChain(l.redirects!)))].join(" | "), r.locations.map((l) => `${l.jurisdiction}: ${l.reachable ? "reachable" : l.tags.map((t) => REACH_TAGS[t].label).join(" + ")}`).join("; "),
-    r.lastChecked ?? "", r.source].map(cell).join(","));
+    r.lastChecked ?? "", r.source, r.source === "scan" ? r.health?.state ?? "active" : "", r.health?.failures ?? "", r.health?.deadSince ?? ""].map(cell).join(","));
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="unreachable-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.send([head.join(","), ...lines].join("\n") + "\n");
@@ -165,6 +172,56 @@ app.get("/api/scans/:runId/:siteId", (req, res) => {
 
 app.get("/api/sites/:id/history", (req, res) => res.json(siteHistory(req.params.id)));
 
+// ---------------------------------------------------------------- site health (dead sites)
+
+app.get("/api/health", (_req, res) => res.json({ rules: healthRules(), sites: loadHealth() }));
+app.get("/api/sites/:id/health", (req, res) => res.json(getHealth(req.params.id)));
+
+// {action: "mark-dead" | "restore", note?}
+app.post("/api/sites/:id/health", (req, res) => {
+  const site = loadSites().find((s) => s.id === req.params.id);
+  if (!site) return res.status(404).json({ error: "Site not found" });
+  const action = req.body?.action;
+  if (action !== "mark-dead" && action !== "restore") return res.status(400).json({ error: "action must be mark-dead or restore" });
+  const note = typeof req.body?.note === "string" ? req.body.note.slice(0, 500) : undefined;
+  res.json(setManual(site.id, action, note));
+});
+
+const passRunning = () => !!active && active.run.state === "running";
+const idleBrowser = () => { if (!passRunning()) closeBrowser().catch(() => undefined); };
+
+// One site: quick check, then a browser load. Takes up to about a minute.
+app.post("/api/sites/:id/recheck", async (req, res) => {
+  const site = loadSites().find((s) => s.id === req.params.id);
+  if (!site) return res.status(404).json({ error: "Site not found" });
+  try { res.json(await recheckSite(site)); }
+  catch (e: any) { res.status(500).json({ error: String(e?.message || e) }); }
+  finally { if (!check || check.state !== "running") idleBrowser(); }
+});
+
+// Background check: scope "active" = quick check of every active site; "dead" = recheck every dead site.
+interface CheckJob { id: string; scope: CheckScope; state: "running" | "done" | "failed" | "cancelled"; startedAt: string; finishedAt?: string; total: number; rows: CheckRow[]; error?: string }
+let check: CheckJob | null = null;
+let checkCancelled = false;
+app.get("/api/reachability/check", (_req, res) => res.json({ job: check }));
+app.post("/api/reachability/check", (req, res) => {
+  if (check?.state === "running") return res.status(409).json({ error: "A check is already running", job: check });
+  const scope: CheckScope = req.body?.scope === "dead" ? "dead" : "active";
+  const dead = deadSiteIds();
+  const sites = loadSites().filter((s) => s.trimbleOwned && (scope === "dead" ? dead.has(s.id) : !dead.has(s.id)));
+  if (!sites.length) return res.status(400).json({ error: scope === "dead" ? "No sites are marked dead." : "No sites to check. Import a site list first." });
+  const job: CheckJob = { id: new Date().toISOString(), scope, state: "running", startedAt: new Date().toISOString(), total: sites.length, rows: [] };
+  check = job;
+  checkCancelled = false;
+  console.log(`${scope === "dead" ? "Rechecking" : "Quick check of"} ${sites.length} site(s)...`);
+  checkSites(sites, scope, { cancelled: () => checkCancelled, onRow: (r) => { job.rows.push(r); if (r.change) console.log(`  ${r.url}: ${r.change}`); } })
+    .then(() => { job.state = checkCancelled ? "cancelled" : "done"; })
+    .catch((e) => { job.state = "failed"; job.error = String(e?.message || e); })
+    .finally(() => { job.finishedAt = new Date().toISOString(); console.log(`Check ${job.state}: ${job.rows.length}/${job.total}`); if (scope === "dead") idleBrowser(); });
+  res.json({ job });
+});
+app.post("/api/reachability/check/cancel", (_req, res) => { checkCancelled = true; res.json({ ok: true }); });
+
 app.get("/api/runs", (_req, res) => res.json(listRuns().map(({ log, ...r }) => ({ ...r, logTail: log.slice(-3) }))));
 app.get("/api/runs/:id", (req, res) => {
   const r = active?.run.id === req.params.id ? active.run : loadRun(req.params.id);
@@ -181,11 +238,14 @@ function begin(opts: Parameters<typeof startPass>[0]) {
 
 app.post("/api/runs", (req, res) => {
   try {
-    const { passId, siteIds, maxPages, freshCrawl } = req.body || {};
+    const { passId, siteIds, maxPages, freshCrawl, quickCheck } = req.body || {};
     let sites = loadSites();
-    if (Array.isArray(siteIds) && siteIds.length) sites = sites.filter((s) => siteIds.includes(s.id));
+    const chosen = Array.isArray(siteIds) && siteIds.length > 0;
+    if (chosen) sites = sites.filter((s) => siteIds.includes(s.id));
     if (!sites.length) return res.status(400).json({ error: "No sites to scan. Import a site list first." });
-    res.json(begin({ passId, sites, maxPages: maxPages ? Number(maxPages) : undefined, freshCrawl: !!freshCrawl }));
+    // Sites picked one by one are scanned even if marked dead; a whole-list pass skips dead sites.
+    res.json(begin({ passId, sites, maxPages: maxPages ? Number(maxPages) : undefined, freshCrawl: !!freshCrawl, includeDead: chosen,
+      quickCheck: typeof quickCheck === "boolean" ? quickCheck : undefined }));
   } catch (e: any) { res.status(e.status || 400).json({ error: e.message }); }
 });
 

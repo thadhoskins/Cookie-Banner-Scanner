@@ -112,6 +112,14 @@ export const SETTINGS = {
   darkPatterns: bool(process.env.DARK_PATTERN_CHECKS, true),
   /** Fetch privacy, cookie-policy, Do Not Sell and banner links to check they work. */
   linkChecks: bool(process.env.LINK_CHECKS, true),
+  /** Plain HTTP request to every site before a pass; sites whose name doesn't resolve or that refuse connections are skipped. */
+  quickCheck: bool(process.env.QUICK_CHECK, true),
+  quickCheckTimeoutMs: Number(process.env.QUICK_CHECK_TIMEOUT_MS || 12000),
+  quickCheckConcurrency: Math.max(1, Number(process.env.QUICK_CHECK_CONCURRENCY || 16)),
+  /** A site is marked dead after this many failed scans or checks in a row... */
+  deadAfterFailures: Math.max(1, Number(process.env.DEAD_AFTER_FAILURES || 3)),
+  /** ...spread over at least this many days (first to last failure). 0 = no minimum. */
+  deadAfterDays: Math.max(0, Number(process.env.DEAD_AFTER_DAYS ?? 2)),
 };
 
 export const CHROME_MAJOR_FALLBACK = "143";

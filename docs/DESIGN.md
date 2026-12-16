@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.13)
+# Cookie Compliance Monitor — Design (Draft v0.15)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.13):**
+**Decisions so far (v0.15):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -35,6 +35,7 @@ should be confirmed or overridden.
 | Crawl size | **Configurable** globally and per site; **default 10 pages** (§5.1a). |
 | Hosting | **AWS, serverless and cost-optimized** (§3): static dashboard on S3 + CloudFront, API on API Gateway + Lambda, DynamoDB + S3 storage, and regional scanners on Fargate Spot that scale to zero. About **$2–3/month idle** and **$15–20/month with weekly sweeps** of 500 sites. |
 | Retention | **Indefinite** for results and evidence (§9). |
+| Dead sites | **Marked dead after repeated failed scans** (default 3 in a row over 2+ days), **not deleted**. Passes skip them. A recheck, for one site or all, restores those that work again. People can mark a site dead by hand (§5.6a). |
 | Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
 
 > ⚠ **Open blocker — model vendor (Q1).** Until a vendor is approved, the
@@ -847,6 +848,51 @@ again.
   N times), and one bad site never stalls a sweep.
 - **Cost:** see §5.7.
 
+### 5.6a Quick check and dead sites
+
+**Why.** The first browser load already works as a liveness check: a dead site costs one
+page load, not the ~40 of a live one. What remains is the wait. A site that times out can
+hold a browser slot for up to `NAV_TIMEOUT_MS` (45 s), in every pass. The quick check removes
+the clear cases cheaply, and the dead state stops a retired site from costing anything at all.
+
+**Quick check (before each pass).** One plain GET per site, 16 at a time, with redirects
+followed by hand. A site is skipped only when its name doesn't resolve, or it refuses
+connections over both HTTPS and HTTP, because then a browser load would fail the same way.
+Anything else goes to the browser, which decides. That includes a reset, a timeout, a
+404, or a bot wall that turns away plain requests. A skipped site gets a minimal stored
+result (`quickCheck` set, no scenarios), so the dashboards and the Unreachable tab treat it
+like any other not-live result. The check uses the browser's host-resolver rules, so tests
+and the browser see the same hosts.
+
+**Health record (per site, `data/sites/health.json`; a `SiteHealth` item in DynamoDB later).**
+Every stored scan, and every standalone check, adds an event:
+
+| Outcome | When |
+|---|---|
+| fail | dead or offline: no DNS, refused or failed connection, timeout, TLS, 404/410, parked, no site on the host, broken redirect, 5xx |
+| ok | the site answered: a normal page, bot protection, sign-in, or a redirect to a working site |
+| neutral | scanner error; a quick check that got an answer, or none for another reason (the browser scan decides) |
+
+A success resets the count. Because every location's scan adds events, a site that works
+from one location breaks the run, so geo-blocking alone never marks a site dead.
+
+**State.** `active`, then `failing` (1 or more failures in a row), then `dead` after
+`DEAD_AFTER_FAILURES` (3) failures spanning at least `DEAD_AFTER_DAYS` (2) days. Requiring
+the days as well as the count matters: three passes run on the same day, so a one-day
+outage would otherwise mark a site dead. Dead sites are not deleted. Passes skip them
+(unless picked one by one), and the Sites list hides them by default. A person can mark a
+site dead by hand, with a note.
+
+**Coming back.** A recheck (one site, or every dead site) runs the quick check and then,
+if the site answered, one real browser load. A parked page, a hosting "no site here" page,
+a 404 or a 5xx keeps the site dead. A working page, a bot wall or a sign-in page restores it,
+and the next pass scans it. A site marked dead by hand comes back only by hand
+(*Bring back*), so a "check all" can't undo a retirement.
+
+**Cloud (§3).** The dispatcher drops dead sites from the sweep. A small weekly job, a Lambda
+using the same quick check, rechecks the dead ones, and restores them only after a regional
+scanner's browser load confirms them.
+
 ### 5.7 Cost per site scan, and what it means for frequency
 
 Prices are AWS on-demand list prices for `eu-central-1` and `us-west-1`
@@ -1286,6 +1332,8 @@ jurisdiction; link checks (privacy, cookie-policy, Do Not Sell and banner links 
 in the scan's browser); and site-list import that can add and update or replace, with
 a change preview. Rules version `2026-12-r3`. Both new check groups can be turned off
 (`DARK_PATTERN_CHECKS`, `LINK_CHECKS`) if they cost too much scan time.
+
+Added since (v0.15): the quick reachability check and dead-site lifecycle (§5.6a).
 
 Built in milestones:
 

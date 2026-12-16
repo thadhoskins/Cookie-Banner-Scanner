@@ -15,6 +15,9 @@ process.env.TRACKER_HOSTS_EXTRA = "tracker.test/fbq.js=Test Ads:marketing,tracke
 process.env.EGRESS_SERVICES = `onetrust=http://127.0.0.1:${fx.port}/egress/otgeo,ipinfo=http://127.0.0.1:${fx.port}/egress/ipinfo`;
 process.env.SETTLE_MS = "1200";
 process.env.MAX_PAGES = "4";
+// Dead after 2 failures, with no minimum span, so the test needn't wait days.
+process.env.DEAD_AFTER_FAILURES = "2";
+process.env.DEAD_AFTER_DAYS = "0";
 
 const { parseSitesCsv } = await import("../../scanner/sites");
 const { scanSite } = await import("../../scanner/scan");
@@ -23,7 +26,7 @@ const { closeBrowser } = await import("../../scanner/browser");
 const { pass } = await import("../../scanner/config");
 const { loadLatest } = await import("../../scanner/store");
 
-const csv = ["url,business_unit", ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f", "site-g", "site-h", "site-i", "site-k", "site-l"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
+const csv = ["url,business_unit", `${fx.flaky.url("flaky.test")},Test`, ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f", "site-g", "site-h", "site-i", "site-k", "site-l"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
 const { sites } = parseSitesCsv(csv);
 const site = (h: string) => sites.find((s) => s.host.startsWith(h))!;
 const ids = (scan: { findings: { checkId: string; subject: string }[] }) => scan.findings.map((f) => `${f.checkId}:${f.subject}`);
@@ -214,4 +217,68 @@ test("a pass pauses when the location is wrong, then resumes", async () => {
   assert.equal(r2.state, "done", r2.log.join("\n"));
   assert.equal(r2.completed.length, 2);
   assert.ok(loadLatest().some((s) => s.runId === r.id && s.jurisdiction === "EU"));
+});
+
+test("dead sites: the quick check skips a site that refuses connections, it is marked dead, then a recheck brings it back", async () => {
+  const health = await import("../../scanner/health");
+  const { checkSites, recheckSite } = await import("../../scanner/quickcheck");
+  const flaky = site("flaky");
+  fx.geo.country = "DE"; fx.geo.state = "";
+  await fx.flaky.set("down");
+
+  const r1 = await startPass({ passId: "eu", sites: [flaky, site("site-b")] }).done;
+  assert.equal(r1.state, "done", r1.log.join("\n"));
+  assert.ok(r1.log.some((l) => /\[quick check\] .*flaky\.test.* skipped: .*connection refused/.test(l)), r1.log.join("\n"));
+  const skipped = loadLatest().find((s) => s.siteId === flaky.id && s.jurisdiction === "EU")!;
+  assert.equal(skipped.runId, r1.id);
+  assert.equal(skipped.status, "not-live");
+  assert.equal(skipped.quickCheck?.failure, "refused");
+  assert.equal(skipped.scenarios.length, 0, "no browser scan");
+  assert.equal(health.getHealth(flaky.id).state, "failing");
+  assert.equal(health.getHealth(site("site-b").id).state, "active");
+
+  const r2 = await startPass({ passId: "eu", sites: [flaky] }).done;
+  assert.ok(r2.log.some((l) => /marked dead/.test(l)), r2.log.join("\n"));
+  assert.equal(health.getHealth(flaky.id).state, "dead");
+  const { buildUnreachable } = await import("../../scanner/reachability");
+  const row = buildUnreachable([flaky], loadLatest(), [], health.loadHealth()).rows[0];
+  assert.ok(row.tags.includes("marked-dead") && row.tags.includes("quick-check") && row.tags.includes("connection"), row.tags.join());
+  assert.equal(row.health?.state, "dead");
+
+  const r3 = await startPass({ passId: "eu", sites: [flaky] }).done;
+  assert.deepEqual(r3.siteIds, [], "passes skip dead sites");
+  assert.ok(r3.log.some((l) => /Skipped 1 site\(s\) marked dead/.test(l)));
+
+  // Still down: the recheck says so and the site stays dead.
+  const still = await recheckSite(flaky);
+  assert.equal(still.back, false);
+  assert.equal(still.health.state, "dead");
+
+  // Answers, but with a parked page: the browser load catches it.
+  await fx.flaky.set("parked");
+  const parked = await recheckSite(flaky);
+  assert.equal(parked.back, false, parked.detail);
+  assert.match(parked.detail, /Parked/);
+  assert.equal(parked.health.state, "dead");
+
+  // Back for real: "Recheck dead sites" restores it.
+  await fx.flaky.set("up");
+  const rows = await checkSites([flaky], "dead");
+  assert.equal(rows[0].result, "back", rows[0].detail);
+  assert.equal(health.getHealth(flaky.id).state, "active");
+
+  // Marked dead by hand: a recheck that finds it working leaves it dead; Bring back restores it.
+  health.setManual(flaky.id, "mark-dead", "retired");
+  const manual = await recheckSite(flaky);
+  assert.equal(manual.back, true);
+  assert.equal(manual.restored, false);
+  assert.equal(manual.health.state, "dead");
+  assert.equal(health.setManual(flaky.id, "restore").state, "active");
+
+  // The quick check on its own (the "Check reachability" button) counts refused as a failure.
+  await fx.flaky.set("down");
+  const quick = await checkSites([flaky, site("site-b")], "active");
+  assert.deepEqual(quick.map((r) => [r.siteId === flaky.id ? "flaky" : "b", r.result]).sort(), [["b", "answers"], ["flaky", "down"]]);
+  assert.equal(health.getHealth(flaky.id).state, "failing");
+  await fx.flaky.set("up");
 });

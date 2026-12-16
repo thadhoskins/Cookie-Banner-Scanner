@@ -1,6 +1,8 @@
 import { closeBrowser } from "./browser";
 import { SETTINGS, jurisdiction, pass as passDef } from "./config";
 import { checkEgress, verifyEgress } from "./egress";
+import { deadSiteIds, recordScan, transition } from "./health";
+import { quickCheck, quickCheckScan } from "./quickcheck";
 import { scanSite } from "./scan";
 import { loadRun, newRunId, saveRun, saveScan } from "./store";
 import type { RunInfo, Site, SiteScan } from "./types";
@@ -12,6 +14,10 @@ export interface PassOptions {
   resumeRunId?: string;
   freshCrawl?: boolean;
   concurrency?: number;
+  /** Plain HTTP check first; skip sites with no DNS or that refuse connections. Default SETTINGS.quickCheck. */
+  quickCheck?: boolean;
+  /** Scan sites marked dead too (normally skipped). */
+  includeDead?: boolean;
   onLog?: (line: string) => void;
   onScan?: (scan: SiteScan) => void;
 }
@@ -29,7 +35,8 @@ export function startPass(opts: PassOptions): PassHandle {
   if (opts.resumeRunId && !prior) throw new Error(`Run ${opts.resumeRunId} not found`);
   if (prior && prior.passId !== p.id) throw new Error(`Run ${prior.id} is a ${prior.passId} pass, not ${p.id}`);
 
-  const owned = opts.sites.filter((s) => s.trimbleOwned);
+  const dead = opts.includeDead ? new Set<string>() : deadSiteIds();
+  const owned = opts.sites.filter((s) => s.trimbleOwned && !dead.has(s.id));
   const run: RunInfo = prior ?? {
     id: newRunId(p.id), passId: p.id, jurisdiction: j.id, startedAt: new Date().toISOString(), state: "running",
     siteIds: owned.map((s) => s.id), completed: [], failed: [], progress: [], log: [],
@@ -49,6 +56,8 @@ export function startPass(opts: PassOptions): PassHandle {
 
   const done = (async (): Promise<RunInfo> => {
     for (const s of opts.sites.filter((x) => !x.trimbleOwned)) log(`Skipped ${s.url}: not marked Trimble-owned`);
+    const deadSkipped = opts.sites.filter((x) => x.trimbleOwned && dead.has(x.id));
+    if (deadSkipped.length) log(`Skipped ${deadSkipped.length} site(s) marked dead (recheck them on the Unreachable tab): ${deadSkipped.map((s) => s.host).join(", ")}`);
     log(`${p.label} → ${j.name}. Network expected: ${p.network}.`);
 
     const egressOk = async (): Promise<boolean> => {
@@ -75,6 +84,28 @@ export function startPass(opts: PassOptions): PassHandle {
     log(`${queue.length} site(s) to scan, ${run.completed.length} already done.`);
     run.failed = run.failed.filter((id) => !queue.includes(id));
     save();
+
+    const store = (scan: SiteScan, prefix: string) => {
+      saveScan(scan);
+      const { before, after } = recordScan(scan);
+      const t = transition(before, after);
+      if (t) log(`${prefix} ${scan.siteUrl}: ${t}`);
+      opts.onScan?.(scan);
+      run.completed.push(scan.siteId);
+    };
+
+    if ((opts.quickCheck ?? SETTINGS.quickCheck) && queue.length) {
+      log(`Quick check: one plain request to each of ${queue.length} site(s)...`);
+      const results = await quickCheck(queue.map((id) => byId.get(id)!), { cancelled: () => cancelled });
+      const skip = results.filter((r) => r.skip);
+      for (const r of skip) {
+        queue.splice(queue.indexOf(r.site.id), 1);
+        store(quickCheckScan(r, p, run.id, run.egress), "[quick check]");
+        log(`[quick check] ${r.site.url} → skipped: ${r.probe.detail}`);
+      }
+      log(`Quick check: ${results.length - skip.length} answered or need the browser to tell, ${skip.length} skipped (no DNS or connection refused).`);
+      save();
+    }
 
     const inFlightHosts = new Set<string>();
     let sinceCheck = 0;
@@ -105,9 +136,7 @@ export function startPass(opts: PassOptions): PassHandle {
         log(`[w${n}] ${site.url}`);
         try {
           const scan = await scanSite(site, p, { runId: run.id, egress: run.egress, maxPages: opts.maxPages, freshCrawl: opts.freshCrawl, onStep: step });
-          saveScan(scan);
-          opts.onScan?.(scan);
-          run.completed.push(site.id);
+          store(scan, `[w${n}]`);
           log(`[w${n}] ${site.url} → ${scan.status} (${scan.findings.filter((f) => f.severity !== "info").length} finding(s), CMP ${scan.cmpVendor})`);
         } catch (e: any) {
           run.failed.push(site.id);

@@ -6,7 +6,11 @@ import type { AddressInfo } from "node:net";
 export const OT_DOMAIN_ID = "0190aaaa-bbbb-cccc-dddd-eeeeffff0001";
 export const OT_RULES = { EU: "0190aaaa-0000-0000-0000-0000000000e1", US: "0190aaaa-0000-0000-0000-0000000000c1", DEFAULT: "0190aaaa-0000-0000-0000-0000000000d1" };
 
-export interface Fixture { port: number; geo: { country: string; state: string }; close: () => Promise<void>; url: (host: string, p?: string) => string }
+export interface Fixture {
+  port: number; geo: { country: string; state: string }; close: () => Promise<void>; url: (host: string, p?: string) => string;
+  /** A site on its own port that can go down (connection refused), come back, or show a parked page. */
+  flaky: { url: (host: string) => string; set: (mode: "up" | "down" | "parked") => Promise<void> };
+}
 
 const page = (title: string, body: string, head = "") => `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title>${head}</head><body>${body}</body></html>`;
 
@@ -217,8 +221,27 @@ export async function startFixtures(): Promise<Fixture> {
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   port = (server.address() as AddressInfo).port;
+
+  let flakyMode: "up" | "down" | "parked" = "up";
+  const flakyServer = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(flakyMode === "parked" ? page("example.test is for sale", "<p>Buy this domain. This domain is parked free.</p>")
+      : page("Flaky site", `<h1>Back online</h1><a href="/about">About</a><a href="/privacy">Privacy</a>`));
+  });
+  await new Promise<void>((r) => flakyServer.listen(0, "127.0.0.1", () => r()));
+  const flakyPort = (flakyServer.address() as AddressInfo).port;
+  const listening = () => flakyServer.listening;
+  const setFlaky = async (mode: "up" | "down" | "parked") => {
+    flakyMode = mode;
+    if (mode === "down" && listening()) await new Promise<void>((r) => { flakyServer.closeAllConnections?.(); flakyServer.close(() => r()); });
+    if (mode !== "down" && !listening()) await new Promise<void>((r) => flakyServer.listen(flakyPort, "127.0.0.1", () => r()));
+  };
   return {
     port, geo, url: u,
-    close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }),
+    flaky: { url: (host) => `http://${host}:${flakyPort}/`, set: setFlaky },
+    close: async () => {
+      if (listening()) await new Promise<void>((r) => { flakyServer.closeAllConnections?.(); flakyServer.close(() => r()); });
+      await new Promise<void>((r) => { server.closeAllConnections?.(); server.close(() => r()); });
+    },
   };
 }

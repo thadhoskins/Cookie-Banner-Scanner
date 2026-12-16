@@ -282,6 +282,8 @@ export interface SiteScan {
   finishedAt: string;
   error?: string;
   ruleSetVersion: string;
+  /** Set when the quick reachability check skipped the browser scan (no DNS, or connection refused). */
+  quickCheck?: { detail: string; failure: string };
 }
 
 export interface RunInfo {

@@ -21,7 +21,7 @@ interface Ctx {
   refresh: () => void;
   passes: PassDef[];
   activeRun: RunLite | null;
-  start: (opts: { passId: string; siteIds?: string[]; maxPages?: number }) => Promise<void>;
+  start: (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean }) => Promise<void>;
 }
 const LocalScanContext = createContext<Ctx | null>(null);
 const useLocalScan = () => useContext(LocalScanContext);
@@ -80,7 +80,7 @@ export function LocalScanProvider({ enabled, passes, activeRunId, children }: { 
     return () => { live = false; clearInterval(t); };
   }, [runId]);
 
-  const start = useCallback(async (opts: { passId: string; siteIds?: string[]; maxPages?: number }) => {
+  const start = useCallback(async (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean }) => {
     const r = await json<RunLite>("/api/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(opts) });
     setRunId(r.id);
     setActiveRun(r);
@@ -141,13 +141,21 @@ export function RunIndicator() {
 }
 
 /** "Scan now": starts the pass that matches this machine's current location. */
-export function ScanNowButton({ siteId, siteName, totalSites, defaultMaxPages, label = "Scan now", compact }: {
-  siteId?: string; siteName?: string; totalSites?: number; defaultMaxPages: number; label?: string; compact?: boolean;
+export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, defaultMaxPages, defaultQuickCheck = true, label = "Scan now", compact }: {
+  siteId?: string; siteName?: string; totalSites?: number; deadSites?: number; defaultMaxPages: number; defaultQuickCheck?: boolean; label?: string; compact?: boolean;
 }) {
   const ctx = useLocalScan();
   const [open, setOpen] = useState(false);
   const [scope, setScope] = useState<"site" | "all">(siteId ? "site" : "all");
   const [maxPages, setMaxPages] = useState(String(defaultMaxPages));
+  const [quick, setQuick] = useState(defaultQuickCheck);
+  // Rechecks and "Mark as dead" change this while the page is open, so read it again on open.
+  const [deadNow, setDeadNow] = useState<number | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    json<{ deadSites?: number }>("/api/meta").then((m) => setDeadNow(m.deadSites ?? 0)).catch(() => undefined);
+  }, [open]);
+  const dead = deadNow ?? deadSites;
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
   useEffect(() => { setScope(siteId ? "site" : "all"); }, [siteId]);
@@ -160,7 +168,7 @@ export function ScanNowButton({ siteId, siteName, totalSites, defaultMaxPages, l
     if (!matched) return;
     setBusy(true); setMsg(null);
     try {
-      await start({ passId: matched.id, siteIds: scope === "site" && siteId ? [siteId] : undefined, maxPages: Number(maxPages) || undefined });
+      await start({ passId: matched.id, siteIds: scope === "site" && siteId ? [siteId] : undefined, maxPages: Number(maxPages) || undefined, quickCheck: quick });
       setOpen(false);
       window.location.hash = "/runs";
     } catch (e: any) { setMsg(e.message); }
@@ -197,8 +205,13 @@ export function ScanNowButton({ siteId, siteName, totalSites, defaultMaxPages, l
             {siteId && (
               <label className="flex items-center gap-2"><input type="radio" checked={scope === "site"} onChange={() => setScope("site")} /> This site{siteName ? ` (${siteName})` : ""}</label>
             )}
-            <label className="flex items-center gap-2"><input type="radio" checked={scope === "all"} onChange={() => setScope("all")} /> All sites{totalSites !== undefined ? ` (${totalSites})` : ""}</label>
+            <label className="flex items-center gap-2"><input type="radio" checked={scope === "all"} onChange={() => setScope("all")} /> All sites{totalSites !== undefined ? ` (${totalSites - dead})` : ""}</label>
+            {scope === "all" && dead > 0 && <p className="pl-6 text-xs text-zinc-500">{dead} site(s) marked dead are skipped. Recheck them on the Unreachable tab.</p>}
           </fieldset>
+          <label className="mb-3 flex items-start gap-2 text-xs text-zinc-600">
+            <input type="checkbox" className="mt-0.5" checked={quick} onChange={(e) => setQuick(e.target.checked)} />
+            <span>Quick check first: one plain request to each site, and skip the ones whose name doesn't resolve or that refuse connections.</span>
+          </label>
           <label className="mb-3 flex items-center gap-2 text-xs text-zinc-600">
             Pages per site
             <input type="number" min={1} max={50} value={maxPages} onChange={(e) => setMaxPages(e.target.value)} className="w-16 rounded border border-zinc-300 px-2 py-1 text-sm" />

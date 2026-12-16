@@ -3,6 +3,7 @@
 //   npm run inventory -- domains.csv dns.csv [--not-owned rogue.csv] [--probe] [--out data/sites/inventory.csv]
 //   npm run egress -- [--pass california]
 //   npm run scan -- --pass texas [--sites data/sites/trial.csv] [--only id1,id2] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
+//   npm run check [-- --dead] [--site <id|host>] [--mark-dead <id|host> [--note "..."]] [--restore <id|host>] [--list]
 //   npx tsx cli.ts report [--jurisdiction EU]
 //   npm run rescore            (re-apply the current rules to stored scans; no rescanning)
 import fs from "node:fs";
@@ -12,7 +13,7 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flag = (name: string) => argv.includes(`--${name}`);
 const opt = (name: string) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : undefined; };
-const VALUE_FLAGS = ["--not-owned", "--out", "--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction"];
+const VALUE_FLAGS = ["--not-owned", "--out", "--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction", "--site", "--mark-dead", "--restore", "--note"];
 const positional = argv.slice(1).filter((a, i, arr) => !a.startsWith("--") && !VALUE_FLAGS.includes(arr[i - 1]));
 
 if (flag("headful")) process.env.HEADFUL = "true";
@@ -139,6 +140,48 @@ async function main() {
       if (run.state === "done") console.log("See results: run npm run dev and open the address it prints (default http://localhost:4300).");
       process.exit(run.state === "done" ? 0 : 2);
     }
+    case "check": {
+      const health = await import("./scanner/health");
+      const { checkSites } = await import("./scanner/quickcheck");
+      const { closeBrowser } = await import("./scanner/browser");
+      const all = sitesMod.loadSites();
+      const find = (k: string) => {
+        const s = all.find((x) => x.id === k || x.host === k || x.url === k);
+        if (!s) { console.error(`Not in the site list: ${k}`); process.exit(1); }
+        return s;
+      };
+      const rules = health.healthRules();
+      if (opt("mark-dead") || opt("restore")) {
+        const s = find((opt("mark-dead") ?? opt("restore"))!);
+        const h = health.setManual(s.id, opt("mark-dead") ? "mark-dead" : "restore", opt("note"));
+        console.log(`${s.url}: ${h.state}${h.deadReason ? ` (${h.deadReason})` : ""}`);
+        return;
+      }
+      const map = health.loadHealth();
+      if (flag("list")) {
+        const rows = all.map((s) => ({ s, h: map[s.id] })).filter((x) => x.h && x.h.state !== "active");
+        if (!rows.length) console.log("No sites are failing or dead.");
+        for (const { s, h } of rows) console.log(`${h!.state.padEnd(8)} ${String(h!.failures).padStart(2)}/${rules.failures}  ${s.url}${h!.deadReason ? `  ${h!.deadReason}` : ""}`);
+        return;
+      }
+      const dead = health.deadSiteIds(map);
+      const one = opt("site");
+      const scope = flag("dead") || (one && dead.has(find(one).id)) ? "dead" : "active";
+      const sites = one ? [find(one)] : all.filter((s) => s.trimbleOwned && (scope === "dead" ? dead.has(s.id) : !dead.has(s.id)));
+      if (!sites.length) { console.log(scope === "dead" ? "No sites are marked dead." : "No sites to check."); return; }
+      console.log(scope === "dead"
+        ? `Rechecking ${sites.length} dead site(s): a plain request, then a browser load if it answers...`
+        : `Quick check of ${sites.length} site(s): one plain request each (dead after ${rules.failures} failures in a row${rules.days ? ` over ${rules.days}+ days` : ""})...`);
+      const rows = await checkSites(sites, scope, {
+        onRow: (r, d, t) => console.log(`${String(d).padStart(4)}/${t} ${r.result.padEnd(14)} ${r.url}  ${r.detail}${r.change ? `  → ${r.change}` : ""}`),
+      });
+      await closeBrowser();
+      const count = (k: string) => rows.filter((r) => r.result === k).length;
+      console.log(scope === "dead"
+        ? `\nBack and restored: ${count("back")} · answers but marked dead by hand: ${count("answers-manual")} · still dead: ${count("still-dead")}`
+        : `\nAnswered: ${count("answers")} · no answer (the browser scan will still try): ${count("no-answer")} · down (no DNS or refused; passes skip these): ${count("down")}`);
+      return;
+    }
     case "report": {
       const { loadLatest } = await import("./scanner/store");
       const j = opt("jurisdiction");
@@ -150,7 +193,7 @@ async function main() {
       return;
     }
     default:
-      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | scan --pass <texas|california|eu> [--sites file.csv] [--only ids] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
+      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <texas|california|eu> [--sites file.csv] [--only ids] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
   }
 }
 

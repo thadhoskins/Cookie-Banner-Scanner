@@ -1,0 +1,156 @@
+// Site health: counts failed scans and checks per site, and marks a site dead after
+// SETTINGS.deadAfterFailures failures in a row spread over at least SETTINGS.deadAfterDays.
+//
+// - A failure is a scan or check that found the site dead or offline (no DNS, refused, timed
+//   out, certificate, 404/410, parked, no site on the host, broken redirect, 5xx).
+// - Bot walls, sign-in pages and redirects to a working site are successes: the site answered.
+//   Scanner errors change nothing.
+// - Any success resets the count, so a site that answers from one location and not from
+//   another is never marked dead.
+// - Dead sites stay in the list with their history; passes skip them. A recheck that finds the
+//   site back restores it, unless someone marked it dead by hand (then only "Bring back" does).
+import fs from "node:fs";
+import path from "node:path";
+import { SETTINGS } from "./config";
+import { REACH_TAGS, classifyScan, type ReachTag } from "./reachability";
+import type { SiteScan } from "./types";
+
+export type HealthState = "active" | "failing" | "dead";
+export type HealthSource = "scan" | "quick-check" | "recheck" | "manual";
+export type HealthOutcome = "ok" | "fail" | "neutral";
+
+export interface HealthEvent {
+  at: string;
+  source: HealthSource;
+  outcome: HealthOutcome;
+  jurisdiction?: string;
+  runId?: string;
+  tags: ReachTag[];
+  detail?: string;
+}
+
+export interface SiteHealth {
+  siteId: string;
+  state: HealthState;
+  /** Failures in a row since the last success. */
+  failures: number;
+  firstFailureAt?: string;
+  lastFailureAt?: string;
+  lastOkAt?: string;
+  deadSince?: string;
+  deadBy?: "auto" | "manual";
+  deadReason?: string;
+  restoredAt?: string;
+  /** Newest last; capped. */
+  events: HealthEvent[];
+}
+
+export interface HealthRules { failures: number; days: number }
+export const healthRules = (): HealthRules => ({ failures: SETTINGS.deadAfterFailures, days: SETTINGS.deadAfterDays });
+
+/** Tags that mean the site is dead or offline. */
+export const FAIL_TAGS: ReachTag[] = ["dns", "connection", "timeout", "tls", "not-found", "parked", "no-site", "broken-redirect", "server-error"];
+const FAIL = new Set<ReachTag>(FAIL_TAGS);
+/** Tags that mean the site answered, even though it couldn't be scanned. */
+const ANSWERED = new Set<ReachTag>(["bot-blocked", "sign-in", "redirects-away"]);
+const MAX_EVENTS = 40;
+const DAY = 86_400_000;
+
+export const newHealth = (siteId: string): SiteHealth => ({ siteId, state: "active", failures: 0, events: [] });
+
+/** What one scan says about a site's health. */
+export function eventForScan(scan: SiteScan): HealthEvent {
+  const c = classifyScan(scan);
+  const outcome: HealthOutcome = c.reachable ? "ok" : c.tags.some((t) => FAIL.has(t)) ? "fail" : c.tags.some((t) => ANSWERED.has(t)) ? "ok" : "neutral";
+  return {
+    at: scan.finishedAt, source: scan.quickCheck ? "quick-check" : "scan", outcome, jurisdiction: scan.jurisdiction, runId: scan.runId,
+    tags: c.tags, detail: c.reachable ? undefined : c.reason,
+  };
+}
+
+const failDetail = (tags: ReachTag[]) => tags.filter((t) => FAIL.has(t)).map((t) => REACH_TAGS[t].label.toLowerCase()).join(", ") || "failed";
+
+/** Apply one event. Pure: returns a new record. */
+export function applyEvent(prev: SiteHealth, ev: HealthEvent, rules: HealthRules = healthRules()): SiteHealth {
+  const h: SiteHealth = { ...prev, events: [...prev.events, ev].slice(-MAX_EVENTS) };
+  if (ev.outcome === "ok") {
+    h.lastOkAt = ev.at;
+    h.failures = 0;
+    h.firstFailureAt = h.lastFailureAt = undefined;
+    if (h.state === "failing") h.state = "active";
+    if (h.state === "dead" && h.deadBy !== "manual" && ev.source !== "manual") {
+      h.state = "active";
+      h.restoredAt = ev.at;
+      h.deadSince = h.deadBy = h.deadReason = undefined;
+    }
+  } else if (ev.outcome === "fail") {
+    h.failures += 1;
+    h.firstFailureAt ??= ev.at;
+    h.lastFailureAt = ev.at;
+    if (h.state !== "dead") {
+      const span = Date.parse(h.lastFailureAt) - Date.parse(h.firstFailureAt);
+      if (h.failures >= rules.failures && span >= rules.days * DAY) {
+        h.state = "dead";
+        h.deadSince = ev.at;
+        h.deadBy = "auto";
+        h.deadReason = `${h.failures} failed scans/checks in a row since ${h.firstFailureAt.slice(0, 10)} (${failDetail(ev.tags)})`;
+      } else h.state = "failing";
+    }
+  }
+  return h;
+}
+
+/** Mark dead by hand, or bring back. */
+export function applyManual(prev: SiteHealth, action: "mark-dead" | "restore", note?: string, at = new Date().toISOString()): SiteHealth {
+  const ev: HealthEvent = { at, source: "manual", outcome: "neutral", tags: [], detail: action === "mark-dead" ? `Marked dead by hand${note ? `: ${note}` : ""}` : `Brought back by hand${note ? `: ${note}` : ""}` };
+  const h: SiteHealth = { ...prev, events: [...prev.events, ev].slice(-MAX_EVENTS) };
+  if (action === "mark-dead") {
+    h.state = "dead"; h.deadSince = at; h.deadBy = "manual"; h.deadReason = note ? `Marked dead by hand: ${note}` : "Marked dead by hand";
+  } else {
+    h.state = "active"; h.restoredAt = at; h.failures = 0;
+    h.firstFailureAt = h.lastFailureAt = h.deadSince = h.deadBy = h.deadReason = undefined;
+  }
+  return h;
+}
+
+// ---------------------------------------------------------------- storage
+
+const file = () => path.join(SETTINGS.dataDir, "sites", "health.json");
+
+export function loadHealth(): Record<string, SiteHealth> {
+  try { return JSON.parse(fs.readFileSync(file(), "utf8")); } catch { return {}; }
+}
+
+function saveHealth(all: Record<string, SiteHealth>) {
+  fs.mkdirSync(path.dirname(file()), { recursive: true });
+  const tmp = `${file()}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(all, null, 1));
+  fs.renameSync(tmp, file());
+}
+
+export const getHealth = (siteId: string): SiteHealth => loadHealth()[siteId] ?? newHealth(siteId);
+
+function update(siteId: string, fn: (h: SiteHealth) => SiteHealth): { before: SiteHealth; after: SiteHealth } {
+  const all = loadHealth();
+  const before = all[siteId] ?? newHealth(siteId);
+  const after = fn(before);
+  all[siteId] = after;
+  saveHealth(all);
+  return { before, after };
+}
+
+export const recordEvent = (siteId: string, ev: HealthEvent) => update(siteId, (h) => applyEvent(h, ev));
+export const recordScan = (scan: SiteScan) => recordEvent(scan.siteId, eventForScan(scan));
+export const setManual = (siteId: string, action: "mark-dead" | "restore", note?: string) => update(siteId, (h) => applyManual(h, action, note)).after;
+
+export function deadSiteIds(all = loadHealth()): Set<string> {
+  return new Set(Object.values(all).filter((h) => h.state === "dead").map((h) => h.siteId));
+}
+
+/** One line for logs: "now failing (2 of 3)", "marked dead", "back". */
+export function transition(before: SiteHealth, after: SiteHealth, rules = healthRules()): string | undefined {
+  if (before.state !== "dead" && after.state === "dead") return `marked dead (${after.deadReason})`;
+  if (before.state === "dead" && after.state !== "dead") return "back: restored to the scan list";
+  if (after.state === "failing" && after.failures !== before.failures) return `failing (${after.failures} of ${rules.failures} in a row${rules.days ? `, over ${rules.days}+ days` : ""})`;
+  return undefined;
+}

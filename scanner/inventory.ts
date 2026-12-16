@@ -10,7 +10,7 @@
 // every row, so people can review it and change their minds before importing.
 import { parse } from "csv-parse/sync";
 import { getDomain } from "tldts";
-import { SETTINGS } from "./config";
+import { probeHost, type FetchLike, type ProbeResult } from "./probe";
 
 export type CandidateSource = "registrar" | "dns" | "redirect-target" | "not-owned";
 
@@ -138,69 +138,7 @@ export function mergeCandidates(...lists: Candidate[][]): Candidate[] {
 
 // ---------------------------------------------------------------- liveness probe
 
-export interface ProbeResult {
-  state: "live" | "redirect" | "not-live" | "not-html" | "error";
-  status?: number;
-  finalUrl?: string;
-  detail: string;
-}
-
-type FetchLike = (url: string, init: { method: string; redirect: "manual"; headers: Record<string, string>; signal: AbortSignal }) =>
-  Promise<{ status: number; headers: { get(n: string): string | null } }>;
-
-const PROBE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
-
-function errorText(e: unknown): string {
-  const err = e as { name?: string; message?: string; cause?: { code?: string; message?: string } };
-  if (err?.name === "AbortError" || err?.name === "TimeoutError") return "timed out";
-  const code = err?.cause?.code;
-  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "name does not resolve";
-  if (code === "ECONNREFUSED") return "connection refused";
-  if (code === "ECONNRESET") return "connection reset";
-  if (code && /CERT|SSL|TLS/i.test(code)) return `certificate problem (${code})`;
-  return code || err?.cause?.message || err?.message || String(e);
-}
-
-/** One GET to the home page, following up to 6 redirects by hand so each hop is seen. */
-export async function probeHost(host: string, opts: { fetch?: FetchLike; timeoutMs?: number; scheme?: string } = {}): Promise<ProbeResult> {
-  const doFetch = (opts.fetch ?? (globalThis.fetch as unknown as FetchLike));
-  const timeoutMs = opts.timeoutMs ?? 12_000;
-  const headers: Record<string, string> = { "User-Agent": PROBE_UA, Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9" };
-  if (SETTINGS.markerHeader) headers[SETTINGS.markerHeaderName] = "1";
-  const attempt = async (start: string): Promise<ProbeResult> => {
-    let url = start;
-    const after = () => (url !== start ? ` after redirect to ${url}` : "");
-    for (let hop = 0; hop <= 6; hop++) {
-      const res = await doFetch(url, { method: "GET", redirect: "manual", headers, signal: AbortSignal.timeout(timeoutMs) });
-      const loc = res.headers.get("location");
-      if (res.status >= 300 && res.status < 400 && loc) { url = new URL(loc, url).toString(); continue; }
-      const finalHost = new URL(url).host.toLowerCase();
-      const type = res.headers.get("content-type") || "";
-      if (finalHost !== host) {
-        const broken = res.status === 404 || res.status === 410 || res.status >= 500;
-        return { state: "redirect", status: res.status, finalUrl: url, detail: broken ? `redirects to ${url}, which returns ${res.status}` : `redirects to ${finalHost}` };
-      }
-      if (res.status >= 500) return { state: "error", status: res.status, finalUrl: url, detail: `server error ${res.status}${after()}` };
-      if (res.status === 404 || res.status === 410) return { state: "not-live", status: res.status, finalUrl: url, detail: `home page returns ${res.status}${after()}` };
-      if (type && !/html/i.test(type)) return { state: "not-html", status: res.status, finalUrl: url, detail: `not a web page (${type.split(";")[0]})` };
-      return { state: "live", status: res.status, finalUrl: url, detail: res.status >= 400 ? `answers ${res.status} (may need sign-in)` : `answers ${res.status}` };
-    }
-    return { state: "error", finalUrl: url, detail: "too many redirects" };
-  };
-  try {
-    return await attempt(`${opts.scheme ?? "https"}://${host}/`);
-  } catch (e) {
-    const first = errorText(e);
-    if (first === "name does not resolve") return { state: "not-live", detail: first };
-    if (opts.scheme) return { state: "not-live", detail: first };
-    try {
-      const r = await attempt(`http://${host}/`);
-      return { ...r, detail: `${r.detail}; HTTPS failed: ${first}` };
-    } catch (e2) {
-      return { state: "not-live", detail: `HTTPS: ${first}; HTTP: ${errorText(e2)}` };
-    }
-  }
-}
+export { probeHost, type ProbeResult };
 
 /** Probe every included candidate, then decide what to scan from what came back. */
 export async function probeCandidates(cands: Candidate[], opts: { concurrency?: number; fetch?: FetchLike; scheme?: string; onProgress?: (done: number, total: number) => void } = {}) {
