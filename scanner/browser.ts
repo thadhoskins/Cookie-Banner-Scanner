@@ -37,6 +37,17 @@ async function realisticUserAgent(browser: Browser): Promise<string> {
   return userAgent;
 }
 
+/**
+ * A separate context for fetching files (robots.txt, sitemaps): JavaScript off and only
+ * documents loaded, so nothing it opens can set cookies or make requests in a scan's context.
+ */
+export async function newFileContext(): Promise<BrowserContext> {
+  const browser = await getBrowser();
+  const ctx = await browser.newContext({ userAgent: await realisticUserAgent(browser), javaScriptEnabled: false });
+  await ctx.route("**/*", (route) => (route.request().resourceType() === "document" ? route.continue() : route.abort()));
+  return ctx;
+}
+
 export interface ContextOptions { gpc?: boolean }
 
 export async function newScanContext(site: Site, j: Jurisdiction, opts: ContextOptions = {}): Promise<BrowserContext> {

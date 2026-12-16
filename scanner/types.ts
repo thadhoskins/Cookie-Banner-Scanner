@@ -23,6 +23,8 @@ export type SiteStatus =
   | "unknown"
   | "not-live"
   | "not-testable"
+  /** The start page redirects to another site and the host has no pages of its own: not assessed. */
+  | "redirected"
   | "reference"
   /** Only findings that need a human check (confirmed-only counting). */
   | "needs-review";
@@ -259,6 +261,17 @@ export interface EgressInfo {
   checkedAt: string;
 }
 
+/** The start page left the listed host. */
+export interface Redirect {
+  to: string;
+  /** The listed host. */
+  from?: string;
+  /** A page of the host's own, from which the site was assessed. */
+  ownStart?: string;
+  /** Another host of the same registered domain (apex ↔ www, a subdomain ↔ the main domain). */
+  sameDomain?: boolean;
+}
+
 export interface SiteScan {
   runId: string;
   siteId: string;
@@ -282,6 +295,12 @@ export interface SiteScan {
   finishedAt: string;
   error?: string;
   ruleSetVersion: string;
+  /**
+   * The start page redirected to another host. `ownStart` is set when the host still has pages of
+   * its own (found in its sitemap); those were scanned and assessed. Without it, the site is
+   * Redirected and nothing on the target counts for it.
+   */
+  redirect?: Redirect;
   /** Set when the quick reachability check skipped the browser scan (no DNS, or connection refused). */
   quickCheck?: { detail: string; failure: string };
 }

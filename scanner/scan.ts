@@ -3,12 +3,12 @@ import path from "node:path";
 import type { BrowserContext, Page, Response } from "playwright";
 import { classifyNavError, inspectPage, type PageVerdict } from "./blocked";
 import { goto, newScanContext, settle } from "./browser";
-import { finishScoring, runChecks } from "./checks";
+import { describeRedirect, finishScoring, redirectFindings, runChecks } from "./checks";
 import { detectBanner, findAccept, findRejectFirstLayer, legalLinks, linkTargets, rejectViaPreferenceCenter, withdrawControls } from "./cmp";
 import { probeDesign } from "./darkpatterns";
 import { validateLinks } from "./links";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction } from "./config";
-import { cachedPages, linksOnPage, savePages, selectPages, sitemapUrls } from "./crawl";
+import { cachedPages, inScope, linksOnPage, savePages, selectPages, sitemapUrls } from "./crawl";
 import { Recorder, storageKeys } from "./capture";
 import { OneTrustRecorder, installGeoOverride, observeOneTrust, parseOptanonConsent } from "./onetrust";
 import type { CmpState, EgressInfo, GeoMethod, Jurisdiction, PassDef, ScenarioId, ScenarioResult, Site, SiteScan } from "./types";
@@ -21,6 +21,9 @@ export interface ScanOptions {
   /** Skip the cached crawl list and rediscover pages. */
   freshCrawl?: boolean;
 }
+
+/** runScenario: start S0 here instead of the site URL (the host's own page, after the start URL redirected away). */
+interface RunOptions extends ScanOptions { startUrl?: string }
 
 const evidenceRoot = () => path.join(SETTINGS.dataDir, "evidence");
 
@@ -44,9 +47,35 @@ function matchOtGroup(name: string, groups: Record<string, string>): string | un
   return undefined;
 }
 
-interface ScenarioRun { result: ScenarioResult; verdict: PageVerdict; discovered?: string[]; redirectedTo?: string }
+interface ScenarioRun {
+  result: ScenarioResult; verdict: PageVerdict; discovered?: string[]; redirectedTo?: string;
+  /** S0: the start page left the site, and the host has no page of its own. */
+  offSite?: boolean;
+  /** S0: the start page left the site, but this page of the host's own was found and scanned instead. */
+  ownStart?: string;
+}
 
-async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: ScenarioId, pages: string[] | null, opts: ScanOptions): Promise<ScenarioRun> {
+/**
+ * The start page redirected to another host. Look for a page the host serves itself: the
+ * sitemap (and any cached pages), up to three tries. A page counts when it loads, stays on the
+ * host and isn't blocked or dead.
+ */
+async function ownPageAfterRedirect(ctx: BrowserContext, page: Page, site: Site, known: string[]): Promise<string | undefined> {
+  const tried = new Set([site.url]);
+  const candidates = [...known, ...await sitemapUrls(ctx, site, 50).catch(() => [] as string[])]
+    .map((u) => inScope(site, u)).filter((u): u is string => !!u && !tried.has(u));
+  for (const url of [...new Set(candidates)].slice(0, 3)) {
+    const { res, err } = await goto(page, url);
+    if (err) continue;
+    const here = page.url();
+    if (new URL(here).host !== site.host || !inScope(site, here)) continue;
+    const v = await inspectPage(page, res);
+    if (v.live && !v.blocked) return here;
+  }
+  return undefined;
+}
+
+async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: ScenarioId, pages: string[] | null, opts: RunOptions): Promise<ScenarioRun> {
   const started = Date.now();
   const ctx: BrowserContext = await newScanContext(site, j, { gpc: sid === "S3" });
   const rec = new Recorder(site, parseOptanonConsent);
@@ -61,10 +90,11 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
   let verdict: PageVerdict = { live: true };
   let discovered: string[] | undefined;
   let redirectedTo: string | undefined;
+  let ownStart: string | undefined;
   let toCheck: Awaited<ReturnType<typeof linkTargets>> = [];
   try {
     const page = await ctx.newPage();
-    const home = pages?.[0] ?? site.url;
+    const home = pages?.[0] ?? opts.startUrl ?? site.url;
     rec.currentPage = home;
     opts.onStep?.(`${sid}: loading start page`);
     const { res, err, redirects } = await goto(page, home);
@@ -76,6 +106,11 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
       if (!verdict.live && end !== home) verdict.notLiveReason = `${verdict.notLiveReason} (after redirect to ${end})`;
     }
     result.pages.push(home);
+    const landedOff = (() => { try { return new URL(page.url()).host !== site.host; } catch { return false; } })();
+    if (sid === "S0" && verdict.live && verdict.blocked && landedOff) {
+      // Redirected to another site that turns the scanner away: that's the target's problem, not this site's.
+      return { result, verdict: { ...verdict, blocked: undefined }, redirectedTo: page.url(), offSite: true };
+    }
     if (!verdict.live || verdict.blocked) {
       if (verdict.blocked) result.blocked = verdict.blocked;
       const k = verdict.live ? await shot(page, opts.runId, site, `${pass.id}-${sid}-blocked`) : null;
@@ -84,6 +119,15 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
     }
     const finalHost = (() => { try { return new URL(page.url()).host; } catch { return site.host; } })();
     if (finalHost !== site.host) redirectedTo = page.url();
+    if (sid === "S0" && redirectedTo) {
+      // Only pages on this host are assessed for it. Without any, it's a redirect and nothing more.
+      // Either way this context saw the target site, so nothing more is recorded in it.
+      const k = await shot(page, opts.runId, site, `${pass.id}-${sid}-redirect`);
+      if (k) result.screenshots.push(k);
+      opts.onStep?.("S0: start page redirects away; looking for pages of its own");
+      ownStart = await ownPageAfterRedirect(ctx, page, site, pages?.slice(1) ?? []);
+      return { result, verdict, redirectedTo, offSite: !ownStart, ownStart };
+    }
 
     const banner = await detectBanner(page);
     await settle(page, SETTINGS.settleMs);
@@ -98,8 +142,11 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
 
     if (sid === "S0" && !pages) {
       opts.onStep?.("S0: finding pages to visit");
-      const candidates = redirectedTo ? [] : [...await linksOnPage(page), ...await sitemapUrls(ctx, site)];
-      discovered = selectPages(site, candidates, opts.maxPages ?? site.maxPages ?? SETTINGS.maxPages);
+      const max = opts.maxPages ?? site.maxPages ?? SETTINGS.maxPages;
+      const candidates = [...await linksOnPage(page), ...await sitemapUrls(ctx, site)];
+      discovered = selectPages(site, candidates, max + (opts.startUrl ? 1 : 0));
+      // The start URL redirects away, so the host's own page leads instead.
+      if (opts.startUrl) discovered = [opts.startUrl, ...discovered.filter((u) => u !== site.url && u !== opts.startUrl)].slice(0, max);
     }
 
     // --- The choice
@@ -220,13 +267,25 @@ export async function scanSite(site: Site, pass: PassDef, opts: ScanOptions): Pr
   };
   try {
     const cached = opts.freshCrawl ? null : cachedPages(site, maxPages);
-    const s0 = await runScenario(site, j, pass, "S0", cached, { ...opts, maxPages });
+    let s0 = await runScenario(site, j, pass, "S0", cached, { ...opts, maxPages });
+    if (s0.ownStart) {
+      // Start again from the host's own page, in a fresh browser, so nothing from the redirect target is counted.
+      const first = s0;
+      s0 = { ...(await runScenario(site, j, pass, "S0", null, { ...opts, maxPages, startUrl: first.ownStart })), redirectedTo: first.redirectedTo, ownStart: first.ownStart };
+      s0.result.redirects = first.result.redirects;
+      s0.result.screenshots.unshift(...first.result.screenshots);
+    }
     scan.live = { live: s0.verdict.live, reason: s0.verdict.notLiveReason, finalUrl: s0.verdict.finalUrl ?? s0.result.redirects?.at(-1)?.url, status: s0.verdict.status, redirects: s0.result.redirects };
     scan.scenarios.push(s0.result);
     scan.cmpVendor = s0.result.cmp.vendor;
-    if (s0.verdict.live && !s0.verdict.blocked) {
-      const pages = cached ?? s0.discovered ?? [site.url];
-      if (!cached && s0.discovered) savePages(site, maxPages, pages);
+    if (s0.redirectedTo) scan.redirect = describeRedirect(site.url, s0.redirectedTo, s0.ownStart);
+    if (s0.offSite) {
+      // Nothing of its own to assess: what the target site does isn't counted here.
+      scan.findings = redirectFindings(scan.redirect!);
+    } else if (s0.verdict.live && !s0.verdict.blocked) {
+      const pages = (s0.ownStart ? s0.discovered : cached) ?? s0.discovered ?? [site.url];
+      // Not cached when the start URL redirects away: the next scan must load the start URL again to see it.
+      if (!cached && !s0.ownStart && s0.discovered) savePages(site, maxPages, pages);
       for (const sid of j.scenarios.filter((x) => x !== "S0")) {
         const r = await runScenario(site, j, pass, sid, pages, { ...opts, maxPages });
         scan.scenarios.push(r.result);
@@ -243,7 +302,7 @@ export async function scanSite(site: Site, pass: PassDef, opts: ScanOptions): Pr
           .catch((e) => ({ screenshots: [], errors: [String(e?.message || e).split("\n")[0]] }));
       }
       const S = Object.fromEntries(scan.scenarios.map((s) => [s.scenario, s]));
-      scan.findings = runChecks({ jurisdiction: j, scenarios: S, overrideRuleId, redirectedTo: s0.redirectedTo, design: scan.design });
+      scan.findings = runChecks({ jurisdiction: j, scenarios: S, overrideRuleId, redirect: scan.redirect, design: scan.design });
     }
   } catch (e: any) {
     scan.error = String(e?.message || e).split("\n")[0];

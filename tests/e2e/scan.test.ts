@@ -26,7 +26,7 @@ const { closeBrowser } = await import("../../scanner/browser");
 const { pass } = await import("../../scanner/config");
 const { loadLatest } = await import("../../scanner/store");
 
-const csv = ["url,business_unit", `${fx.flaky.url("flaky.test")},Test`, ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f", "site-g", "site-h", "site-i", "site-k", "site-l"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
+const csv = ["url,business_unit", `${fx.flaky.url("flaky.test")},Test`, ...["site-a", "site-b", "site-c", "site-d", "site-e", "site-f", "site-g", "site-h", "site-i", "site-k", "site-l", "site-m", "site-n", "site-o"].map((h) => `${fx.url(`${h}.test`)},Test`), "http://does-not-exist.invalid/,Test"].join("\n");
 const { sites } = parseSitesCsv(csv);
 const site = (h: string) => sites.find((s) => s.host.startsWith(h))!;
 const ids = (scan: { findings: { checkId: string; subject: string }[] }) => scan.findings.map((f) => `${f.checkId}:${f.subject}`);
@@ -203,6 +203,35 @@ test("redirects: the chain is recorded, and a redirect to a dead page shows both
   assert.notEqual(l.status, "not-live");
   assert.deepEqual(l.live.redirects?.map((h) => [new URL(h.url).pathname, h.status]), [["/", 301], ["/en/", 302], ["/en/home", 200]]);
   assert.equal(classifyScan(l).reachable, true, "a same-host redirect to a working page is fine");
+});
+
+test("a site that only redirects to another site is Redirected, not assessed; one with pages of its own is assessed on those", async () => {
+  const { classifyScan } = await import("../../scanner/reachability");
+  const m = await scanSite(site("site-m"), pass("eu"), { runId: "t-eu" });
+  assert.equal(m.status, "redirected", JSON.stringify(m.findings, null, 1));
+  assert.match(m.redirect!.to, /site-a\.test/);
+  assert.equal(m.redirect!.ownStart, undefined);
+  assert.deepEqual(m.findings.map((f) => f.checkId), ["REDIRECTS_OFF_SITE"], "the target's trackers don't count here");
+  assert.equal(m.scenarios.length, 1, "no further scenarios on the target");
+  assert.ok(classifyScan(m).tags.includes("redirects-away"));
+
+  const n = await scanSite(site("site-n"), pass("eu"), { runId: "t-eu" });
+  assert.match(n.redirect!.ownStart!, /site-n\.test:\d+\/login$/);
+  assert.notEqual(n.status, "redirected");
+  assert.ok(n.scenarios.length >= 3, "all scenarios ran");
+  for (const sc of n.scenarios) assert.ok(sc.pages.every((p) => new URL(p).hostname === "site-n.test"), `${sc.scenario}: ${sc.pages}`);
+  assert.ok(!n.findings.some((f) => f.subject === "_ga" || f.subject === "Test Ads"), "site-a's trackers aren't counted");
+  assert.ok(n.findings.some((f) => f.checkId === "REDIRECTS_OFF_SITE" && /own pages/.test(f.message)));
+  assert.equal(classifyScan(n).reachable, true, "assessed on its own pages");
+
+  // Apex → www: Redirected, with a host-switch note (not a failure).
+  const o = await scanSite(sites.find((s) => s.host.startsWith("site-o"))!, pass("eu"), { runId: "t-eu" });
+  assert.equal(o.status, "redirected");
+  assert.equal(o.redirect?.sameDomain, true);
+  const sw = o.findings.find((f) => f.checkId === "HOST_SWITCH");
+  assert.ok(sw && sw.severity === "info", JSON.stringify(o.findings));
+  assert.match(sw!.message, /banner set up for site-o\.test.* may not show/);
+  assert.ok(!m.findings.some((f) => f.checkId === "HOST_SWITCH"), "a different domain is a plain redirect");
 });
 
 test("a pass pauses when the location is wrong, then resumes", async () => {

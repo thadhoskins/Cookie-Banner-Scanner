@@ -36,6 +36,8 @@ app.get("/api/meta", (_req, res) => {
     settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel, quickCheck: SETTINGS.quickCheck, dead: healthRules() },
     activeRun: active && active.run.state === "running" ? active.run.id : null,
     deadSites: deadSiteIds().size,
+    // Per jurisdiction: active sites with no scan there yet (for "Scan new sites").
+    unscanned: Object.fromEntries(JURISDICTIONS.map((j) => [j.id, unscannedSites(j.id).length])),
     // Local mode: scans run from this machine, so the dashboard shows its location and a "Scan now" button.
     localMode: process.env.SCANNER_MODE !== "cloud",
     // Default for the dashboard's "Count" switch: all findings, or confirmed findings only.
@@ -44,6 +46,13 @@ app.get("/api/meta", (_req, res) => {
 });
 
 app.get("/api/sites", (_req, res) => res.json(loadSites()));
+
+/** Sites with no scan in this jurisdiction yet: added since the last pass there. Dead and not-owned sites are left out. */
+function unscannedSites(jurisdictionId: string) {
+  const done = new Set(loadLatest().filter((s) => s.jurisdiction === jurisdictionId).map((s) => s.siteId));
+  const dead = deadSiteIds();
+  return loadSites().filter((s) => s.trimbleOwned && !dead.has(s.id) && !done.has(s.id));
+}
 
 // mode=merge (default): add new sites and update listed ones. mode=replace: the file becomes the list.
 app.post("/api/import", (req, res) => {
@@ -68,7 +77,9 @@ app.get("/api/import/template.csv", (_req, res) => {
   res.send(TEMPLATE_CSV);
 });
 
-function summary(scan: SiteScan) {
+function summary(scan: SiteScan, siteByHost?: Map<string, string>) {
+  const to = scan.redirect?.to;
+  const toHost = to ? (() => { try { return new URL(to).host; } catch { return ""; } })() : "";
   const counts: Record<string, number> = {};
   const countsConfirmed: Record<string, number> = {};
   for (const f of scan.findings) {
@@ -77,7 +88,8 @@ function summary(scan: SiteScan) {
   }
   return { status: scan.status, statusConfirmed: scan.statusConfirmed ?? scan.status, counts, countsConfirmed, runId: scan.runId, passId: scan.passId, finishedAt: scan.finishedAt, cmpVendor: scan.cmpVendor,
     pages: scan.scenarios.find((s) => s.scenario === "S0")?.pages.length ?? 0, liveReason: scan.live.reason,
-    blocked: scan.scenarios.find((s) => s.blocked)?.blocked?.detail };
+    blocked: scan.scenarios.find((s) => s.blocked)?.blocked?.detail,
+    redirect: scan.redirect ? { to: scan.redirect.to, host: toHost, ownStart: scan.redirect.ownStart, sameDomain: scan.redirect.sameDomain, siteId: siteByHost?.get(toHost) } : undefined };
 }
 
 const slimHealth = ({ events, ...h }: ReturnType<typeof getHealth>) => h;
@@ -86,9 +98,11 @@ app.get("/api/results", (_req, res) => {
   const sites = loadSites();
   const latest = loadLatest();
   const bySite = new Map<string, Record<string, ReturnType<typeof summary>>>();
+  // Whole-host sites only, so a redirect target links to the site that is that host.
+  const siteByHost = new Map(sites.filter((s) => s.pathPrefix === "/").map((s) => [s.host, s.id]));
   for (const s of latest) {
     const m = bySite.get(s.siteId) || {};
-    m[s.jurisdiction] = summary(s);
+    m[s.jurisdiction] = summary(s, siteByHost);
     bySite.set(s.siteId, m);
   }
   const known = new Set(sites.map((s) => s.id));
@@ -238,10 +252,16 @@ function begin(opts: Parameters<typeof startPass>[0]) {
 
 app.post("/api/runs", (req, res) => {
   try {
-    const { passId, siteIds, maxPages, freshCrawl, quickCheck } = req.body || {};
+    const { passId, siteIds, maxPages, freshCrawl, quickCheck, scope } = req.body || {};
     let sites = loadSites();
     const chosen = Array.isArray(siteIds) && siteIds.length > 0;
     if (chosen) sites = sites.filter((s) => siteIds.includes(s.id));
+    else if (scope === "new") {
+      const j = PASSES.find((p) => p.id === passId)?.jurisdiction;
+      if (!j) return res.status(400).json({ error: `Unknown pass "${passId}"` });
+      sites = unscannedSites(j);
+      if (!sites.length) return res.status(400).json({ error: `No new sites: every active site has been scanned in ${j}.` });
+    }
     if (!sites.length) return res.status(400).json({ error: "No sites to scan. Import a site list first." });
     // Sites picked one by one are scanned even if marked dead; a whole-list pass skips dead sites.
     res.json(begin({ passId, sites, maxPages: maxPages ? Number(maxPages) : undefined, freshCrawl: !!freshCrawl, includeDead: chosen,

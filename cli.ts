@@ -2,7 +2,8 @@
 //   npm run import -- data/sites/trial.csv [--merge] [--dry-run]   (replaces the list; --merge adds and updates)
 //   npm run inventory -- domains.csv dns.csv [--not-owned rogue.csv] [--probe] [--out data/sites/inventory.csv]
 //   npm run egress -- [--pass california]
-//   npm run scan -- --pass texas [--sites data/sites/trial.csv] [--only id1,id2] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
+//   npm run scan -- --pass texas [--sites data/sites/trial.csv] [--only id1,id2] [--new] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
+//                  (--new: only sites with no scan in that pass's location yet)
 //   npm run check [-- --dead] [--site <id|host>] [--mark-dead <id|host> [--note "..."]] [--restore <id|host>] [--list]
 //   npx tsx cli.ts report [--jurisdiction EU]
 //   npm run rescore            (re-apply the current rules to stored scans; no rescanning)
@@ -125,6 +126,14 @@ async function main() {
       if (!sites.length) { console.error("No sites. Run: npm run import -- data/sites/trial.csv"); process.exit(1); }
       const only = opt("only")?.split(",").map((s) => s.trim()).filter(Boolean);
       if (only?.length) sites = sites.filter((s) => only.includes(s.id) || only.includes(s.host));
+      if (flag("new") && !opt("resume")) {
+        const { loadLatest } = await import("./scanner/store");
+        const j = passDef(passId).jurisdiction;
+        const done = new Set(loadLatest().filter((s) => s.jurisdiction === j).map((s) => s.siteId));
+        sites = sites.filter((s) => !done.has(s.id));
+        if (!sites.length) { console.log(`No new sites: every site has been scanned in ${j}.`); return; }
+        console.log(`New sites only: ${sites.length} with no scan in ${j} yet.`);
+      }
       const { startPass } = await import("./scanner/pass");
       const p = passDef(passId);
       console.log(`\n${p.label}: ${sites.length} site(s). Network needed: ${p.network}\n`);
@@ -193,7 +202,7 @@ async function main() {
       return;
     }
     default:
-      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <texas|california|eu> [--sites file.csv] [--only ids] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
+      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <texas|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
   }
 }
 

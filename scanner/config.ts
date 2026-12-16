@@ -10,7 +10,8 @@ const EU_EEA = [
 
 /** Rule-set version recorded on every scan (bump when checks/severities change). */
 // r2: cookie lookup checks the vendor domain; findings carry a confidence level.
-export const RULE_SET_VERSION = "2026-12-r3";
+// r4: a site whose start page redirects to another host, with no pages of its own, is Redirected, not assessed.
+export const RULE_SET_VERSION = "2026-12-r4";
 
 export const JURISDICTIONS: Jurisdiction[] = [
   {

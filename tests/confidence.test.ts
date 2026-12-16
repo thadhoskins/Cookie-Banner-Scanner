@@ -9,7 +9,7 @@ process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "ccm-conf-"));
 const { classifyCookie } = await import("../scanner/kb");
 const { runChecks, statusFor, finishScoring } = await import("../scanner/checks");
 const { jurisdiction, RULE_SET_VERSION } = await import("../scanner/config");
-const { rescoreAll } = await import("../scanner/rescore");
+const { rescoreAll, rescoreScan } = await import("../scanner/rescore");
 const { saveScan, loadLatest } = await import("../scanner/store");
 
 const site = ".example.com";
@@ -111,4 +111,29 @@ test("finishScoring fills confidence on status findings", () => {
   assert.equal(scan.findings[0].confidence, "likely");
   assert.equal(scan.status, "not-live");
   assert.equal(scan.statusConfirmed, "not-live");
+});
+
+test("rescore: an old scan of a site that only redirects becomes Redirected, without the target's findings", () => {
+  const S = { S0: scen("S0", { cookies: [cookie("_ga")] }), S1: scen("S1"), S2: scen("S2") };
+  const scan: any = {
+    runId: "20261201T000000Z-eu", siteId: "old-example-com", siteUrl: "https://old.example.com/", jurisdiction: "EU", passId: "eu", geoMethod: "egress",
+    live: { live: true, redirects: [{ url: "https://old.example.com/", status: 301 }, { url: "https://www.example.com/", status: 200 }] }, scenarios: Object.values(S),
+    findings: [...runChecks({ jurisdiction: EU, scenarios: S as any }),
+      { checkId: "REDIRECTS_OFF_SITE", severity: "info", subject: "-", message: "Start page redirects to https://www.example.com/.", evidence: { finalUrl: "https://www.example.com/" }, source: "rule" }],
+    status: "non-compliant", cmpVendor: "none", startedAt: "", finishedAt: "", ruleSetVersion: "2026-12-r3",
+  };
+  assert.ok(scan.findings.some((f: any) => f.severity !== "info"), "the target's cookie made a finding");
+  rescoreScan(scan);
+  assert.equal(scan.status, "redirected");
+  assert.equal(scan.statusConfirmed, "redirected");
+  assert.deepEqual(scan.redirect, { to: "https://www.example.com/", from: "old.example.com", ownStart: undefined, sameDomain: true });
+  assert.deepEqual(scan.findings.map((f: any) => [f.checkId, f.subject]), [["REDIRECTS_OFF_SITE", "www.example.com"], ["HOST_SWITCH", "old.example.com → www.example.com"]]);
+  assert.equal(scan.findings[1].severity, "info", "a host switch is a note, not a failure");
+
+  // Redirect to a site that blocked the scanner: older scans had no finding, only the chain.
+  const blocked: any = { ...scan, findings: [{ checkId: "SCAN_BLOCKED", severity: "info", subject: "challenge", message: "", evidence: {}, source: "rule" }], redirect: undefined,
+    scenarios: [scen("S0", { blocked: { kind: "challenge", detail: "Bot challenge page" } })], status: "not-testable" };
+  rescoreScan(blocked);
+  assert.equal(blocked.status, "redirected");
+  assert.deepEqual(blocked.findings.map((f: any) => f.checkId), ["REDIRECTS_OFF_SITE", "HOST_SWITCH"]);
 });

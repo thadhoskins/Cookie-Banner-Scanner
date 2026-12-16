@@ -181,6 +181,9 @@ npm run scan -- --pass eu
 Useful options:
 
 - `--only trimble-com,www-trimble-com` scans only those sites (use the site id or host).
+- `--new` scans only sites with no scan from that pass's location yet, for example ones you
+  just added. In the dashboard: **Scan now → New sites only**, or the **Scan the new sites**
+  button that appears after an import adds sites.
 - `--max-pages 5` sets the page cap for this run.
 - `--headful` shows the browser window.
 - `--fresh-crawl` rediscovers pages instead of reusing the list from the last 7 days.
@@ -272,6 +275,31 @@ top), tags (any or all of the ones picked), organization, the location that fail
 where the problem was found, and status (dead, failing, active). Sort by any column. **Export CSV** downloads the whole report
 (not only the filtered rows). Replacing the list clears the kept list problems; adding and updating
 keeps them.
+
+### Redirects to another site
+
+Only pages on a site's own host are assessed for it. When the start URL redirects to
+another host:
+
+- **No pages of its own:** the site's status is **Redirected**, and the Sites tab shows where
+  it goes (→ host, linked when that host is in the list, otherwise marked *not listed*).
+  Nothing the target site does counts for it. The target is assessed as its own site.
+- **Pages of its own:** if the host's sitemap lists pages it serves itself (for example a
+  sign-in page), the scan starts again from that page in a fresh browser, so nothing from
+  the redirect target is counted, and the site is assessed on its own pages. The Sites tab
+  notes *start page redirects*.
+- A redirect to a page that fails is **Not live**, noted *broken redirect*.
+- A redirect that stays on the same host (for example `/` → `/en/home`) is followed and
+  scanned normally.
+
+**Host switch.** When the listed host sends visitors to another host of the same domain
+(`example.com` → `www.example.com`, or a subdomain to the main domain), the site also gets a
+*host switch* note and an info finding, *Host switch on the same domain*. A cookie banner set
+up for one host may not show, or may not keep the visitor's choice, on the other. It isn't
+a failure and doesn't change the status. The Issues tab lists every site it applies to.
+
+Scans stored before this change are re-scored when the server starts (rules `2026-12-r4`),
+so redirect-only sites change from Non-compliant to Redirected without rescanning.
 
 ### Quick check and dead sites
 

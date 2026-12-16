@@ -207,6 +207,17 @@ export async function startFixtures(): Promise<Fixture> {
         return send(404, "text/html", page("Page not found", "<h1>Page not found</h1>"));
       case "site-k.test": // Redirects to a host that no longer resolves
         return send(302, "text/html", "", { location: "http://retired-k.invalid/" });
+      case "site-o.test": // The apex sends everything to its www twin
+        return send(301, "text/html", "", { location: u("www.site-o.test", path) });
+      case "www.site-o.test":
+        return html(page("Site O", `${nav()}<h1>O ${path}</h1>${footer()}`));
+      case "site-m.test": // Nothing of its own: every URL redirects to site-a (which sets trackers)
+        return send(301, "text/html", "", { location: u("site-a.test", "/") });
+      case "site-n.test": // The start page redirects to site-a, but the host has a login page of its own
+        if (path === "/sitemap.xml") return send(200, "application/xml", `<?xml version="1.0"?><urlset><url><loc>${u("site-n.test", "/login")}</loc></url></urlset>`);
+        if (path === "/login" || path === "/help") return html(page("Sign in", `<h1>Sign in</h1><form><input name="user"><button>Sign in</button></form><a href="/help">Help</a> <a href="/privacy">Privacy</a>`));
+        if (path === "/privacy") return html(page("Privacy", "<h1>Privacy</h1>"));
+        return send(302, "text/html", "", { location: u("site-a.test", "/") });
       case "site-l.test": // Two redirects on the same host, then a working page
         if (path === "/") return send(301, "text/html", "", { location: u("site-l.test", "/en/") });
         if (path === "/en/") return send(302, "text/html", "", { location: u("site-l.test", "/en/home") });

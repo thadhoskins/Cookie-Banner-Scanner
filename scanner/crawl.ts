@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { BrowserContext, Page } from "playwright";
+import { newFileContext } from "./browser";
 import { SETTINGS } from "./config";
 import type { Site } from "./types";
 
@@ -63,25 +64,40 @@ export async function linksOnPage(page: Page): Promise<string[]> {
   return page.evaluate(() => Array.from(document.querySelectorAll("a[href]")).map((a) => (a as HTMLAnchorElement).href)).catch(() => []);
 }
 
-/** Sitemap URLs, fetched through the browser context (same network, same headers). */
-export async function sitemapUrls(ctx: BrowserContext, site: Site, limit = 500): Promise<string[]> {
+/** A text file loaded in a browser tab (the browser's network and host rules), or null. */
+async function browserText(ctx: BrowserContext, url: string, host: string): Promise<string | null> {
+  const page = await ctx.newPage();
+  try {
+    const res = await page.goto(url, { timeout: 10_000, waitUntil: "commit" });
+    // A file that redirects to another host isn't this site's.
+    return res && res.ok() && new URL(page.url()).host === host ? await res.text() : null;
+  } catch { return null; } finally { await page.close().catch(() => undefined); }
+}
+
+/**
+ * Sitemap URLs, loaded through the same browser (same network and host rules) but in a
+ * separate context with JavaScript off, so nothing here touches what the scan records.
+ */
+export async function sitemapUrls(_scanCtx: BrowserContext, site: Site, limit = 500): Promise<string[]> {
+  const ctx = await newFileContext();
+  try { return await readSitemaps(ctx, site, limit); } finally { await ctx.close().catch(() => undefined); }
+}
+
+async function readSitemaps(ctx: BrowserContext, site: Site, limit: number): Promise<string[]> {
   const origin = new URL(site.url).origin;
   const found: string[] = [];
   const maps: string[] = [];
-  try {
-    const r = await ctx.request.get(origin + "/robots.txt", { timeout: 10_000 });
-    if (r.ok()) for (const m of (await r.text()).matchAll(/^\s*sitemap:\s*(\S+)/gim)) maps.push(m[1]);
-  } catch { /* ignore */ }
+  const robots = await browserText(ctx, origin + "/robots.txt", site.host);
+  if (robots) for (const m of robots.matchAll(/^\s*sitemap:\s*(\S+)/gim)) maps.push(m[1]);
   if (maps.length === 0) maps.push(origin + "/sitemap.xml");
   const queue = maps.slice(0, 3);
   let fetched = 0;
   while (queue.length && fetched < 6 && found.length < limit) {
     const m = queue.shift()!;
     fetched++;
-    try {
-      const r = await ctx.request.get(m, { timeout: 10_000 });
-      if (!r.ok()) continue;
-      const xml = await r.text();
+    {
+      const xml = await browserText(ctx, m, new URL(m, origin).host);
+      if (!xml) continue;
       const locs = [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((x) => x[1].replace(/&amp;/g, "&"));
       if (/<sitemapindex/i.test(xml)) {
         // Prefer child sitemaps on our host/prefix.
@@ -89,7 +105,7 @@ export async function sitemapUrls(ctx: BrowserContext, site: Site, limit = 500):
       } else {
         found.push(...locs);
       }
-    } catch { /* ignore */ }
+    }
   }
   return found.slice(0, limit);
 }

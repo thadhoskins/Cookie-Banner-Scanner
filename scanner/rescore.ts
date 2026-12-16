@@ -1,6 +1,6 @@
 // Re-run classification and checks on stored scans, without scanning again.
 // Everything the checks need (cookies, requests, banner results) is stored with each scan.
-import { finishScoring, runChecks } from "./checks";
+import { describeRedirect, finishScoring, redirectFindings, runChecks } from "./checks";
 import { RULE_SET_VERSION, jurisdiction } from "./config";
 import { classifyCookie } from "./kb";
 import { allScanFiles, readScanFile, writeScanFile } from "./store";
@@ -15,12 +15,26 @@ export function rescoreScan(scan: SiteScan): SiteScan {
     c.kbCategory = k.category; c.kbPlatform = k.platform; c.kbMatch = k.match; c.kbHint = k.hint;
   }
   const s0 = scan.scenarios.find((s) => s.scenario === "S0");
-  const checksRan = scan.live.live && !!s0 && !s0.blocked && !scan.error;
-  const kept: Finding[] = scan.findings.filter((f) => STATUS_CHECKS.has(f.checkId) || f.source === "model" || !checksRan);
-  if (checksRan) {
+  // Scans from before r4 only have the finding. They never scanned the host's own pages, so the
+  // findings came from the redirect target.
+  if (!scan.redirect) {
+    const to = scan.findings.find((f) => f.checkId === "REDIRECTS_OFF_SITE")?.evidence.finalUrl;
+    const end = scan.live.redirects?.at(-1)?.url;
+    const host = (u: string) => { try { return new URL(u).host; } catch { return ""; } };
+    if (typeof to === "string" && to) scan.redirect = describeRedirect(scan.siteUrl, to);
+    // A redirect to a site that blocked the scanner: no finding was written, but the chain shows it.
+    else if (scan.live.live && end && host(end) && host(end) !== host(scan.siteUrl)) scan.redirect = describeRedirect(scan.siteUrl, end);
+  } else if (scan.redirect.sameDomain === undefined) {
+    scan.redirect = describeRedirect(scan.siteUrl, scan.redirect.to, scan.redirect.ownStart);
+  }
+  const offSite = !!scan.redirect && !scan.redirect.ownStart;
+  const checksRan = scan.live.live && !!s0 && !s0.blocked && !scan.error && !offSite;
+  const kept: Finding[] = scan.findings.filter((f) => STATUS_CHECKS.has(f.checkId) || f.source === "model" || (!checksRan && !offSite));
+  if (offSite) {
+    scan.findings = [...redirectFindings(scan.redirect!), ...kept.filter((f) => f.checkId !== "SCAN_BLOCKED")];
+  } else if (checksRan) {
     const S = Object.fromEntries(scan.scenarios.map((s) => [s.scenario, s])) as Partial<Record<ScenarioId, ScenarioResult>>;
-    const redirect = scan.findings.find((f) => f.checkId === "REDIRECTS_OFF_SITE")?.evidence.finalUrl as string | undefined;
-    scan.findings = [...runChecks({ jurisdiction: j, scenarios: S, overrideRuleId: scan.overrideCheck?.ruleId, redirectedTo: redirect, design: scan.design }), ...kept];
+    scan.findings = [...runChecks({ jurisdiction: j, scenarios: S, overrideRuleId: scan.overrideCheck?.ruleId, redirect: scan.redirect, design: scan.design }), ...kept];
   } else {
     scan.findings = kept;
   }

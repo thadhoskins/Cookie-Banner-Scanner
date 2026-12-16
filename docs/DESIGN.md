@@ -1334,6 +1334,11 @@ a change preview. Rules version `2026-12-r3`. Both new check groups can be turne
 (`DARK_PATTERN_CHECKS`, `LINK_CHECKS`) if they cost too much scan time.
 
 Added since (v0.15): the quick reachability check and dead-site lifecycle (§5.6a).
+Since then: a site whose start URL redirects to another host is **Redirected** (not assessed)
+unless the host has pages of its own, which are then scanned from a fresh browser. A
+redirect to another host of the same domain gets an info **host switch** note, because the
+banner set up for one host may not work on the other. "Scan new sites" scans only sites with
+no result from the current location. Sitemaps are now loaded in a browser tab. Rules `2026-12-r4`.
 
 Built in milestones:
 

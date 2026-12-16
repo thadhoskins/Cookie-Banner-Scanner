@@ -97,7 +97,9 @@ export function classifyScan(scan: SiteScan): LocationResult {
     for (const t of tagsForReason(scan.live.reason, scan.live.status)) tags.add(t);
     reasons.push(scan.live.reason || "not live");
   }
-  const blocked = scan.scenarios.find((s) => s.scenario === "S0")?.blocked ?? scan.scenarios.find((s) => s.blocked)?.blocked;
+  const offSite = !!scan.redirect && !scan.redirect.ownStart;
+  // A redirect target that blocks the scanner is the target's problem, not this site's.
+  const blocked = offSite ? undefined : scan.scenarios.find((s) => s.scenario === "S0")?.blocked ?? scan.scenarios.find((s) => s.blocked)?.blocked;
   if (blocked) {
     reasons.push(blocked.detail);
     if (["challenge", "captcha", "http-403", "http-429"].includes(blocked.kind)) tags.add("bot-blocked");
@@ -119,7 +121,7 @@ export function classifyScan(scan: SiteScan): LocationResult {
     // The redirect itself is fine when it stays on the site (or its www twin) and the end page works.
     const broken = !scan.live.live || !!end.error || blocked?.kind === "error";
     if (broken) tags.add("broken-redirect");
-    if (!sameSiteHost(hostOf(end.url), startHost)) {
+    if (!sameSiteHost(hostOf(end.url), startHost) && !scan.redirect?.ownStart) {
       tags.add("redirects-away");
       if (!broken) reasons.push(`Start page redirects to ${end.url}.`);
     }

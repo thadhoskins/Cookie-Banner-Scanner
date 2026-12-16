@@ -1,6 +1,7 @@
+import { getDomain } from "tldts";
 import { NON_ESSENTIAL, SALE_SHARE } from "./config";
 import { categoryForOneTrustGroup } from "./kb";
-import type { Category, Confidence, ControlLook, DesignProbe, Finding, Jurisdiction, ObservedCookie, ObservedRequest, ScenarioId, ScenarioResult, Severity, SiteScan, SiteStatus } from "./types";
+import type { Category, Confidence, ControlLook, DesignProbe, Finding, Jurisdiction, ObservedCookie, ObservedRequest, Redirect, ScenarioId, ScenarioResult, Severity, SiteScan, SiteStatus } from "./types";
 
 export type CheckKind = "compliance" | "configuration" | "scanner";
 
@@ -29,7 +30,8 @@ export const CHECKS: Record<string, { title: string; severity: Severity; help: s
   COOKIE_NOT_IN_ONETRUST: { title: "Cookie missing from OneTrust", severity: "low", help: "The cookie is not in OneTrust's cookie list, so OneTrust cannot categorise or block it.", kind: "configuration", confidence: "confirmed" },
   UNCLASSIFIED_COOKIE: { title: "Unclassified cookie", severity: "low", help: "Not in the cookie knowledge base or in OneTrust. Privacy team to classify.", kind: "configuration", confidence: "confirmed" },
   GEO_METHOD_DISAGREE: { title: "Real location and OneTrust override disagree", severity: "low", help: "The OneTrust rule served on real egress differs from the one served with the geolocation override.", kind: "configuration", confidence: "confirmed" },
-  REDIRECTS_OFF_SITE: { title: "Redirects to another host", severity: "info", help: "The start URL redirects to a different host, so only the start page was scanned.", kind: "scanner", confidence: "confirmed" },
+  HOST_SWITCH: { title: "Host switch on the same domain", severity: "info", help: "The listed host sends visitors to another host of the same domain (for example example.com → www.example.com). A cookie banner set up for one host may not show, or may not keep the visitor's choice, on the other. Not a failure: check that the banner's domain setup covers the host visitors end up on.", kind: "scanner", confidence: "confirmed" },
+  REDIRECTS_OFF_SITE: { title: "Redirects to another host", severity: "info", help: "The start URL redirects to a different host. Only pages on this host are assessed for it: when it has none, the site is Redirected and not assessed; the target is assessed as its own site.", kind: "scanner", confidence: "confirmed" },
   SCAN_BLOCKED: { title: "Scan blocked", severity: "info", help: "Bot protection or an error page stopped the scan. Admins: consider allowlisting the scanner.", kind: "scanner", confidence: "likely" },
   SCAN_ERROR: { title: "Scan error", severity: "info", help: "Part of the scan failed.", kind: "scanner", confidence: "confirmed" },
   ASYMMETRIC_CHOICE: { title: "Reject is less prominent than accept", severity: "medium", help: "Rejecting should be as easy and as visible as accepting. The reject control is smaller, fainter, or styled as a plain link next to an accept button.", kind: "compliance", confidence: "likely" },
@@ -108,7 +110,37 @@ export interface CheckInput {
   jurisdiction: Jurisdiction;
   scenarios: Partial<Record<ScenarioId, ScenarioResult>>;
   overrideRuleId?: string;
-  redirectedTo?: string;
+  redirect?: Redirect;
+}
+
+const hostOf = (u: string) => { try { return new URL(u).host; } catch { return u; } };
+
+/** What a redirect from the listed site's URL to `to` is. */
+export function describeRedirect(siteUrl: string, to: string, ownStart?: string): Redirect {
+  const from = hostOf(siteUrl), toHost = hostOf(to);
+  const dom = (h: string) => getDomain(h.replace(/:\d+$/, "")) || h.replace(/:\d+$/, "");
+  return { to, from, ownStart, sameDomain: from !== toHost && dom(from) === dom(toHost) };
+}
+
+/** Info findings for a start page that redirects to another host. */
+export function redirectFindings(r: Redirect): Finding[] {
+  const out = [redirectFinding(r)];
+  if (r.sameDomain && r.from) {
+    const to = hostOf(r.to);
+    out.push({
+      checkId: "HOST_SWITCH", severity: "info", subject: `${r.from} → ${to}`, source: "rule", confidence: "confirmed", evidence: { from: r.from, to: r.to },
+      message: `${r.from} sends visitors to ${to}. A cookie banner set up for ${r.from} may not show, or may not keep the visitor's choice, on ${to}. Not a failure: check that the banner's domain setup covers ${to}.`,
+    });
+  }
+  return out;
+}
+
+function redirectFinding(r: Redirect): Finding {
+  return {
+    checkId: "REDIRECTS_OFF_SITE", severity: "info", subject: hostOf(r.to), source: "rule", confidence: "confirmed", evidence: { finalUrl: r.to, ownStart: r.ownStart },
+    message: r.ownStart ? `Start page redirects to ${r.to}. Scanned this host's own pages instead, starting at ${r.ownStart}.`
+      : `Start page redirects to ${r.to}, and this host has no pages of its own. Not assessed here: the target is assessed as its own site.`,
+  };
 }
 
 export function runChecks(input: CheckInput): Finding[] {
@@ -128,7 +160,7 @@ export function runChecks(input: CheckInput): Finding[] {
   const scope: Category[] = optIn ? NON_ESSENTIAL : SALE_SHARE;
   const cat = (c: ObservedCookie) => effectiveCategory(c, groupNames);
 
-  if (input.redirectedTo) add("REDIRECTS_OFF_SITE", "-", `Start page redirects to ${input.redirectedTo}.`, { finalUrl: input.redirectedTo });
+  if (input.redirect) out.push(...redirectFindings(input.redirect));
 
   const allCookies = [s0, s2, s3, s1].filter(Boolean).flatMap((s) => s!.cookies);
   const trackerReqs = (s?: ScenarioResult) => (s?.requests ?? []).filter((r) => r.tracker && !r.loader && scope.includes(r.tracker.category));
@@ -365,8 +397,9 @@ export type StatusMode = "all" | "confirmed";
  * - confirmed: only confirmed compliance findings count. If the only high or medium findings are
  *              likely, need a check, or are about configuration or the scanner, the site is needs-review.
  */
-export function statusFor(scan: Pick<SiteScan, "live" | "findings" | "scenarios" | "error">, j: Jurisdiction, mode: StatusMode = "all"): SiteStatus {
+export function statusFor(scan: Pick<SiteScan, "live" | "findings" | "scenarios" | "error" | "redirect">, j: Jurisdiction, mode: StatusMode = "all"): SiteStatus {
   if (!scan.live.live) return "not-live";
+  if (scan.redirect && !scan.redirect.ownStart) return "redirected";
   const s0 = scan.scenarios.find((s) => s.scenario === "S0");
   if (!s0 || s0.blocked) return "not-testable";
   if (j.regime === "reference") return "reference";

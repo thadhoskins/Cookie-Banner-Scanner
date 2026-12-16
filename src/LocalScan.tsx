@@ -21,7 +21,7 @@ interface Ctx {
   refresh: () => void;
   passes: PassDef[];
   activeRun: RunLite | null;
-  start: (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean }) => Promise<void>;
+  start: (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean; scope?: "new" }) => Promise<void>;
 }
 const LocalScanContext = createContext<Ctx | null>(null);
 const useLocalScan = () => useContext(LocalScanContext);
@@ -80,7 +80,7 @@ export function LocalScanProvider({ enabled, passes, activeRunId, children }: { 
     return () => { live = false; clearInterval(t); };
   }, [runId]);
 
-  const start = useCallback(async (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean }) => {
+  const start = useCallback(async (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean; scope?: "new" }) => {
     const r = await json<RunLite>("/api/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(opts) });
     setRunId(r.id);
     setActiveRun(r);
@@ -141,24 +141,27 @@ export function RunIndicator() {
 }
 
 /** "Scan now": starts the pass that matches this machine's current location. */
-export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, defaultMaxPages, defaultQuickCheck = true, label = "Scan now", compact }: {
+export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, defaultMaxPages, defaultQuickCheck = true, label = "Scan now", compact, initialScope }: {
   siteId?: string; siteName?: string; totalSites?: number; deadSites?: number; defaultMaxPages: number; defaultQuickCheck?: boolean; label?: string; compact?: boolean;
+  /** Which "What to scan" option starts picked. */
+  initialScope?: "site" | "all" | "new";
 }) {
   const ctx = useLocalScan();
   const [open, setOpen] = useState(false);
-  const [scope, setScope] = useState<"site" | "all">(siteId ? "site" : "all");
+  const [scope, setScope] = useState<"site" | "all" | "new">(initialScope ?? (siteId ? "site" : "all"));
   const [maxPages, setMaxPages] = useState(String(defaultMaxPages));
   const [quick, setQuick] = useState(defaultQuickCheck);
   // Rechecks and "Mark as dead" change this while the page is open, so read it again on open.
   const [deadNow, setDeadNow] = useState<number | null>(null);
+  const [unscanned, setUnscanned] = useState<Record<string, number>>({});
   useEffect(() => {
     if (!open) return;
-    json<{ deadSites?: number }>("/api/meta").then((m) => setDeadNow(m.deadSites ?? 0)).catch(() => undefined);
+    json<{ deadSites?: number; unscanned?: Record<string, number> }>("/api/meta").then((m) => { setDeadNow(m.deadSites ?? 0); setUnscanned(m.unscanned ?? {}); }).catch(() => undefined);
   }, [open]);
   const dead = deadNow ?? deadSites;
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
-  useEffect(() => { setScope(siteId ? "site" : "all"); }, [siteId]);
+  useEffect(() => { setScope(initialScope ?? (siteId ? "site" : "all")); }, [siteId, initialScope]);
   if (!ctx) return null;
   const { egress, refresh, checking, passes, activeRun, start } = ctx;
   const running = activeRun?.state === "running";
@@ -168,7 +171,7 @@ export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, def
     if (!matched) return;
     setBusy(true); setMsg(null);
     try {
-      await start({ passId: matched.id, siteIds: scope === "site" && siteId ? [siteId] : undefined, maxPages: Number(maxPages) || undefined, quickCheck: quick });
+      await start({ passId: matched.id, siteIds: scope === "site" && siteId ? [siteId] : undefined, scope: scope === "new" ? "new" : undefined, maxPages: Number(maxPages) || undefined, quickCheck: quick });
       setOpen(false);
       window.location.hash = "/runs";
     } catch (e: any) { setMsg(e.message); }
@@ -206,6 +209,10 @@ export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, def
               <label className="flex items-center gap-2"><input type="radio" checked={scope === "site"} onChange={() => setScope("site")} /> This site{siteName ? ` (${siteName})` : ""}</label>
             )}
             <label className="flex items-center gap-2"><input type="radio" checked={scope === "all"} onChange={() => setScope("all")} /> All sites{totalSites !== undefined ? ` (${totalSites - dead})` : ""}</label>
+            <label className="flex items-center gap-2" title="Sites with no scan from this location yet, for example ones added since the last pass.">
+              <input type="radio" checked={scope === "new"} onChange={() => setScope("new")} disabled={!!matched && unscanned[matched.jurisdiction] === 0} />
+              New sites only{matched ? ` (${unscanned[matched.jurisdiction] ?? "…"} not yet scanned in ${matched.jurisdiction})` : ": not yet scanned from this location"}
+            </label>
             {scope === "all" && dead > 0 && <p className="pl-6 text-xs text-zinc-500">{dead} site(s) marked dead are skipped. Recheck them on the Unreachable tab.</p>}
           </fieldset>
           <label className="mb-3 flex items-start gap-2 text-xs text-zinc-600">
