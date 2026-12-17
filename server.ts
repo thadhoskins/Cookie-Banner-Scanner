@@ -9,11 +9,12 @@ import { buildCookieInventory } from "./scanner/cookies";
 import { JURISDICTIONS, PASSES, RULE_SET_VERSION, SETTINGS, jurisdiction } from "./scanner/config";
 import { checkEgress, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
-import { deadSiteIds, getHealth, healthRules, loadHealth, setManual } from "./scanner/health";
+import { deadSiteIds, getHealth, healthRules, isOffline, loadHealth, setManual } from "./scanner/health";
 import { startPass, type PassHandle } from "./scanner/pass";
 import { checkSites, recheckSite, type CheckRow, type CheckScope } from "./scanner/quickcheck";
 import { closeBrowser } from "./scanner/browser";
 import { importSites } from "./scanner/importer";
+import { issueRows, issueSummary, paginate, queryCookies, querySiteList, querySites, queryUnreachable, wantsPage, type Query } from "./scanner/lists";
 import { REACH_GROUPS, REACH_TAGS, buildUnreachable, describeChain, loadListProblems } from "./scanner/reachability";
 import { TEMPLATE_CSV, loadSites, sitesToCsv } from "./scanner/sites";
 import { evidencePath, listRuns, loadLatest, loadRun, loadScan, siteHistory } from "./scanner/store";
@@ -36,6 +37,7 @@ app.get("/api/meta", (_req, res) => {
     settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel, quickCheck: SETTINGS.quickCheck, dead: healthRules() },
     activeRun: active && active.run.state === "running" ? active.run.id : null,
     deadSites: deadSiteIds().size,
+    siteCount: loadSites().length,
     // Per jurisdiction: active sites with no scan there yet (for "Scan new sites").
     unscanned: Object.fromEntries(JURISDICTIONS.map((j) => [j.id, unscannedSites(j.id).length])),
     // Local mode: scans run from this machine, so the dashboard shows its location and a "Scan now" button.
@@ -45,7 +47,19 @@ app.get("/api/meta", (_req, res) => {
   });
 });
 
-app.get("/api/sites", (_req, res) => res.json(loadSites()));
+// Long lists answer one page at a time when the request names one (?page=&size=), with
+// filters and sort applied here (scanner/lists.ts). Without ?page/?size they answer in full,
+// as before, for exports and scripts.
+const Q = (req: express.Request) => req.query as Query;
+
+app.get("/api/sites", (req, res) => {
+  const sites = loadSites();
+  if (!wantsPage(Q(req))) return res.json(sites);
+  const health = loadHealth();
+  const { filtered, facets } = querySiteList(sites, Q(req), health, SETTINGS.offlineAfterFailures);
+  const page = paginate(filtered, Q(req));
+  res.json({ ...page, rows: page.rows.map((s) => ({ ...s, health: health[s.id] && slimHealth(health[s.id]), offline: isOffline(health[s.id]) })), facets, all: sites.length });
+});
 
 /** Sites with no scan in this jurisdiction yet: added since the last pass there. Dead and not-owned sites are left out. */
 function unscannedSites(jurisdictionId: string) {
@@ -94,7 +108,7 @@ function summary(scan: SiteScan, siteByHost?: Map<string, string>) {
 
 const slimHealth = ({ events, ...h }: ReturnType<typeof getHealth>) => h;
 
-app.get("/api/results", (_req, res) => {
+function resultRows() {
   const sites = loadSites();
   const latest = loadLatest();
   const bySite = new Map<string, Record<string, ReturnType<typeof summary>>>();
@@ -107,15 +121,33 @@ app.get("/api/results", (_req, res) => {
   }
   const known = new Set(sites.map((s) => s.id));
   const health = loadHealth();
-  res.json({
+  return {
     sites: sites.map((site) => ({ site, results: bySite.get(site.id) || {}, health: health[site.id] && slimHealth(health[site.id]) })),
     orphans: latest.filter((s) => !known.has(s.siteId)).map((s) => s.siteId),
-  });
+  };
+}
+
+// ?site=<id>: that site's row only. ?page/size: one page of the Sites tab (filters in querySites).
+app.get("/api/results", (req, res) => {
+  const r = resultRows();
+  const site = typeof req.query.site === "string" ? req.query.site : "";
+  if (site) {
+    const row = r.sites.find((x) => x.site.id === site);
+    return row ? res.json(row) : res.status(404).json({ error: "No such site" });
+  }
+  if (!wantsPage(Q(req))) return res.json(r);
+  const { filtered, facets } = querySites(r.sites, Q(req), JURISDICTIONS, SETTINGS.offlineAfterFailures);
+  res.json({ ...paginate(filtered, Q(req)), facets });
 });
 
 // Cookie inventory across all sites. group=pattern (similar names together, default) or name.
+// ?focus=<key>: the page holding that cookie (a link from a finding).
 app.get("/api/cookies", (req, res) => {
-  res.json(buildCookieInventory(loadSites(), loadLatest(), req.query.group === "name" ? "name" : "pattern"));
+  const inv = buildCookieInventory(loadSites(), loadLatest(), req.query.group === "name" ? "name" : "pattern");
+  if (!wantsPage(Q(req))) return res.json(inv);
+  const { filtered, facets } = queryCookies(inv.entries, Q(req));
+  const focus = typeof req.query.focus === "string" ? req.query.focus : "";
+  res.json({ ...paginate(filtered, Q(req), focus ? (e) => e.key === focus : undefined), facets, grouping: inv.grouping, sitesScanned: inv.sitesScanned });
 });
 
 app.get("/api/export/cookies.csv", (req, res) => {
@@ -134,7 +166,12 @@ app.get("/api/export/cookies.csv", (req, res) => {
 
 // Sites that look dead, offline, blocked or otherwise unreachable, plus list rows with no usable URL.
 const unreachable = () => buildUnreachable(loadSites(), loadLatest(), loadListProblems(), loadHealth());
-app.get("/api/unreachable", (_req, res) => res.json({ ...unreachable(), tags: REACH_TAGS, groups: REACH_GROUPS }));
+app.get("/api/unreachable", (req, res) => {
+  const u = unreachable();
+  if (!wantsPage(Q(req))) return res.json({ ...u, tags: REACH_TAGS, groups: REACH_GROUPS });
+  const { filtered, facets } = queryUnreachable(u.rows, Q(req));
+  res.json({ ...paginate(filtered, Q(req)), facets, notScanned: u.notScanned, listSize: u.listSize, tags: REACH_TAGS, groups: REACH_GROUPS });
+});
 
 app.get("/api/export/unreachable.csv", (_req, res) => {
   const cell = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
@@ -163,6 +200,11 @@ function flatFindings() {
 
 app.get("/api/findings", (_req, res) => res.json(flatFindings()));
 
+// Issues tab: one line per check (filters in issueSummary), then one page of a check's subjects.
+const scoredIds = () => JURISDICTIONS.filter((j) => j.regime !== "reference").map((j) => j.id);
+app.get("/api/issues", (req, res) => res.json(issueSummary(flatFindings(), Q(req), scoredIds())));
+app.get("/api/issues/:checkId", (req, res) => res.json(paginate(issueRows(flatFindings(), req.params.checkId, Q(req), scoredIds()), Q(req), undefined, 25)));
+
 app.get("/api/export/findings.csv", (_req, res) => {
   const rows = flatFindings();
   const cols = ["siteUrl", "businessUnit", "environment", "jurisdiction", "checkId", "severity", "confidence", "subject", "cookie_pattern", "platform", "scenario", "message", "runId", "finishedAt"] as const;
@@ -184,7 +226,10 @@ app.get("/api/scans/:runId/:siteId", (req, res) => {
   res.json({ ...s, cookiePatterns });
 });
 
-app.get("/api/sites/:id/history", (req, res) => res.json(siteHistory(req.params.id)));
+app.get("/api/sites/:id/history", (req, res) => {
+  const h = siteHistory(req.params.id);
+  res.json(wantsPage(Q(req)) ? paginate(h, Q(req), undefined, 25) : h);
+});
 
 // ---------------------------------------------------------------- site health (dead sites)
 
@@ -236,7 +281,10 @@ app.post("/api/reachability/check", (req, res) => {
 });
 app.post("/api/reachability/check/cancel", (_req, res) => { checkCancelled = true; res.json({ ok: true }); });
 
-app.get("/api/runs", (_req, res) => res.json(listRuns().map(({ log, ...r }) => ({ ...r, logTail: log.slice(-3) }))));
+app.get("/api/runs", (req, res) => {
+  const runs = listRuns().map(({ log, ...r }) => ({ ...r, logTail: log.slice(-3) }));
+  res.json(wantsPage(Q(req)) ? paginate(runs, Q(req), undefined, 25) : runs);
+});
 app.get("/api/runs/:id", (req, res) => {
   const r = active?.run.id === req.params.id ? active.run : loadRun(req.params.id);
   return r ? res.json(r) : res.status(404).json({ error: "Not found" });

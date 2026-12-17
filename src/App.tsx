@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, CornerUpRight, Download, ExternalLink, Eye, Globe, HelpCircle,
-  Play, RefreshCw, Square, Upload, XCircle,
+  Play, RefreshCw, Square, Upload, WifiOff, XCircle,
 } from "lucide-react";
 import { LocalScanProvider, LocationBadge, RunIndicator, ScanNowButton } from "./LocalScan";
 
@@ -17,7 +17,7 @@ interface Jurisdiction { id: string; name: string; regime: string; scenarios: st
 interface Pass { id: string; label: string; network: string; jurisdiction: string }
 interface HealthEvent { at: string; source: "scan" | "quick-check" | "recheck" | "manual"; outcome: "ok" | "fail" | "neutral"; jurisdiction?: string; runId?: string; tags: string[]; detail?: string }
 interface Health { siteId?: string; state: "active" | "failing" | "dead"; failures: number; firstFailureAt?: string; lastFailureAt?: string; lastOkAt?: string; deadSince?: string; deadBy?: "auto" | "manual"; deadReason?: string; restoredAt?: string; events?: HealthEvent[] }
-interface Meta { deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; quickCheck?: boolean; dead?: { failures: number; days: number } }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean }
+interface Meta { siteCount?: number; deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; quickCheck?: boolean; dead?: HealthRulesT }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean }
 interface FlatFinding { cookie?: { pattern: string; platform?: string }; siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string; confidence: Confidence; counted: boolean }
 interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string; confidence?: Confidence }
 interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; kbMatch?: string; kbHint?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
@@ -66,14 +66,23 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
 function useLoad<T>(url: string | null, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The URL the data came from: the old data stays on screen while the next page loads.
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   const [n, setN] = useState(0);
   useEffect(() => {
     if (!url) return;
     let live = true;
-    api<T>(url).then((d) => { if (live) { setData(d); setError(null); } }).catch((e) => live && setError(String(e.message)));
+    api<T>(url).then((d) => { if (live) { setData(d); setError(null); setLoadedUrl(url); } }).catch((e) => { if (live) { setError(String(e.message)); setLoadedUrl(url); } });
     return () => { live = false; };
   }, [url, n, ...deps]);
-  return { data, error, reload: useCallback(() => setN((x) => x + 1), []) };
+  return { data, error, loadedUrl, reload: useCallback(() => setN((x) => x + 1), []) };
+}
+
+/** A value that only changes after it has stopped changing for `ms` (search boxes). */
+function useDebounced<T>(value: T, ms = 250) {
+  const [v, setV] = useState(value);
+  useEffect(() => { const t = setTimeout(() => setV(value), ms); return () => clearTimeout(t); }, [value, ms]);
+  return v;
 }
 
 function useHashRoute(): [string[], (to: string) => void] {
@@ -135,10 +144,23 @@ function StatusBadge({ status }: { status?: Status }) {
   );
 }
 /** Dead / failing marker; nothing for an active site. */
-function HealthBadge({ h, rules }: { h?: Health; rules?: { failures: number; days: number } }) {
+type HealthRulesT = { failures: number; days: number; offline?: number };
+const isOffline = (h?: Health, rules?: HealthRulesT) => !!h && (h.state === "dead" || h.failures >= (rules?.offline ?? 3));
+const OFFLINE_HELP = (rules?: HealthRulesT) => `Offline: the site failed to load ${rules?.offline ?? 3} scans or checks in a row. Sites and Site list hide offline sites unless you choose to show them. It stays offline until a scan or check reaches it again.`;
+
+/** The Sites and Site list "Show" filter: online sites (the default), offline sites, or all. */
+function OnlineSelect({ value, onChange, all, offline }: { value: string; onChange: (v: string) => void; all?: number; offline?: number }) {
+  const n = (x?: number) => (x === undefined ? "" : ` (${x})`);
+  return <Select label="Show" value={value} onChange={onChange}
+    options={[["online", `Online sites${n(all === undefined || offline === undefined ? undefined : all - offline)}`], ["offline", `Offline sites${n(offline)}`], ["all", `All sites${n(all)}`]]} />;
+}
+
+function HealthBadge({ h, rules }: { h?: Health; rules?: HealthRulesT }) {
   if (!h || h.state === "active") return null;
   if (h.state === "dead") return <span title={h.deadReason} className="inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-white whitespace-nowrap"><Ban size={11} aria-hidden /> Dead{h.deadBy === "manual" ? " (by hand)" : ""}</span>;
-  return <span title={`Failed ${h.failures} time(s) in a row${h.firstFailureAt ? ` since ${fmtDate(h.firstFailureAt)}` : ""}. Marked dead after ${rules?.failures ?? 3}${(rules?.days ?? 2) > 0 ? ` over ${rules?.days ?? 2}+ days` : ""}.`}
+  if (isOffline(h, rules)) return <span title={`${OFFLINE_HELP(rules)} Failed ${h.failures} time(s) in a row${h.firstFailureAt ? ` since ${fmtDate(h.firstFailureAt)}` : ""}; marked dead after ${rules?.failures ?? 3}${(rules?.days ?? 2) > 0 ? ` over ${rules?.days ?? 2}+ days` : ""}.`}
+    className="inline-flex items-center gap-1 rounded-full bg-zinc-200 px-2 py-0.5 text-[11px] font-medium text-zinc-700 whitespace-nowrap"><WifiOff size={11} aria-hidden /> Offline</span>;
+  return <span title={`Failed ${h.failures} time(s) in a row${h.firstFailureAt ? ` since ${fmtDate(h.firstFailureAt)}` : ""}. Tagged offline after ${rules?.offline ?? 3}, marked dead after ${rules?.failures ?? 3}${(rules?.days ?? 2) > 0 ? ` over ${rules?.days ?? 2}+ days` : ""}.`}
     className="inline-flex items-center gap-1 rounded-full bg-[#fff4d6] px-2 py-0.5 text-[11px] font-medium text-[#7a5200] ring-1 ring-[#e8c46b] whitespace-nowrap"><AlertTriangle size={11} aria-hidden /> Failing {h.failures} of {rules?.failures ?? 3}</span>;
 }
 
@@ -194,10 +216,6 @@ const Select = ({ value, onChange, options, label }: { value: string; onChange: 
 );
 
 // ------------------------------------------------------------------ paging
-
-/** Sort order for table columns: text in natural order (site2 before site10), numbers by value. */
-const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-const cmpVal = (A: string | number, B: string | number) => typeof A === "string" && typeof B === "string" ? natural.compare(A, B) : A < B ? -1 : A > B ? 1 : 0;
 
 const PAGE_SIZES = [25, 50, 100, 250, 0]; // 0 = all
 
@@ -259,6 +277,59 @@ function Pager({ total, page, pages, size, setPage, setSize }: { total: number; 
   );
 }
 
+interface PageOf<T> { rows: T[]; total: number; page: number; size: number; pages: number }
+type ListParams = Record<string, string | number | boolean | undefined | null>;
+
+/**
+ * A list the server pages: only the rows on the current page are loaded. Filters and sort go
+ * to the server in `params`; changing them goes back to page 1. `focus` asks once for the page
+ * holding one row (a link to one cookie). The page size is remembered per list, like usePaged.
+ */
+function useServerList<R extends PageOf<any>>(key: string, base: string, params: ListParams, opts: { defaultSize?: number; focus?: string; keyOf?: (row: R["rows"][number]) => string } = {}) {
+  const defaultSize = opts.defaultSize ?? 50;
+  const [size, setSizeState] = useState<number>(() => {
+    const raw = localStorage.getItem(`pageSize:${key}`);
+    return raw !== null && PAGE_SIZES.includes(Number(raw)) ? Number(raw) : defaultSize;
+  });
+  const filterKey = JSON.stringify(params);
+  const [pg, setPg] = useState({ k: filterKey, p: 0 });
+  const page = pg.k === filterKey ? pg.p : 0;
+  const [focusDone, setFocusDone] = useState<string | undefined>();
+  const pendingFocus = opts.focus && opts.focus !== focusDone ? opts.focus : undefined;
+  // Once found, the focus stays in the URL (in place of the page number) until the reader
+  // pages, resizes or filters, so the answer isn't fetched a second time.
+  const [focusHeld, setFocusHeld] = useState<{ k: string; focus: string } | null>(null);
+  const focus = pendingFocus ?? (focusHeld && focusHeld.k === filterKey ? focusHeld.focus : undefined);
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "" && v !== false) qs.set(k, v === true ? "1" : String(v));
+  if (focus) qs.set("focus", focus);
+  else qs.set("page", String(page));
+  qs.set("size", String(size));
+  const url = `${base}${base.includes("?") ? "&" : "?"}${qs}`;
+  const res = useLoad<R>(url);
+  const current = res.loadedUrl === url;
+  // The server may answer another page (past the end, or the page holding `focus`): follow it.
+  useEffect(() => {
+    if (!res.data || !current) return;
+    // Done once the row is on screen. While filters still hide it, keep asking.
+    if (pendingFocus && (!opts.keyOf || res.data.rows.some((r) => opts.keyOf!(r) === pendingFocus))) { setFocusDone(pendingFocus); setFocusHeld({ k: filterKey, focus: pendingFocus }); }
+    if (res.data.page !== page) setPg({ k: filterKey, p: res.data.page });
+  }, [res.data, current]);
+  const anchor = `list-${key}`;
+  const pages = res.data?.pages ?? 1;
+  const setPage = (n: number) => {
+    setFocusHeld(null);
+    setPg({ k: filterKey, p: Math.max(0, Math.min(n, pages - 1)) });
+    const el = document.getElementById(anchor);
+    if (el && el.getBoundingClientRect().top < 0) el.scrollIntoView({ block: "start" });
+  };
+  const setSize = (n: number) => { localStorage.setItem(`pageSize:${key}`, String(n)); setSizeState(n); setFocusHeld(null); setPg({ k: filterKey, p: 0 }); };
+  const d = res.data;
+  const pager = d ? <Pager total={d.total} page={d.page} pages={d.pages} size={size} setPage={setPage} setSize={setSize} /> : null;
+  const rows: R["rows"] = d?.rows ?? [];
+  return { ...res, rows, pager, bottomPager: rows.length >= 20 ? pager : null, anchor, stale: !current };
+}
+
 /** A list with its own pager, for lists inside other views (safe to use inside loops and after early returns). */
 function Paged<T>({ items, k, reset = "", size = 25, children }: { items: T[]; k: string; reset?: string; size?: number; children: (page: T[]) => ReactNode }) {
   const pg = usePaged(items, k, reset, size);
@@ -281,7 +352,6 @@ function ShowMore<T>({ items, limit = 20, render }: { items: T[]; limit?: number
 export default function App() {
   const [route, go] = useHashRoute();
   const meta = useLoad<Meta>("/api/meta", [route[0]]);
-  const siteList = useLoad<Site[]>("/api/sites", [route[0]]);
   const nav: [string, string][] = [["overview", "Overview"], ["sites", "Sites"], ["issues", "Issues"], ["cookies", "Cookies"], ["runs", "Scans"], ["unreachable", "Unreachable"], ["import", "Site list"]];
   const local = !!meta.data?.localMode;
   const [modePick, setModePick] = useState<CountMode | null>(() => (localStorage.getItem("countMode") as CountMode | null));
@@ -304,7 +374,7 @@ export default function App() {
               <>
                 <LocationBadge />
                 <RunIndicator />
-                <ScanNowButton totalSites={siteList.data?.length} deadSites={meta.data?.deadSites} defaultQuickCheck={meta.data?.settings.quickCheck ?? true} defaultMaxPages={meta.data!.settings.maxPages} compact />
+                <ScanNowButton totalSites={meta.data?.siteCount} deadSites={meta.data?.deadSites} defaultQuickCheck={meta.data?.settings.quickCheck ?? true} defaultMaxPages={meta.data!.settings.maxPages} compact />
               </>
             ) : meta.data?.activeRun && <a href="#/runs" className="inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
             <div role="group" aria-label="Which findings count toward status" className="inline-flex overflow-hidden rounded border border-zinc-300"
@@ -430,9 +500,9 @@ function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
 
 // ------------------------------------------------------------------ sites table
 
+type SiteRowT = { site: Site; results: Record<string, Summary>; health?: Health };
 function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
-  const res = useLoad<{ sites: { site: Site; results: Record<string, Summary>; health?: Health }[] }>("/api/results");
-  const [showDead, setShowDead] = useState(false);
+  const [online, setOnline] = useState("online");
   const [q, setQ] = useState("");
   const [bu, setBu] = useState("");
   const [env, setEnv] = useState("");
@@ -440,40 +510,16 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
   const [st, setSt] = useState("");
   const [stJ, setStJ] = useState("");
   const [sort, setSort] = useState<[string, number]>(["worst", 1]);
-  const rows = res.data?.sites ?? [];
-  const bus = [...new Set(rows.map((r) => r.site.businessUnit).filter(Boolean))].sort();
-  const cmps = [...new Set(rows.flatMap((r) => Object.values(r.results).map((x) => x.cmpVendor)))].sort();
-  const worst = (r: { results: Record<string, Summary> }) => {
-    const ss = Object.values(r.results).filter((x) => x.status !== "reference").map((x) => STATUS_ORDER.indexOf(shown(x)!));
-    return ss.length ? Math.min(...ss) : 99;
-  };
+  const qd = useDebounced(q);
+  const pg = useServerList<PageOf<SiteRowT> & { facets: { all: number; offline: number; organizations: string[]; cmps: string[] } }>("sites", "/api/results",
+    { q: qd, bu, env, cmp, st, stJ, online, sort: sort[0], dir: sort[1], mode: COUNT_MODE });
   const sevCount = (r: { results: Record<string, Summary> }, s: Severity) => meta.jurisdictions.filter((j) => j.regime !== "reference").reduce((n, j) => { const x = r.results[j.id]; return n + ((COUNT_MODE === "confirmed" ? x?.countsConfirmed ?? x?.counts : x?.counts)?.[s] ?? 0); }, 0);
-  const deadCount = rows.filter((r) => r.health?.state === "dead").length;
-  const filtered = useMemo(() => rows.filter((r) => {
-    if (!showDead && r.health?.state === "dead") return false;
-    if (q && !`${r.site.url} ${r.site.name} ${r.site.businessUnit} ${r.site.ownerNames.join(" ")}`.toLowerCase().includes(q.toLowerCase())) return false;
-    if (bu && r.site.businessUnit !== bu) return false;
-    if (env && r.site.environment !== env) return false;
-    if (cmp && !Object.values(r.results).some((x) => x.cmpVendor === cmp)) return false;
-    if (st) {
-      const js = stJ ? [stJ] : meta.jurisdictions.map((j) => j.id);
-      if (st === "not-scanned" ? !js.some((j) => !r.results[j]) : !js.some((j) => shown(r.results[j]) === st)) return false;
-    }
-    return true;
-  }).sort((a, b) => {
-    const [k, d] = sort;
-    const v = (r: typeof a): string | number => k === "site" ? r.site.name : k === "bu" ? r.site.businessUnit : k === "env" ? r.site.environment
-      : k === "cmp" ? (Object.values(r.results)[0]?.cmpVendor ?? "") : k === "high" ? -sevCount(r, "high") : k === "medium" ? -sevCount(r, "medium")
-      : k === "worst" ? worst(r) : k === "last" ? -Math.max(0, ...Object.values(r.results).map((x) => Date.parse(x.finishedAt)))
-      : STATUS_ORDER.indexOf(shown(r.results[k]) ?? ("zz" as Status)) >>> 0;
-    const A = v(a), B = v(b);
-    return (cmpVal(A, B) || natural.compare(a.site.name, b.site.name)) * d;
-  }), [rows, q, bu, env, cmp, st, stJ, sort, showDead]);
-  const pg = usePaged(filtered, "sites", JSON.stringify([q, bu, env, cmp, st, stJ, sort, showDead]));
-
+  const res = pg;
+  const bus = pg.data?.facets.organizations ?? [];
+  const cmps = pg.data?.facets.cmps ?? [];
   if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
   return (
-    <Card title={`Sites (${filtered.length} of ${rows.length})`}>
+    <Card title={`Sites (${pg.data!.total} of ${pg.data!.facets.all})`}>
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <input className="w-64 rounded border border-zinc-300 px-2 py-1 text-sm" placeholder="Search site, organization, owner" value={q} onChange={(e) => setQ(e.target.value)} />
         <Select label="Organization" value={bu} onChange={setBu} options={[["", "All"], ...bus.map((b) => [b, b] as [string, string])]} />
@@ -481,13 +527,9 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
         <Select label="CMP" value={cmp} onChange={setCmp} options={[["", "All"], ...cmps.map((c) => [c, c] as [string, string])]} />
         <Select label="Status" value={st} onChange={setSt} options={[["", "Any"], ...STATUS_ORDER.map((s) => [s, STATUS[s].label] as [string, string]), ["not-scanned", "Not scanned"]]} />
         <Select label="in" value={stJ} onChange={setStJ} options={[["", "any jurisdiction"], ...meta.jurisdictions.map((j) => [j.id, j.id] as [string, string])]} />
-        {deadCount > 0 && (
-          <label className="flex items-center gap-1.5 text-xs text-zinc-600" title="Dead sites stay in the list with their history, but passes skip them.">
-            <input type="checkbox" checked={showDead} onChange={(e) => setShowDead(e.target.checked)} /> Show dead sites ({deadCount})
-          </label>
-        )}
+        <OnlineSelect value={online} onChange={setOnline} all={pg.data?.facets.all} offline={pg.data?.facets.offline} />
       </div>
-      <div id={pg.anchor} className="overflow-x-auto">
+      <div id={pg.anchor} className={`overflow-x-auto ${pg.stale ? "opacity-60" : ""}`}>
         {pg.pager}
         <table className="w-full text-sm">
           <thead className="border-b border-zinc-200 bg-zinc-50">
@@ -503,7 +545,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
             </tr>
           </thead>
           <tbody>
-            {pg.pageItems.map((r) => {
+            {pg.rows.map((r) => {
               const last = Object.values(r.results).map((x) => x.finishedAt).sort().pop();
               return (
                 <tr key={r.site.id} className="border-b border-zinc-100 hover:bg-zinc-50 cursor-pointer" onClick={() => go(`site/${r.site.id}`)}>
@@ -521,7 +563,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
           </tbody>
         </table>
       </div>
-      {pg.pager}
+      {pg.bottomPager}
       <p className="mt-3 text-xs text-zinc-500">High / Medium count {COUNT_MODE === "confirmed" ? "confirmed compliance findings" : "findings"} in scored jurisdictions only ({meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id).join(", ")}).</p>
     </Card>
   );
@@ -530,17 +572,16 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
 // ------------------------------------------------------------------ site detail
 
 function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: string }) {
-  const res = useLoad<{ sites: { site: Site; results: Record<string, Summary> }[] }>("/api/results");
-  const hist = useLoad<{ runId: string; jurisdiction: string; status: Status; statusConfirmed?: Status; findings: number; finishedAt: string }[]>(`/api/sites/${encodeURIComponent(id)}/history`);
-  const row = res.data?.sites.find((s) => s.site.id === id);
+  const res = useLoad<SiteRowT>(`/api/results?site=${encodeURIComponent(id)}`);
+  const row = res.data && res.data.site.id === id ? res.data : undefined;
   const avail = meta.jurisdictions.filter((j) => row?.results[j.id]);
   const [j, setJ] = useState<string | null>(initialJ ?? null);
   const cur = j && row?.results[j] ? j : avail[0]?.id;
   const [runOverride, setRunOverride] = useState<string | null>(null);
   const runId = runOverride ?? (cur ? row?.results[cur]?.runId : undefined);
   const scan = useLoad<SiteScan>(runId ? `/api/scans/${runId}/${encodeURIComponent(id)}` : null);
-  if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
-  if (!row) return <p className="text-sm text-zinc-500">Site not found. <a className="text-sky-700" href="#/sites">Back to sites</a></p>;
+  if (res.error && res.loadedUrl?.includes(encodeURIComponent(id))) return <p className="text-sm text-zinc-500">Site not found. <a className="text-sky-700" href="#/sites">Back to sites</a></p>;
+  if (!row) return <p className="text-sm text-zinc-500">Loading…</p>;
   const s = row.site;
   return (
     <div className="space-y-4">
@@ -570,22 +611,32 @@ function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: s
       {!cur ? <Card><p className="text-sm text-zinc-500">Not scanned yet.</p></Card> :
         !scan.data ? <p className="text-sm text-zinc-500">{scan.error ?? "Loading scan…"}</p> :
         <ScanDetail meta={meta} scan={scan.data} />}
-      {hist.data && hist.data.length > 0 && (
-        <Card title="History">
-          <Paged items={hist.data} k="history">{(page) => (
-          <table className="text-sm">
-            <tbody>
-              {page.map((h) => (
-                <tr key={h.runId} className={`cursor-pointer hover:bg-zinc-50 ${h.runId === runId ? "font-medium" : ""}`} onClick={() => { setJ(h.jurisdiction); setRunOverride(h.runId); }}>
-                  <td className="py-1 pr-4 text-zinc-600">{fmtDate(h.finishedAt)}</td><td className="pr-4">{h.jurisdiction}</td>
-                  <td className="pr-4"><StatusBadge status={shown(h)} /></td><td className="text-xs text-zinc-500">{h.findings} finding(s) · run {h.runId}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>)}</Paged>
-        </Card>
-      )}
+      <SiteHistory siteId={s.id} runId={runId} pick={(h) => { setJ(h.jurisdiction); setRunOverride(h.runId); }} />
     </div>
+  );
+}
+
+type HistRow = { runId: string; jurisdiction: string; status: Status; statusConfirmed?: Status; findings: number; finishedAt: string };
+function SiteHistory({ siteId, runId, pick }: { siteId: string; runId?: string; pick: (h: HistRow) => void }) {
+  const pg = useServerList<PageOf<HistRow>>("history", `/api/sites/${encodeURIComponent(siteId)}/history`, {}, { defaultSize: 25 });
+  if (!pg.data?.total) return null;
+  return (
+    <Card title={`History (${pg.data.total})`}>
+      <div id={pg.anchor} className={pg.stale ? "opacity-60" : ""}>
+        {pg.pager}
+        <table className="text-sm">
+          <tbody>
+            {pg.rows.map((h) => (
+              <tr key={h.runId} className={`cursor-pointer hover:bg-zinc-50 ${h.runId === runId ? "font-medium" : ""}`} onClick={() => pick(h)}>
+                <td className="py-1 pr-4 text-zinc-600">{fmtDate(h.finishedAt)}</td><td className="pr-4">{h.jurisdiction}</td>
+                <td className="pr-4"><StatusBadge status={shown(h)} /></td><td className="text-xs text-zinc-500">{h.findings} finding(s) · run {h.runId}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {pg.bottomPager}
+      </div>
+    </Card>
   );
 }
 
@@ -870,8 +921,11 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
 
 // ------------------------------------------------------------------ issues
 
+interface IssueGroup { id: string; sites: number; findings: number; isCookie: boolean; sev: number; subjects: number; names: number }
+interface IssueSubject { subject: string; sites: number; cookiePattern?: string; names: string[]; patterns: string[]; platform?: string;
+  where: { siteId: string; siteUrl: string; jurisdiction: string; severity: Severity; confidence: Confidence; names: string[] }[] }
+
 function IssuesView({ meta }: { meta: Meta }) {
-  const fnd = useLoad<FlatFinding[]>("/api/findings");
   const scoredIds = meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id);
   const [jf, setJf] = useState("scored");
   const [sev, setSev] = useState("");
@@ -882,15 +936,13 @@ function IssuesView({ meta }: { meta: Meta }) {
   const [open, setOpen] = useState<string | null>(initial ?? null);
   const [cg, setCgState] = useState<"pattern" | "platform" | "name">(() => (localStorage.getItem("cookieGrouping") as "pattern" | "platform" | "name" | null) ?? "pattern");
   const setCg = (v: string) => { localStorage.setItem("cookieGrouping", v); setCgState(v as typeof cg); };
-  if (!fnd.data) return <p className="text-sm text-zinc-500">{fnd.error ?? "Loading…"}</p>;
-  const bus = [...new Set(fnd.data.map((f) => f.businessUnit).filter(Boolean))].sort();
-  const list = fnd.data.filter((f) => (jf === "scored" ? scoredIds.includes(f.jurisdiction) : jf === "" || f.jurisdiction === jf)
-    && (!sev || f.severity === sev) && (!bu || f.businessUnit === bu) && (showInfo || f.severity !== "info")
-    && (!conf || (conf === "counted" ? f.counted : f.confidence === conf)));
-  const groups = new Map<string, FlatFinding[]>();
-  for (const f of list) groups.set(f.checkId, [...(groups.get(f.checkId) || []), f]);
-  const sorted = [...groups.entries()].map(([id, l]) => ({ id, l, sites: new Set(l.map((x) => x.siteId)).size, sev: SEV_ORDER.indexOf(l.reduce((a, b) => (SEV_ORDER.indexOf(b.severity) < SEV_ORDER.indexOf(a) ? b.severity : a), "info" as Severity)) }))
-    .sort((a, b) => a.sev - b.sev || b.sites - a.sites);
+  // The filters go to the server; it answers one line per check, and the rows under a check page by page.
+  const params: ListParams = { jf, sev, bu, conf, info: showInfo, cg };
+  const qs = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v !== false).map(([k, v]) => [k, v === true ? "1" : String(v)]));
+  const res = useLoad<{ rows: IssueGroup[]; facets: { organizations: string[] } }>(`/api/issues?${qs}`);
+  if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
+  const bus = res.data.facets.organizations;
+  const sorted = res.data.rows;
   return (
     <Card title="Issues by check" right={<a href="/api/export/findings.csv" className="inline-flex items-center gap-1 text-xs text-sky-700"><Download size={12} /> Export all findings (CSV)</a>}>
       <div className="mb-3 flex flex-wrap items-center gap-3">
@@ -902,72 +954,66 @@ function IssuesView({ meta }: { meta: Meta }) {
         <label className="flex items-center gap-1 text-xs text-zinc-600"><input type="checkbox" checked={showInfo} onChange={(e) => setShowInfo(e.target.checked)} /> Include scan status (blocked, not live)</label>
       </div>
       {sorted.length === 0 && <p className="text-sm text-zinc-500">No findings match.</p>}
-      <div className="divide-y divide-zinc-100">
-        {sorted.map(({ id, l, sites }) => {
-          // Cookie findings group by name pattern (e.g. every "_ga_<ID>" as "_ga_*") or platform; others by subject.
-          const keyOf = (f: FlatFinding) => !f.cookie || cg === "name" ? f.subject : cg === "pattern" ? f.cookie.pattern : f.cookie.platform || f.cookie.pattern;
-          const bySubject = new Map<string, FlatFinding[]>();
-          for (const f of l) bySubject.set(keyOf(f), [...(bySubject.get(keyOf(f)) || []), f]);
-          const subjects = [...bySubject.entries()].sort((a, b) => new Set(b[1].map((x) => x.siteId)).size - new Set(a[1].map((x) => x.siteId)).size);
-          const isCookie = l.some((f) => f.cookie);
-          return (
-            <div key={id} className="py-2">
-              <button className="flex w-full items-center gap-2 text-left" onClick={() => setOpen(open === id ? null : id)}>
-                {open === id ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                <SevBadge s={meta.checks[id]?.severity ?? "info"} />
-                <span className="font-medium">{meta.checks[id]?.title ?? id}</span>
-                <span className="ml-auto text-sm tabular-nums text-zinc-700">{sites} site{sites === 1 ? "" : "s"} · {l.length} finding{l.length === 1 ? "" : "s"}{isCookie && subjects.length !== new Set(l.map((f) => f.subject)).size ? ` · ${subjects.length} group${subjects.length === 1 ? "" : "s"} of ${new Set(l.map((f) => f.subject)).size} cookie names` : ""}</span>
-              </button>
-              {open === id && (
-                <div className="ml-6 mt-2">
-                  <p className="mb-2 text-xs text-zinc-500">{meta.checks[id]?.help}</p>
-                  <Paged items={subjects} k="issue-rows" reset={`${id}|${cg}`}>{(page) => (
-                  <table className="w-full text-xs">
-                    <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1">{isCookie ? (cg === "platform" ? "Platform" : cg === "pattern" ? "Cookie (similar names)" : "Cookie") : "Subject"}</th><th className="px-2">Sites</th><th className="px-2">Where</th></tr></thead>
-                    <tbody>
-                      {page.map(([subj, fs]) => {
-                        const names = [...new Set(fs.map((f) => f.subject))];
-                        const patterns = [...new Set(fs.map((f) => f.cookie?.pattern).filter(Boolean) as string[])];
-                        const platform = fs.find((f) => f.cookie?.platform)?.cookie?.platform;
-                        // One link per site and location, however many cookie names it had in this group.
-                        const where = new Map<string, FlatFinding[]>();
-                        for (const f of fs) where.set(`${f.siteId}|${f.jurisdiction}`, [...(where.get(`${f.siteId}|${f.jurisdiction}`) || []), f]);
-                        return (
-                          <tr key={subj} className="border-b border-zinc-100 align-top">
-                            <td className="px-2 py-1">
-                              {fs[0].cookie ? (
-                                <>
-                                  {cg === "platform"
-                                    ? <div className="font-medium">{subj}</div>
-                                    : <a href={cookieHref(cg === "pattern" ? subj : fs[0].cookie.pattern)} className="font-mono text-sky-700 hover:underline" title="Open in the Cookies list">{subj}</a>}
-                                  {cg !== "platform" && platform && <div className="text-zinc-500">{platform}</div>}
-                                  {cg === "platform" && <div className="mt-0.5 flex flex-wrap gap-x-2">{patterns.map((p) => <a key={p} href={cookieHref(p)} className="font-mono text-sky-700 hover:underline">{p}</a>)}</div>}
-                                  {cg !== "name" && names.length > 1 && (
-                                    <details className="text-zinc-500"><summary className="cursor-pointer">{names.length} names</summary>
-                                      <div className="font-mono">{names.slice(0, 30).join(", ")}{names.length > 30 ? ` and ${names.length - 30} more` : ""}</div></details>
-                                  )}
-                                </>
-                              ) : <span className="font-mono">{subj}</span>}
-                            </td>
-                            <td className="px-2 tabular-nums">{new Set(fs.map((x) => x.siteId)).size}</td>
-                            <td className="px-2"><ShowMore items={[...where.values()]} render={(w) => {
-                              const f = w[0];
-                              const extra = [f.jurisdiction, f.severity !== meta.checks[id]?.severity ? f.severity : "", f.confidence !== "confirmed" ? CONFIDENCE[f.confidence]?.label.toLowerCase() ?? f.confidence : "",
-                                w.length > 1 ? `${w.length} names` : ""].filter(Boolean).join(", ");
-                              return <a key={`${f.siteId}|${f.jurisdiction}`} href={`#/site/${f.siteId}/${f.jurisdiction}`} title={fs[0].cookie ? [...new Set(w.map((x) => x.subject))].join(", ") : undefined} className="mr-2 inline-block text-sky-700">{f.siteUrl.replace(/^https?:\/\//, "")} <span className="text-zinc-500">({extra})</span></a>;
-                            }} /></td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>)}</Paged>
-                </div>
-              )}
-            </div>
-          );
-        })}
+      <div className={`divide-y divide-zinc-100 ${res.loadedUrl !== `/api/issues?${qs}` ? "opacity-60" : ""}`}>
+        {sorted.map((g) => (
+          <div key={g.id} className="py-2">
+            <button className="flex w-full items-center gap-2 text-left" onClick={() => setOpen(open === g.id ? null : g.id)}>
+              {open === g.id ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              <SevBadge s={meta.checks[g.id]?.severity ?? "info"} />
+              <span className="font-medium">{meta.checks[g.id]?.title ?? g.id}</span>
+              <span className="ml-auto text-sm tabular-nums text-zinc-700">{g.sites} site{g.sites === 1 ? "" : "s"} · {g.findings} finding{g.findings === 1 ? "" : "s"}{g.isCookie && g.subjects !== g.names ? ` · ${g.subjects} group${g.subjects === 1 ? "" : "s"} of ${g.names} cookie names` : ""}</span>
+            </button>
+            {open === g.id && (
+              <div className="ml-6 mt-2">
+                <p className="mb-2 text-xs text-zinc-500">{meta.checks[g.id]?.help}</p>
+                <IssueSubjects meta={meta} id={g.id} isCookie={g.isCookie} cg={cg} params={params} />
+              </div>
+            )}
+          </div>
+        ))}
       </div>
     </Card>
+  );
+}
+
+function IssueSubjects({ meta, id, isCookie, cg, params }: { meta: Meta; id: string; isCookie: boolean; cg: "pattern" | "platform" | "name"; params: ListParams }) {
+  const pg = useServerList<PageOf<IssueSubject>>("issue-rows", `/api/issues/${encodeURIComponent(id)}`, params, { defaultSize: 25 });
+  if (!pg.data) return <p className="text-xs text-zinc-500">{pg.error ?? "Loading…"}</p>;
+  return (
+    <div id={pg.anchor} className={pg.stale ? "opacity-60" : ""}>
+      {pg.pager}
+      <table className="w-full text-xs">
+        <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1">{isCookie ? (cg === "platform" ? "Platform" : cg === "pattern" ? "Cookie (similar names)" : "Cookie") : "Subject"}</th><th className="px-2">Sites</th><th className="px-2">Where</th></tr></thead>
+        <tbody>
+          {pg.rows.map((r) => (
+            <tr key={r.subject} className="border-b border-zinc-100 align-top">
+              <td className="px-2 py-1">
+                {r.cookiePattern ? (
+                  <>
+                    {cg === "platform"
+                      ? <div className="font-medium">{r.subject}</div>
+                      : <a href={cookieHref(cg === "pattern" ? r.subject : r.cookiePattern)} className="font-mono text-sky-700 hover:underline" title="Open in the Cookies list">{r.subject}</a>}
+                    {cg !== "platform" && r.platform && <div className="text-zinc-500">{r.platform}</div>}
+                    {cg === "platform" && <div className="mt-0.5 flex flex-wrap gap-x-2">{r.patterns.map((p) => <a key={p} href={cookieHref(p)} className="font-mono text-sky-700 hover:underline">{p}</a>)}</div>}
+                    {cg !== "name" && r.names.length > 1 && (
+                      <details className="text-zinc-500"><summary className="cursor-pointer">{r.names.length} names</summary>
+                        <div className="font-mono">{r.names.slice(0, 30).join(", ")}{r.names.length > 30 ? ` and ${r.names.length - 30} more` : ""}</div></details>
+                    )}
+                  </>
+                ) : <span className="font-mono">{r.subject}</span>}
+              </td>
+              <td className="px-2 tabular-nums">{r.sites}</td>
+              <td className="px-2"><ShowMore items={r.where} render={(w) => {
+                const extra = [w.jurisdiction, w.severity !== meta.checks[id]?.severity ? w.severity : "", w.confidence !== "confirmed" ? CONFIDENCE[w.confidence]?.label.toLowerCase() ?? w.confidence : "",
+                  w.names.length > 1 ? `${w.names.length} names` : ""].filter(Boolean).join(", ");
+                return <a key={`${w.siteId}|${w.jurisdiction}`} href={`#/site/${w.siteId}/${w.jurisdiction}`} title={r.cookiePattern ? w.names.join(", ") : undefined} className="mr-2 inline-block text-sky-700">{w.siteUrl.replace(/^https?:\/\//, "")} <span className="text-zinc-500">({extra})</span></a>;
+              }} /></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {pg.bottomPager}
+    </div>
   );
 }
 
@@ -997,7 +1043,6 @@ const SCEN_SHORT: Record<string, string> = { S0: "before choice", S1: "after rej
 
 function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
   const [grouping, setGrouping] = useState<"pattern" | "name">("pattern");
-  const inv = useLoad<{ grouping: string; entries: CookieRow[]; sitesScanned: number }>(`/api/cookies?group=${grouping}`);
   const [q, setQ] = useState("");
   const [cat, setCat] = useState("");
   const [plat, setPlat] = useState("");
@@ -1010,48 +1055,25 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
   const [open, setOpen] = useState<string | null>(focus ?? null);
   // A link from a finding opens that cookie with no filters in the way.
   useEffect(() => { if (focus) { setOpen(focus); setGrouping("pattern"); setQ(""); setCat(""); setPlat(""); setParty(""); setWhen(""); setFnd(""); setOrg(""); setJur(""); } }, [focus]);
+  const qd = useDebounced(q);
+  const inv = useServerList<PageOf<CookieRow> & { grouping: string; sitesScanned: number; facets: { all: number; names: number; platforms: string[]; organizations: string[]; checkIds: string[] } }>(
+    "cookies", "/api/cookies", { group: grouping, q: qd, cat, plat, party, when, fnd, org, jur, sort: sort[0], dir: sort[1] }, { focus, keyOf: (r) => r.key });
+  const pg = inv;
+  // A link to one cookie: the server answers the page that holds it; then bring it into view.
   useEffect(() => {
-    if (!open || !inv.data) return;
-    const el = document.getElementById(`cookie-${open}`);
-    el?.scrollIntoView({ block: "center" });
-  }, [open, inv.data]);
-  const rows = inv.data?.entries ?? [];
-  const platforms = [...new Set(rows.map((r) => r.platform).filter(Boolean) as string[])].sort();
-  const orgs = [...new Set(rows.flatMap((r) => r.sites.map((s) => s.organization)).filter(Boolean))].sort();
-  const checkIds = [...new Set(rows.flatMap((r) => Object.keys(r.findingCounts)))].sort();
-  const filtered = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    return rows.filter((r) => {
-      if (needle && !`${r.key} ${r.names.map((n) => n.name).join(" ")} ${r.platform ?? ""} ${r.kb?.owner ?? ""} ${r.kb?.description ?? ""} ${r.oneTrustDescriptions.join(" ")} ${r.domains.join(" ")} ${r.sites.map((s) => s.siteUrl).join(" ")}`.toLowerCase().includes(needle)) return false;
-      if (cat && r.category !== cat) return false;
-      if (plat && (plat === "-" ? !!r.platform : r.platform !== plat)) return false;
-      if (party && !r.party.includes(party)) return false;
-      if (when === "before" && !r.beforeChoice) return false;
-      if (when === "reject" && !r.afterReject) return false;
-      if (when === "gpc" && !r.withGpc) return false;
-      if (fnd === "any" && !r.findings.length) return false;
-      if (fnd === "none" && r.findings.length) return false;
-      if (fnd && fnd !== "any" && fnd !== "none" && !r.findingCounts[fnd]) return false;
-      if (org && !r.sites.some((s) => s.organization === org)) return false;
-      if (jur && !r.sites.some((s) => s.seen[jur])) return false;
-      return true;
-    }).sort((a, b) => {
-      const [k, d] = sort;
-      const v = (r: CookieRow): string | number => k === "name" ? r.key.toLowerCase() : k === "platform" ? (r.platform ?? "~").toLowerCase() : k === "category" ? r.category
-        : k === "before" ? -r.beforeChoice : k === "findings" ? -r.findings.length : k === "life" ? -(r.expiresDays.max ?? -1) : -r.sites.length;
-      const A = v(a), B = v(b);
-      return (cmpVal(A, B) || natural.compare(a.key, b.key)) * d;
-    });
-  }, [rows, q, cat, plat, party, when, fnd, org, jur, sort]);
-  const pg = usePaged(filtered, "cookies", JSON.stringify([grouping, q, cat, plat, party, when, fnd, org, jur, sort]));
-  // A link to one cookie: show the page that holds it, then bring it into view.
-  useEffect(() => { if (focus) pg.showIndex(filtered.findIndex((r) => r.key === focus)); }, [focus, filtered]);
-  useEffect(() => { if (focus) document.getElementById(`cookie-${focus}`)?.scrollIntoView({ block: "center" }); }, [focus, pg.offset]);
+    if (!open || inv.stale) return;
+    document.getElementById(`cookie-${open}`)?.scrollIntoView({ block: "center" });
+  }, [open, inv.stale, inv.data?.page]);
+  const f = inv.data?.facets;
+  const rows = inv.rows;
+  const platforms = f?.platforms ?? [];
+  const orgs = f?.organizations ?? [];
+  const checkIds = f?.checkIds ?? [];
   const filtering = !!(q || cat || plat || party || when || fnd || org || jur);
   const clear = () => { setQ(""); setCat(""); setPlat(""); setParty(""); setWhen(""); setFnd(""); setOrg(""); setJur(""); };
   if (!inv.data) return <p className="text-sm text-zinc-500">{inv.error ?? "Loading…"}</p>;
   return (
-    <Card title={`Cookies (${filtered.length} of ${rows.length}${grouping === "pattern" ? `, from ${rows.reduce((n, r) => n + r.names.length, 0)} names` : ""}) on ${inv.data.sitesScanned} scanned site(s)`}
+    <Card title={`Cookies (${inv.data.total} of ${f!.all}${grouping === "pattern" ? `, from ${f!.names} names` : ""}) on ${inv.data.sitesScanned} scanned site(s)`}
       right={<a href={`/api/export/cookies.csv?group=${grouping}`} className="inline-flex items-center gap-1 text-xs text-sky-700"><Download size={12} /> Export CSV</a>}>
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <input type="search" aria-label="Search cookies" className="w-72 rounded border border-zinc-300 px-2 py-1 text-sm" placeholder="Search name, platform, owner, description, site" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -1065,7 +1087,7 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
         <Select label="Seen in" value={jur} onChange={setJur} options={[["", "Any location"], ...meta.jurisdictions.map((j) => [j.id, j.id] as [string, string])]} />
         {filtering && <button type="button" onClick={clear} className="text-xs text-sky-700">Clear filters</button>}
       </div>
-      <div id={pg.anchor} className="overflow-x-auto">
+      <div id={pg.anchor} className={`overflow-x-auto ${pg.stale ? "opacity-60" : ""}`}>
         {pg.pager}
         <table className="w-full text-sm">
           <thead className="border-b border-zinc-200 bg-zinc-50">
@@ -1080,7 +1102,7 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
             </tr>
           </thead>
           <tbody>
-            {pg.pageItems.map((r) => {
+            {rows.map((r) => {
               const isOpen = open === r.key;
               return (
                 <Fragment key={r.key}>
@@ -1108,10 +1130,10 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
                 </Fragment>
               );
             })}
-            {filtered.length === 0 && <tr><td colSpan={7} className="px-3 py-4 text-sm text-zinc-500">{rows.length ? "No cookies match these filters." : "No cookies yet: run a scan first."}</td></tr>}
+            {inv.data.total === 0 && <tr><td colSpan={7} className="px-3 py-4 text-sm text-zinc-500">{f!.all ? "No cookies match these filters." : "No cookies yet: run a scan first."}</td></tr>}
           </tbody>
         </table>
-        {pg.pageItems.length >= 20 && pg.pager}
+        {pg.bottomPager}
       </div>
       <p className="mt-3 text-xs text-zinc-500">From each site's latest scan in every location. Descriptions, owners and retention come from the Open Cookie Database or the Privacy team's overrides; OneTrust descriptions come from the site's own OneTrust cookie list.
         “Similar names together” joins names that differ only by an ID, such as <span className="font-mono">_ga_ABC123</span> and <span className="font-mono">_ga_XYZ789</span> → <span className="font-mono">_ga_*</span>.</p>
@@ -1186,7 +1208,7 @@ function CookieDetail({ r, meta }: { r: CookieRow; meta: Meta }) {
 // ------------------------------------------------------------------ scans (runs)
 
 function RunsView({ meta }: { meta: Meta }) {
-  const runs = useLoad<Run[]>("/api/runs");
+  const runs = useServerList<PageOf<Run>>("runs", "/api/runs", {}, { defaultSize: 25 });
   const [passId, setPassId] = useState(meta.passes[0].id);
   const [maxPages, setMaxPages] = useState(String(meta.settings.maxPages));
   const [fresh, setFresh] = useState(false);
@@ -1243,11 +1265,11 @@ function RunsView({ meta }: { meta: Meta }) {
         </Card>
       )}
       <Card title="Past runs">
-        {!runs.data?.length ? <p className="text-sm text-zinc-500">No runs yet.</p> : <Paged items={runs.data} k="runs">{(page) => (
+        {!runs.data?.total ? <p className="text-sm text-zinc-500">No runs yet.</p> : <div id={runs.anchor}>{runs.pager}
           <table className="w-full text-sm">
             <thead className="bg-zinc-50 text-left text-xs text-zinc-600"><tr><th className="px-2 py-1.5">Started</th><th className="px-2">Pass</th><th className="px-2">State</th><th className="px-2">Sites</th><th className="px-2">Location</th><th /></tr></thead>
             <tbody>
-              {page.map((r) => (
+              {runs.rows.map((r) => (
                 <tr key={r.id} className="border-b border-zinc-100">
                   <td className="px-2 py-1.5 text-zinc-600">{fmtDate(r.startedAt)}</td><td className="px-2">{r.passId} → {r.jurisdiction}</td>
                   <td className="px-2">{r.state}{r.pauseReason && <div className="text-xs text-[#7a5200]">{r.pauseReason}</div>}</td>
@@ -1261,7 +1283,7 @@ function RunsView({ meta }: { meta: Meta }) {
               ))}
             </tbody>
           </table>
-        )}</Paged>}
+          {runs.bottomPager}</div>}
       </Card>
     </div>
   );
@@ -1392,11 +1414,10 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
   );
 }
 
-const healthText = (h?: Health, rules?: { failures: number; days: number }) =>
-  !h || h.state === "active" ? "Active" : h.state === "dead" ? `Dead since ${fmtDate(h.deadSince)}${h.deadBy === "manual" ? " (by hand)" : ""}` : `Failing ${h.failures} of ${rules?.failures ?? 3}`;
+const healthText = (h?: Health, rules?: HealthRulesT) =>
+  !h || h.state === "active" ? "Active" : h.state === "dead" ? `Dead since ${fmtDate(h.deadSince)}${h.deadBy === "manual" ? " (by hand)" : ""}` : `${isOffline(h, rules) ? "Offline · " : ""}Failing ${h.failures} of ${rules?.failures ?? 3}`;
 
 function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
-  const res = useLoad<ReachReport>("/api/unreachable");
   const [hs, setHs] = useState<"" | "active" | "failing" | "dead">("");
   const [q, setQ] = useState("");
   const [tags, setTags] = useState<string[]>([]);
@@ -1406,45 +1427,29 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
   const [loc, setLoc] = useState("");
   const [src, setSrc] = useState("");
   const [sort, setSort] = useState<[string, number]>(["group", 1]);
-  const rows = res.data?.rows ?? [];
+  const qd = useDebounced(q);
+  const res = useServerList<PageOf<ReachRow> & Omit<ReachReport, "rows"> & { facets: { all: number; dead: number; organizations: string[]; tagCounts: Record<string, number>; groupCounts: Record<string, number> } }>(
+    "unreachable", "/api/unreachable", { q: qd, tags: tags.join(","), match: tags.length > 1 ? match : "", group, org, loc, src, hs, sort: sort[0], dir: sort[1] });
+  const pg = res;
   const T = res.data?.tags ?? {};
-  const orgs = [...new Set(rows.map((r) => r.organization).filter(Boolean))].sort();
+  const F = res.data?.facets;
+  const orgs = F?.organizations ?? [];
   const toggle = (t: string) => setTags((x) => (x.includes(t) ? x.filter((y) => y !== t) : [...x, t]));
   const clear = () => { setQ(""); setTags([]); setGroup(""); setOrg(""); setLoc(""); setSrc(""); setHs(""); };
-  const filtered = useMemo(() => {
-    const needle = q.trim().toLowerCase();
-    return rows.filter((r) => {
-      if (needle && !`${r.url} ${r.name} ${r.organization} ${r.owners.join(" ")} ${r.reason} ${r.tags.map((t) => T[t]?.label).join(" ")}`.toLowerCase().includes(needle)) return false;
-      if (group && !r.groups.includes(group)) return false;
-      if (tags.length && !(match === "all" ? tags.every((t) => r.tags.includes(t)) : tags.some((t) => r.tags.includes(t)))) return false;
-      if (org && r.organization !== org) return false;
-      if (src && r.source !== src) return false;
-      if (hs && (r.source !== "scan" || (r.health?.state ?? "active") !== hs)) return false;
-      if (loc && !r.locations.some((l) => l.jurisdiction === loc && !l.reachable)) return false;
-      return true;
-    }).sort((a, b) => {
-      const [k, d] = sort;
-      const v = (r: ReachRow): string | number => k === "site" ? (r.url || r.name) : k === "org" ? (r.organization || "~") : k === "tags" ? -r.tags.length
-        : k === "last" ? -Date.parse(r.lastChecked ?? "1970") : k === "health" ? ({ dead: 0, failing: 1, active: 2 }[r.health?.state ?? "active"] * 100 - (r.health?.failures ?? 0)) : Math.min(...r.groups.map((g) => GROUP_ORDER.indexOf(g)));
-      const A = v(a), B = v(b);
-      return (cmpVal(A, B) || natural.compare(a.url || a.name, b.url || b.name)) * d;
-    });
-  }, [rows, q, tags, match, group, org, loc, src, hs, sort]);
-  const pg = usePaged(filtered, "unreachable", JSON.stringify([q, tags, match, group, org, loc, src, hs, sort]));
 
   if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
   const { groups } = res.data;
   // How many listed rows carry each tag (whatever the other filters).
-  const tagCount = (t: string) => rows.filter((r) => r.tags.includes(t)).length;
+  const tagCount = (t: string) => F!.tagCounts[t] ?? 0;
   const usedTags = Object.keys(T).filter((t) => tagCount(t) > 0);
   const filtering = !!(q || tags.length || group || org || loc || src || hs);
-  const deadCount = rows.filter((r) => r.health?.state === "dead").length;
+  const deadCount = F!.dead;
   return (
     <div className="space-y-4">
       <ReachabilityChecks meta={meta} deadCount={deadCount} onFinished={res.reload} />
       <div className="grid gap-3 sm:grid-cols-5">
         {GROUP_ORDER.map((g) => {
-          const n = rows.filter((r) => r.groups.includes(g)).length;
+          const n = F!.groupCounts[g] ?? 0;
           return (
             <button key={g} type="button" onClick={() => setGroup(group === g ? "" : g)} aria-pressed={group === g} title={groups[g].help}
               className={`rounded-lg border bg-white p-3 text-left ${group === g ? "border-zinc-900 ring-1 ring-zinc-900" : "border-zinc-200 hover:border-zinc-400"}`}>
@@ -1454,7 +1459,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
           );
         })}
       </div>
-      <Card title={`Unreachable sites and list rows (${filtered.length} of ${rows.length})`}
+      <Card title={`Unreachable sites and list rows (${res.data.total} of ${F!.all})`}
         right={<a href="/api/export/unreachable.csv" className="inline-flex items-center gap-1 text-xs text-sky-700"><Download size={12} /> Export CSV</a>}>
         <div className="mb-3 flex flex-wrap items-center gap-3">
           <input type="search" className="w-72 rounded border border-zinc-300 px-2 py-1 text-sm" placeholder="Search URL, name, organization, owner, reason" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search" />
@@ -1475,10 +1480,10 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
             </span>
           )}
         </div>
-        {rows.length === 0 ? (
+        {F!.all === 0 ? (
           <p className="text-sm text-zinc-500">Nothing unreachable{res.data.notScanned ? " among the scanned sites" : ""}.</p>
         ) : (
-          <div id={pg.anchor} className="overflow-x-auto">
+          <div id={pg.anchor} className={`overflow-x-auto ${pg.stale ? "opacity-60" : ""}`}>
             {pg.pager}
             <table className="w-full text-sm">
               <thead className="border-b border-zinc-200 bg-zinc-50">
@@ -1493,7 +1498,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                 </tr>
               </thead>
               <tbody>
-                {pg.pageItems.map((r) => {
+                {pg.rows.map((r) => {
                   // Each distinct redirect chain once, labelled with the locations that saw it.
                   const chains = new Map<string, { hops: Hop[]; where: string[] }>();
                   for (const l of r.locations) if (!l.reachable && l.redirects?.length) {
@@ -1542,10 +1547,10 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                     </Fragment>
                   );
                 })}
-                {filtered.length === 0 && <tr><td colSpan={7} className="px-3 py-4 text-sm text-zinc-500">Nothing matches these filters.</td></tr>}
+                {res.data.total === 0 && <tr><td colSpan={7} className="px-3 py-4 text-sm text-zinc-500">Nothing matches these filters.</td></tr>}
               </tbody>
             </table>
-            {pg.pageItems.length >= 20 && pg.pager}
+            {pg.bottomPager}
           </div>
         )}
         <p className="mt-3 text-xs text-zinc-500">
@@ -1559,7 +1564,9 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
 }
 
 function ImportView({ meta }: { meta: Meta }) {
-  const sites = useLoad<Site[]>("/api/sites");
+  const [listQ, setListQ] = useState("");
+  const [listOnline, setListOnline] = useState("online");
+  const sites = useServerList<PageOf<Site & { health?: Health }> & { all: number; facets: { all: number; offline: number } }>("sitelist", "/api/sites", { q: useDebounced(listQ), online: listOnline });
   const [csv, setCsv] = useState("");
   const [fileName, setFileName] = useState("");
   const [mode, setMode] = useState<"merge" | "replace">("merge");
@@ -1575,12 +1582,6 @@ function ImportView({ meta }: { meta: Meta }) {
     } catch (e: any) { setMsg(e.message); setPreview(null); }
     finally { setBusy(false); }
   };
-  const [listQ, setListQ] = useState("");
-  const listed = useMemo(() => {
-    const needle = listQ.trim().toLowerCase();
-    const all = sites.data ?? [];
-    return needle ? all.filter((s) => `${s.url} ${s.name} ${s.businessUnit} ${s.ownerNames.join(" ")} ${s.environment}`.toLowerCase().includes(needle)) : all;
-  }, [sites.data, listQ]);
   const pick = async (f?: File) => { if (!f) return; setFileName(f.name); setCsv(await f.text()); setPreview(null); setMsg(null); };
   // Preview again when the mode changes, so the numbers match what Save will do.
   useEffect(() => { if (csv && preview && !preview.saved) send(true); }, [mode]);
@@ -1646,23 +1647,26 @@ function ImportView({ meta }: { meta: Meta }) {
           </ul>
         </Card>
       )}
-      <Card title={`Current list (${listQ ? `${listed.length} of ` : ""}${sites.data?.length ?? 0})`}
-        right={<input value={listQ} onChange={(e) => setListQ(e.target.value)} placeholder="Search URL, organization, owner…" aria-label="Search the list"
-          className="w-64 rounded border border-zinc-300 px-2 py-1 text-xs" />}>
-        <Paged items={listed} k="sitelist" reset={listQ} size={50}>{(page) => (
+      <Card title={`Current list (${sites.data && sites.data.total !== sites.data.all ? `${sites.data.total} of ` : ""}${sites.data?.all ?? 0})`}
+        right={<span className="flex items-center gap-3">
+          <OnlineSelect value={listOnline} onChange={setListOnline} all={sites.data?.facets.all} offline={sites.data?.facets.offline} />
+          <input value={listQ} onChange={(e) => setListQ(e.target.value)} placeholder="Search URL, organization, owner…" aria-label="Search the list"
+            className="w-64 rounded border border-zinc-300 px-2 py-1 text-xs" /></span>}>
+        <div id={sites.anchor} className={sites.stale ? "opacity-60" : ""}>{sites.pager}
         <table className="w-full text-sm">
           <thead className="bg-zinc-50 text-left text-xs text-zinc-600"><tr><th className="px-2 py-1.5">URL</th><th className="px-2">Organization</th><th className="px-2">Owners</th><th className="px-2">Env</th><th className="px-2">Notes</th></tr></thead>
           <tbody>
-            {page.map((s) => (
+            {sites.rows.map((s) => (
               <tr key={s.id} className="border-b border-zinc-100">
-                <td className="px-2 py-1"><a href={`#/site/${s.id}`} className="text-sky-700">{s.url}</a></td><td className="px-2">{s.businessUnit}</td>
+                <td className="px-2 py-1"><span className="flex flex-wrap items-center gap-1.5"><a href={`#/site/${s.id}`} className="text-sky-700">{s.url}</a> <HealthBadge h={s.health} rules={meta.settings.dead} /></span></td><td className="px-2">{s.businessUnit}</td>
                 <td className="px-2 text-xs">{s.ownerNames.join(", ")}</td><td className="px-2 text-xs">{s.environment}</td>
                 <td className="px-2 text-xs text-zinc-500">{[s.pairedWith && `paired with ${s.pairedWith}`, s.excludePaths.length && `excludes ${s.excludePaths.join(", ")}`, s.archivedOrg && "archived org", !s.trimbleOwned && "not Trimble-owned (held)"].filter(Boolean).join(" · ")}</td>
               </tr>
             ))}
-            {listed.length === 0 && <tr><td colSpan={5} className="px-2 py-3 text-zinc-500">{listQ ? "No sites match." : "The list is empty."}</td></tr>}
+            {sites.data && sites.data.total === 0 && <tr><td colSpan={5} className="px-2 py-3 text-zinc-500">{listQ || (listOnline !== "all" && sites.data.all) ? "No sites match." : "The list is empty."}</td></tr>}
           </tbody>
-        </table>)}</Paged>
+        </table>
+        {sites.bottomPager}</div>
       </Card>
     </div>
   );

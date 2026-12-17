@@ -311,3 +311,81 @@ test("dead sites: the quick check skips a site that refuses connections, it is m
   assert.equal(health.getHealth(flaky.id).state, "failing");
   await fx.flaky.set("up");
 });
+
+test("the API pages long lists and hides offline sites by default (Sites, Site list, Unreachable, Cookies, Issues, Scans, history)", async () => {
+  const { spawn } = await import("node:child_process");
+  const net = await import("node:net");
+  const { importSites } = await import("../../scanner/importer");
+  // The scans above used the sites directly; save them as the site list so the API sees them.
+  importSites(csv, { mode: "replace", dryRun: false });
+  const flaky = site("flaky");
+  const health = await import("../../scanner/health");
+  assert.ok(health.getHealth(flaky.id).failures >= 1, "the dead-site test leaves flaky.test failing once");
+
+  const port = await new Promise<number>((resolve) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => resolve(p)); }); });
+  // One failure is enough to be offline here, so flaky.test is offline.
+  const server = spawn(process.execPath, ["--import", "tsx", "server.ts"], { env: { ...process.env, PORT: String(port), NODE_ENV: "production", OFFLINE_AFTER_FAILURES: "1" }, stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    const base = await new Promise<string>((resolve, reject) => {
+      let out = "";
+      const t = setTimeout(() => reject(new Error(`server did not start:\n${out}`)), 30_000);
+      const read = (b: Buffer) => { out += b; const m = out.match(/(http:\/\/[^\s]+)/); if (m && /Cookie Compliance Monitor/.test(out)) { clearTimeout(t); resolve(m[1].replace("localhost", "127.0.0.1")); } };
+      server.stdout.on("data", read); server.stderr.on("data", read);
+      server.on("exit", (c) => reject(new Error(`server exited (${c}):\n${out}`)));
+    });
+    const get = async (p: string) => { const r = await fetch(base + p); assert.equal(r.status, 200, `${p}: ${r.status}`); return r.json() as Promise<any>; };
+    const idsOf = (page: { rows: any[] }) => page.rows.map((r) => r.site?.id ?? r.id ?? r.siteId);
+
+    // Sites tab: one page, offline hidden by default, counts for the filter.
+    const online = await get("/api/results?page=0&size=25");
+    assert.ok(online.rows.length <= 25 && online.size === 25 && online.page === 0, JSON.stringify({ ...online, rows: online.rows.length }));
+    assert.ok(!idsOf(online).includes(flaky.id), "offline flaky.test is hidden by default");
+    const offline = await get("/api/results?page=0&size=25&online=offline");
+    assert.ok(idsOf(offline).includes(flaky.id));
+    const all = await get("/api/results?page=0&size=25&online=all");
+    assert.equal(online.total + offline.total, all.total);
+    assert.equal(all.facets.all, all.total);
+    assert.equal(all.facets.offline, offline.total);
+    assert.equal((await get("/api/results?page=9&size=25&online=all")).page, all.pages - 1, "a page past the end is the last page");
+    const sorted = (await get("/api/results?page=0&size=0&online=all&sort=site")).rows.map((r: any) => r.site.name);
+    assert.deepEqual(sorted, [...sorted].sort(new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare));
+    assert.equal((await get(`/api/results?site=${flaky.id}`)).site.id, flaky.id);
+
+    // Site list: the same filter, with the Offline flag on each row; without ?page the full list as before.
+    const list = await get("/api/sites?page=0&size=25");
+    assert.ok(!idsOf(list).includes(flaky.id));
+    const listOff = await get("/api/sites?page=0&size=25&online=offline");
+    assert.deepEqual(listOff.rows.map((r: any) => [r.id, r.offline]).find((x: any[]) => x[0] === flaky.id), [flaky.id, true]);
+    assert.equal(listOff.facets.offline, listOff.total);
+    assert.equal(list.total + listOff.total, list.all);
+    assert.ok(Array.isArray(await get("/api/sites")), "no ?page: the whole list, for scripts");
+    assert.equal((await get("/api/sites?page=0&size=25&q=site-b")).total, 1);
+
+    // Unreachable: filters run on the server; counts cover every row.
+    const unr = await get("/api/unreachable?page=0&size=25&hs=failing");
+    assert.ok(unr.rows.some((r: any) => r.siteId === flaky.id));
+    assert.ok(unr.facets.all >= unr.total && unr.facets.tagCounts && unr.facets.groupCounts);
+
+    // Cookies: one page, and a focused cookie comes back on its own page.
+    const ck = await get("/api/cookies?page=0&size=25");
+    assert.ok(ck.rows.length > 0 && ck.rows.length <= 25 && ck.facets.all === ck.total);
+    const last = (await get("/api/cookies?page=0&size=0")).rows.at(-1).key;
+    const focused = await get(`/api/cookies?size=25&focus=${encodeURIComponent(last)}`);
+    assert.ok(focused.rows.some((r: any) => r.key === last), "the page holding the focused cookie");
+    assert.equal(focused.page, focused.pages - 1);
+
+    // Issues: one line per check, then a page of one check's subjects.
+    const iss = await get("/api/issues");
+    assert.ok(iss.rows.length > 0);
+    const sub = await get(`/api/issues/${iss.rows[0].id}?page=0&size=25`);
+    assert.ok(sub.total > 0 && sub.rows[0].where.length > 0);
+
+    // Scans and a site's history.
+    const runs = await get("/api/runs?page=0&size=25");
+    assert.ok(runs.total >= 3 && runs.rows.length <= 25);
+    const hist = await get(`/api/sites/${site("site-a").id}/history?page=0&size=25`);
+    assert.ok(hist.total >= 1 && hist.rows[0].runId);
+  } finally {
+    server.kill();
+  }
+});

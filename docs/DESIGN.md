@@ -37,6 +37,7 @@ should be confirmed or overridden.
 | Hosting | **AWS, serverless and cost-optimized** (§3): static dashboard on S3 + CloudFront, API on API Gateway + Lambda, DynamoDB + S3 storage, and regional scanners on Fargate Spot that scale to zero. About **$2–3/month idle** and **$15–20/month with weekly sweeps** of 500 sites. |
 | Retention | **Indefinite** for results and evidence (§9). |
 | Dead sites | **Marked dead after repeated failed scans** (default 3 in a row over 2+ days), **not deleted**. Passes skip them. A recheck, for one site or all, restores those that work again. People can mark a site dead by hand (§5.6a). |
+| Offline sites | **Tagged offline after 3 failed scans or checks in a row** (unreachable; `OFFLINE_AFTER_FAILURES`), with no minimum span. Dead sites are offline too. Sites and Site list **hide offline sites by default**, with a Show filter for online, offline or all. Offline sites are still scanned; one success brings them back (§5.6a). |
 | Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
 
 > ⚠ **Open blocker — model vendor (Q1).** Until a vendor is approved, the
@@ -1433,7 +1434,10 @@ Added in v0.16: **every model call is batched** (§6.6a). Scans queue model work
 calling a model; the queue deduplicates across sites, packs several items to a request, uses
 prompt caching, and is sent as batch jobs at the end of a sweep. Answers are applied by
 rescoring. The provider interface is batch-first, and a discounted batch mode is now a
-requirement for the model vendor (Q1). Long dashboard lists are paged.
+requirement for the model vendor (Q1). Long dashboard lists are paged on the server: the API
+filters, sorts and returns one page, so the browser never loads a whole list. A site that fails
+3 scans or checks in a row is tagged **offline** (dead sites are offline too); Sites and Site list
+hide offline sites by default.
 
 Built in milestones:
 

@@ -223,8 +223,11 @@ Cookies, Scans, a site's history, cookies and trackers, the rows under each issu
 sites listed for a cookie, and the reachability check results. Above the list (and below
 it, when the page is long) are the row count, first / previous / next / last, a page
 number box (type a page and press Enter) and **Rows per page**: 25, 50, 100, 250 or All.
-Each list remembers its own page size in this browser. Changing a filter, search or sort
-goes back to page 1, and a link to one cookie opens the page it is on. Tables sort names
+Each list remembers its own page size in this browser. The server does the filtering,
+sorting and paging, so the browser loads only the rows on the page you're looking at; the
+filter menus come with the page. Changing a filter, search or sort goes back to page 1, and
+a link to one cookie opens the page it is on. (The API still returns a whole list when the
+request has no `page` or `size`, for scripts and exports.) Tables sort names
 in natural order, so `site2` comes before `site10`. Inline lists of site links, such as
 the sites under an issue, show the first 20 and then **and N more**.
 
@@ -332,9 +335,15 @@ browser is never skipped. Untick *Quick check first* in the Scan now dialog, or 
 - After **3 failures in a row spread over at least 2 days**, the site is marked **dead**.
   Set `DEAD_AFTER_FAILURES` and `DEAD_AFTER_DAYS` to change this.
 
-A failing site shows *Failing 2 of 3* on the Sites list, the site page and here. A dead site
-stays in the list with all its history, but passes skip it, and the Sites list hides it
-unless you tick *Show dead sites*. You can also mark a site dead by hand from its page (for
+A failing site shows *Failing 2 of 3* on the Sites list, the site page and here.
+
+**Offline.** After **3 failures in a row** (`OFFLINE_AFTER_FAILURES`), a site is tagged
+**Offline**, whatever the number of days. Dead sites are offline too. **Sites** and **Site
+list** hide offline sites by default: pick *Offline sites* or *All sites* in their **Show**
+filter to see them. An offline site that isn't dead is still scanned, and the first scan or
+check that reaches it brings it back online.
+
+A dead site stays in the list with all its history, but passes skip it. You can also mark a site dead by hand from its page (for
 example, a site that was retired), with an optional note.
 
 **Bringing a site back.**
@@ -419,7 +428,7 @@ See `.env.example`. Common settings: `MAX_PAGES`, `SCAN_CONCURRENCY`, `SETTLE_MS
 `DARK_PATTERN_CHECKS=false` skips the three banner-design visits, and `LINK_CHECKS=false`
 skips opening links, for a faster scan. `QUICK_CHECK=false` turns off the quick check before
 a pass. `DEAD_AFTER_FAILURES` (default 3) and `DEAD_AFTER_DAYS` (default 2) set when a site
-is marked dead.
+is marked dead, and `OFFLINE_AFTER_FAILURES` (default 3) when it is tagged offline.
 
 The cookie knowledge base is the Open Cookie Database (`kb/ocd-cookies.json`,
 Apache-2.0), plus Privacy-owned overrides in `kb/overrides.json`. The tracker list is in

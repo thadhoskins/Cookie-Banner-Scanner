@@ -45,8 +45,16 @@ export interface SiteHealth {
   events: HealthEvent[];
 }
 
-export interface HealthRules { failures: number; days: number }
-export const healthRules = (): HealthRules => ({ failures: SETTINGS.deadAfterFailures, days: SETTINGS.deadAfterDays });
+export interface HealthRules { failures: number; days: number; /** Failures in a row that tag a site offline. */ offline?: number }
+export const healthRules = (): HealthRules => ({ failures: SETTINGS.deadAfterFailures, days: SETTINGS.deadAfterDays, offline: SETTINGS.offlineAfterFailures });
+
+/**
+ * Offline: the site failed to load (name doesn't resolve, no connection, timeout, error page…)
+ * this many scans or checks in a row, or it is dead. One scan or check that reaches it again
+ * brings it back online. Unlike dead, an offline site is still scanned.
+ */
+export const isOffline = (h: { state: string; failures: number } | undefined, after = SETTINGS.offlineAfterFailures) =>
+  !!h && (h.state === "dead" || h.failures >= after);
 
 /** Tags that mean the site is dead or offline. */
 export const FAIL_TAGS: ReachTag[] = ["dns", "connection", "timeout", "tls", "not-found", "parked", "no-site", "broken-redirect", "server-error"];

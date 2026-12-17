@@ -121,3 +121,13 @@ test("resolver rules from the browser args apply to the probe", () => {
   assert.equal(r[0].target, "127.0.0.1");
   assert.deepEqual(resolverRules([]), []);
 });
+
+test("offline: 3 failed scans or checks in a row (the default), or dead; one success brings it back", () => {
+  assert.equal(h.isOffline(undefined), false);
+  assert.equal(h.isOffline({ state: "failing", failures: 2 }), false);
+  assert.equal(h.isOffline({ state: "failing", failures: 3 }), true);
+  assert.equal(h.isOffline({ state: "dead", failures: 0 }), true, "dead by hand is offline too");
+  assert.equal(h.isOffline({ state: "active", failures: 0 }), false);
+  assert.equal(h.isOffline({ state: "failing", failures: 2 }, 2), true);
+  assert.equal(h.healthRules().offline, 3);
+});

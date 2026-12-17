@@ -121,6 +121,8 @@ export const SETTINGS = {
   deadAfterFailures: Math.max(1, Number(process.env.DEAD_AFTER_FAILURES || 3)),
   /** ...spread over at least this many days (first to last failure). 0 = no minimum. */
   deadAfterDays: Math.max(0, Number(process.env.DEAD_AFTER_DAYS ?? 2)),
+  /** A site is tagged offline after this many failed scans or checks in a row (unreachable), and the Sites and Site list hide it by default. Dead sites are offline too. */
+  offlineAfterFailures: Math.max(1, Number(process.env.OFFLINE_AFTER_FAILURES || 3)),
 };
 
 export const CHROME_MAJOR_FALLBACK = "143";
