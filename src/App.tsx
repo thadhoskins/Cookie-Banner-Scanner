@@ -193,6 +193,89 @@ const Select = ({ value, onChange, options, label }: { value: string; onChange: 
   </label>
 );
 
+// ------------------------------------------------------------------ paging
+
+/** Sort order for table columns: text in natural order (site2 before site10), numbers by value. */
+const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const cmpVal = (A: string | number, B: string | number) => typeof A === "string" && typeof B === "string" ? natural.compare(A, B) : A < B ? -1 : A > B ? 1 : 0;
+
+const PAGE_SIZES = [25, 50, 100, 250, 0]; // 0 = all
+
+/**
+ * Paging for a list. The page size is remembered per list (localStorage "pageSize:<key>").
+ * The page goes back to 1 when `resetKey` changes (filters, search, sort).
+ */
+function usePaged<T>(items: T[], key: string, resetKey = "", defaultSize = 50) {
+  const [size, setSizeState] = useState<number>(() => {
+    const v = Number(localStorage.getItem(`pageSize:${key}`));
+    return PAGE_SIZES.includes(v) && localStorage.getItem(`pageSize:${key}`) !== null ? v : defaultSize;
+  });
+  const [page, setPageState] = useState(0);
+  useEffect(() => { setPageState(0); }, [resetKey]);
+  const pages = size ? Math.max(1, Math.ceil(items.length / size)) : 1;
+  const cur = Math.min(page, pages - 1);
+  const anchor = `list-${key}`;
+  const setPage = (n: number) => {
+    setPageState(Math.max(0, Math.min(n, pages - 1)));
+    // Paging from the bottom of a long list: bring its top back into view.
+    const el = document.getElementById(anchor);
+    if (el && el.getBoundingClientRect().top < 0) el.scrollIntoView({ block: "start" });
+  };
+  const setSize = (n: number) => { localStorage.setItem(`pageSize:${key}`, String(n)); setSizeState(n); setPageState(0); };
+  /** Show the page holding item i (for links that open one row). */
+  const showIndex = (i: number) => { if (i >= 0 && size) setPageState(Math.floor(i / size)); };
+  const pageItems = size ? items.slice(cur * size, cur * size + size) : items;
+  const pager = <Pager total={items.length} page={cur} pages={pages} size={size} setPage={setPage} setSize={setSize} />;
+  return { pageItems, pager, anchor, showIndex, offset: size ? cur * size : 0 };
+}
+
+function Pager({ total, page, pages, size, setPage, setSize }: { total: number; page: number; pages: number; size: number; setPage: (n: number) => void; setSize: (n: number) => void }) {
+  if (total <= PAGE_SIZES[0]) return null;
+  const from = size ? page * size + 1 : 1, to = size ? Math.min(total, (page + 1) * size) : total;
+  const btn = "rounded border border-zinc-300 bg-white px-2 py-0.5 disabled:opacity-40 hover:bg-zinc-50";
+  return (
+    <nav aria-label="Pages" className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-xs text-zinc-600">
+      <span className="tabular-nums">{from}–{to} of {total}</span>
+      {pages > 1 && (
+        <span className="flex items-center gap-1">
+          <button type="button" className={btn} onClick={() => setPage(0)} disabled={page === 0} aria-label="First page">«</button>
+          <button type="button" className={btn} onClick={() => setPage(page - 1)} disabled={page === 0} aria-label="Previous page">‹ Prev</button>
+          <label className="flex items-center gap-1">Page
+            <input key={page} type="number" min={1} max={pages} defaultValue={page + 1} aria-label="Page number"
+              onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+              onBlur={(e) => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= pages && n !== page + 1) setPage(n - 1); else e.target.value = String(page + 1); }}
+              className="w-14 rounded border border-zinc-300 px-1 py-0.5 text-right tabular-nums" /> of {pages}
+          </label>
+          <button type="button" className={btn} onClick={() => setPage(page + 1)} disabled={page >= pages - 1} aria-label="Next page">Next ›</button>
+          <button type="button" className={btn} onClick={() => setPage(pages - 1)} disabled={page >= pages - 1} aria-label="Last page">»</button>
+        </span>
+      )}
+      <label className="ml-auto flex items-center gap-1">Rows per page
+        <select value={size} onChange={(e) => setSize(Number(e.target.value))} className="rounded border border-zinc-300 bg-white px-1 py-0.5">
+          {PAGE_SIZES.map((n) => <option key={n} value={n}>{n || "All"}</option>)}
+        </select>
+      </label>
+    </nav>
+  );
+}
+
+/** A list with its own pager, for lists inside other views (safe to use inside loops and after early returns). */
+function Paged<T>({ items, k, reset = "", size = 25, children }: { items: T[]; k: string; reset?: string; size?: number; children: (page: T[]) => ReactNode }) {
+  const pg = usePaged(items, k, reset, size);
+  return <div id={pg.anchor}>{pg.pager}{children(pg.pageItems)}{pg.pageItems.length >= 20 && pg.pager}</div>;
+}
+
+/** A long inline list of links: the first `limit`, then "and N more". */
+function ShowMore<T>({ items, limit = 20, render }: { items: T[]; limit?: number; render: (x: T, i: number) => ReactNode }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? items : items.slice(0, limit);
+  return <>{shown.map(render)}{items.length > limit && (
+    <button type="button" className="text-sky-700 underline-offset-2 hover:underline" onClick={(e) => { e.stopPropagation(); setAll(!all); }}>
+      {all ? "show fewer" : `and ${items.length - limit} more`}
+    </button>
+  )}</>;
+}
+
 // ------------------------------------------------------------------ app
 
 export default function App() {
@@ -332,10 +415,10 @@ function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
         <Card title="Sites the scanner could not test">
           {blocked.length === 0 ? <p className="text-sm text-zinc-500">None.</p> : (
             <ul className="space-y-1 text-sm">
-              {blocked.map((s) => (
+              <ShowMore items={blocked} limit={15} render={(s) => (
                 <li key={s.site.id}><a className="text-sky-700" href={`#/site/${s.site.id}`}>{s.site.name}</a>
                   <span className="ml-2 text-xs text-zinc-500">{Object.entries(s.results).filter(([, r]) => r.status === "not-testable").map(([j, r]) => `${j}: ${r.blocked ?? "blocked"}`).join(" · ")}</span></li>
-              ))}
+              )} />
             </ul>
           )}
           <p className="mt-3 text-xs text-zinc-500">Admins: these sites may need the scanner allowlisted. The scanner never solves CAPTCHAs.</p>
@@ -384,8 +467,9 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
       : k === "worst" ? worst(r) : k === "last" ? -Math.max(0, ...Object.values(r.results).map((x) => Date.parse(x.finishedAt)))
       : STATUS_ORDER.indexOf(shown(r.results[k]) ?? ("zz" as Status)) >>> 0;
     const A = v(a), B = v(b);
-    return (A < B ? -1 : A > B ? 1 : a.site.name.localeCompare(b.site.name)) * d;
+    return (cmpVal(A, B) || natural.compare(a.site.name, b.site.name)) * d;
   }), [rows, q, bu, env, cmp, st, stJ, sort, showDead]);
+  const pg = usePaged(filtered, "sites", JSON.stringify([q, bu, env, cmp, st, stJ, sort, showDead]));
 
   if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
   return (
@@ -403,7 +487,8 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
           </label>
         )}
       </div>
-      <div className="overflow-x-auto">
+      <div id={pg.anchor} className="overflow-x-auto">
+        {pg.pager}
         <table className="w-full text-sm">
           <thead className="border-b border-zinc-200 bg-zinc-50">
             <tr>
@@ -418,7 +503,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
             </tr>
           </thead>
           <tbody>
-            {filtered.map((r) => {
+            {pg.pageItems.map((r) => {
               const last = Object.values(r.results).map((x) => x.finishedAt).sort().pop();
               return (
                 <tr key={r.site.id} className="border-b border-zinc-100 hover:bg-zinc-50 cursor-pointer" onClick={() => go(`site/${r.site.id}`)}>
@@ -436,6 +521,7 @@ function SitesView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
           </tbody>
         </table>
       </div>
+      {pg.pager}
       <p className="mt-3 text-xs text-zinc-500">High / Medium count {COUNT_MODE === "confirmed" ? "confirmed compliance findings" : "findings"} in scored jurisdictions only ({meta.jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id).join(", ")}).</p>
     </Card>
   );
@@ -486,16 +572,17 @@ function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: s
         <ScanDetail meta={meta} scan={scan.data} />}
       {hist.data && hist.data.length > 0 && (
         <Card title="History">
+          <Paged items={hist.data} k="history">{(page) => (
           <table className="text-sm">
             <tbody>
-              {hist.data.map((h) => (
+              {page.map((h) => (
                 <tr key={h.runId} className={`cursor-pointer hover:bg-zinc-50 ${h.runId === runId ? "font-medium" : ""}`} onClick={() => { setJ(h.jurisdiction); setRunOverride(h.runId); }}>
                   <td className="py-1 pr-4 text-zinc-600">{fmtDate(h.finishedAt)}</td><td className="pr-4">{h.jurisdiction}</td>
                   <td className="pr-4"><StatusBadge status={shown(h)} /></td><td className="text-xs text-zinc-500">{h.findings} finding(s) · run {h.runId}</td>
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table>)}</Paged>
         </Card>
       )}
     </div>
@@ -741,11 +828,11 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
       )}
       {tab === "design" && <DesignTab scan={scan} />}
       {tab === "cookies" && (
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto"><Paged items={cookieRows} k="scan-cookies" reset={scan.runId + scan.siteId} size={50}>{(page) => (
           <table className="w-full text-xs">
             <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1.5">Name</th><th className="px-2">Domain</th><th className="px-2">Category (KB)</th><th className="px-2">OneTrust group</th><th className="px-2">Expires</th>{sids.map((x) => <th key={x} className="px-2 text-center">{x}</th>)}<th className="px-2">After reject</th><th className="px-2">Value shape</th></tr></thead>
             <tbody>
-              {cookieRows.map(({ c, in: inS, after }) => (
+              {page.map(({ c, in: inS, after }) => (
                 <tr key={c.name + c.domain} className="border-b border-zinc-100">
                   <td className="px-2 py-1 font-mono">{scan.cookiePatterns?.[c.name] ? <a href={cookieHref(scan.cookiePatterns[c.name])} className="text-sky-700 hover:underline" title="Open in the Cookies list">{c.name}</a> : c.name}
                     {scan.cookiePatterns?.[c.name] && scan.cookiePatterns[c.name] !== c.name && <div className="text-[10px] text-zinc-400">{scan.cookiePatterns[c.name]}</div>}</td><td className="px-2">{c.domain} <span className="text-zinc-400">{c.party}</span></td>
@@ -758,15 +845,15 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table>)}</Paged>
           <p className="mt-2 text-xs text-zinc-500">Cookie values are never stored; only their shape and a hash.</p>
         </div>
       )}
-      {tab === "trackers" && (
+      {tab === "trackers" && <Paged items={trackerRows} k="scan-trackers" reset={scan.runId + scan.siteId} size={50}>{(page) => (
         <table className="w-full text-xs">
           <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1.5">Vendor</th><th className="px-2">Category</th><th className="px-2">Hosts</th>{sids.map((x) => <th key={x} className="px-2 text-center">{x}</th>)}<th className="px-2">After reject</th><th className="px-2">Consent Mode</th></tr></thead>
           <tbody>
-            {trackerRows.map((t) => (
+            {page.map((t) => (
               <tr key={t.vendor} className="border-b border-zinc-100">
                 <td className="px-2 py-1">{t.vendor}{t.loader && <span className="ml-1 text-zinc-400">(tag loader)</span>}</td><td className="px-2">{t.category}</td>
                 <td className="px-2 text-zinc-600">{[...t.hosts].join(", ")}</td>
@@ -776,7 +863,7 @@ function ScanDetail({ meta, scan }: { meta: Meta; scan: SiteScan }) {
             ))}
           </tbody>
         </table>
-      )}
+      )}</Paged>}
     </Card>
   );
 }
@@ -834,10 +921,11 @@ function IssuesView({ meta }: { meta: Meta }) {
               {open === id && (
                 <div className="ml-6 mt-2">
                   <p className="mb-2 text-xs text-zinc-500">{meta.checks[id]?.help}</p>
+                  <Paged items={subjects} k="issue-rows" reset={`${id}|${cg}`}>{(page) => (
                   <table className="w-full text-xs">
                     <thead className="bg-zinc-50 text-left text-zinc-600"><tr><th className="px-2 py-1">{isCookie ? (cg === "platform" ? "Platform" : cg === "pattern" ? "Cookie (similar names)" : "Cookie") : "Subject"}</th><th className="px-2">Sites</th><th className="px-2">Where</th></tr></thead>
                     <tbody>
-                      {subjects.map(([subj, fs]) => {
+                      {page.map(([subj, fs]) => {
                         const names = [...new Set(fs.map((f) => f.subject))];
                         const patterns = [...new Set(fs.map((f) => f.cookie?.pattern).filter(Boolean) as string[])];
                         const platform = fs.find((f) => f.cookie?.platform)?.cookie?.platform;
@@ -862,17 +950,17 @@ function IssuesView({ meta }: { meta: Meta }) {
                               ) : <span className="font-mono">{subj}</span>}
                             </td>
                             <td className="px-2 tabular-nums">{new Set(fs.map((x) => x.siteId)).size}</td>
-                            <td className="px-2">{[...where.values()].map((w) => {
+                            <td className="px-2"><ShowMore items={[...where.values()]} render={(w) => {
                               const f = w[0];
                               const extra = [f.jurisdiction, f.severity !== meta.checks[id]?.severity ? f.severity : "", f.confidence !== "confirmed" ? CONFIDENCE[f.confidence]?.label.toLowerCase() ?? f.confidence : "",
                                 w.length > 1 ? `${w.length} names` : ""].filter(Boolean).join(", ");
                               return <a key={`${f.siteId}|${f.jurisdiction}`} href={`#/site/${f.siteId}/${f.jurisdiction}`} title={fs[0].cookie ? [...new Set(w.map((x) => x.subject))].join(", ") : undefined} className="mr-2 inline-block text-sky-700">{f.siteUrl.replace(/^https?:\/\//, "")} <span className="text-zinc-500">({extra})</span></a>;
-                            })}</td>
+                            }} /></td>
                           </tr>
                         );
                       })}
                     </tbody>
-                  </table>
+                  </table>)}</Paged>
                 </div>
               )}
             </div>
@@ -952,9 +1040,13 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
       const v = (r: CookieRow): string | number => k === "name" ? r.key.toLowerCase() : k === "platform" ? (r.platform ?? "~").toLowerCase() : k === "category" ? r.category
         : k === "before" ? -r.beforeChoice : k === "findings" ? -r.findings.length : k === "life" ? -(r.expiresDays.max ?? -1) : -r.sites.length;
       const A = v(a), B = v(b);
-      return (A < B ? -1 : A > B ? 1 : a.key.localeCompare(b.key)) * d;
+      return (cmpVal(A, B) || natural.compare(a.key, b.key)) * d;
     });
   }, [rows, q, cat, plat, party, when, fnd, org, jur, sort]);
+  const pg = usePaged(filtered, "cookies", JSON.stringify([grouping, q, cat, plat, party, when, fnd, org, jur, sort]));
+  // A link to one cookie: show the page that holds it, then bring it into view.
+  useEffect(() => { if (focus) pg.showIndex(filtered.findIndex((r) => r.key === focus)); }, [focus, filtered]);
+  useEffect(() => { if (focus) document.getElementById(`cookie-${focus}`)?.scrollIntoView({ block: "center" }); }, [focus, pg.offset]);
   const filtering = !!(q || cat || plat || party || when || fnd || org || jur);
   const clear = () => { setQ(""); setCat(""); setPlat(""); setParty(""); setWhen(""); setFnd(""); setOrg(""); setJur(""); };
   if (!inv.data) return <p className="text-sm text-zinc-500">{inv.error ?? "Loading…"}</p>;
@@ -973,7 +1065,8 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
         <Select label="Seen in" value={jur} onChange={setJur} options={[["", "Any location"], ...meta.jurisdictions.map((j) => [j.id, j.id] as [string, string])]} />
         {filtering && <button type="button" onClick={clear} className="text-xs text-sky-700">Clear filters</button>}
       </div>
-      <div className="overflow-x-auto">
+      <div id={pg.anchor} className="overflow-x-auto">
+        {pg.pager}
         <table className="w-full text-sm">
           <thead className="border-b border-zinc-200 bg-zinc-50">
             <tr>
@@ -987,7 +1080,7 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
             </tr>
           </thead>
           <tbody>
-            {filtered.map((r) => {
+            {pg.pageItems.map((r) => {
               const isOpen = open === r.key;
               return (
                 <Fragment key={r.key}>
@@ -1018,6 +1111,7 @@ function CookiesView({ meta, focus }: { meta: Meta; focus?: string }) {
             {filtered.length === 0 && <tr><td colSpan={7} className="px-3 py-4 text-sm text-zinc-500">{rows.length ? "No cookies match these filters." : "No cookies yet: run a scan first."}</td></tr>}
           </tbody>
         </table>
+        {pg.pageItems.length >= 20 && pg.pager}
       </div>
       <p className="mt-3 text-xs text-zinc-500">From each site's latest scan in every location. Descriptions, owners and retention come from the Open Cookie Database or the Privacy team's overrides; OneTrust descriptions come from the site's own OneTrust cookie list.
         “Similar names together” joins names that differ only by an ID, such as <span className="font-mono">_ga_ABC123</span> and <span className="font-mono">_ga_XYZ789</span> → <span className="font-mono">_ga_*</span>.</p>
@@ -1063,17 +1157,18 @@ function CookieDetail({ r, meta }: { r: CookieRow; meta: Meta }) {
             <details key={id} open={byCheck.size === 1} className="mb-1">
               <summary className="cursor-pointer"><SevBadge s={meta.checks[id]?.severity ?? fs[0].severity} /> <span className="font-medium">{meta.checks[id]?.title ?? id}</span> <span className="text-zinc-500">· {new Set(fs.map((f) => f.siteId)).size} site(s)</span>
                 <a href={`#/issues/${id}`} onClick={(e) => e.stopPropagation()} className="ml-2 whitespace-nowrap text-sky-700">all sites with this issue →</a></summary>
-              <ul className="ml-4 mt-1 space-y-0.5">{fs.map((f, i) => (
+              <ul className="ml-4 mt-1 space-y-0.5"><ShowMore items={fs} render={(f, i) => (
                 <li key={i}><a href={`#/site/${f.siteId}/${f.jurisdiction}`} className="text-sky-700">{f.siteUrl.replace(/^https?:\/\//, "")}</a> <span className="text-zinc-500">({f.jurisdiction}{f.subject !== r.key ? `, ${f.subject}` : ""}{f.confidence !== "confirmed" ? `, ${CONFIDENCE[f.confidence]?.label.toLowerCase()}` : ""})</span> {f.message}</li>
-              ))}</ul>
+              )} /></ul>
             </details>
           ))}
         </div>
         <div>
           <h4 className="mb-1 text-sm font-medium text-zinc-900">Sites ({r.sites.length})</h4>
+          <Paged items={r.sites} k="cookie-sites" reset={r.key}>{(page) => (
           <table className="w-full">
             <thead className="text-left text-zinc-500"><tr><th className="py-0.5 pr-3">Site</th><th className="pr-3">Organization</th><th className="pr-3">Seen</th><th>OneTrust group</th></tr></thead>
-            <tbody>{r.sites.map((s) => (
+            <tbody>{page.map((s) => (
               <tr key={s.siteId} className="border-t border-zinc-100 align-top">
                 <td className="py-0.5 pr-3"><a href={`#/site/${s.siteId}`} className="whitespace-nowrap text-sky-700">{s.siteUrl.replace(/^https?:\/\//, "")}</a>{r.names.length > 1 && <div className="font-mono text-[10px] text-zinc-400">{s.names.join(", ")}</div>}</td>
                 <td className="pr-3">{s.organization || "—"}</td>
@@ -1081,7 +1176,7 @@ function CookieDetail({ r, meta }: { r: CookieRow; meta: Meta }) {
                 <td>{s.otGroup ?? "—"}{s.otDescription && <div className="text-zinc-500" title={s.otDescription}>“{s.otDescription.slice(0, 80)}{s.otDescription.length > 80 ? "…" : ""}”</div>}</td>
               </tr>
             ))}</tbody>
-          </table>
+          </table>)}</Paged>
         </div>
       </section>
     </div>
@@ -1148,11 +1243,11 @@ function RunsView({ meta }: { meta: Meta }) {
         </Card>
       )}
       <Card title="Past runs">
-        {!runs.data?.length ? <p className="text-sm text-zinc-500">No runs yet.</p> : (
+        {!runs.data?.length ? <p className="text-sm text-zinc-500">No runs yet.</p> : <Paged items={runs.data} k="runs">{(page) => (
           <table className="w-full text-sm">
             <thead className="bg-zinc-50 text-left text-xs text-zinc-600"><tr><th className="px-2 py-1.5">Started</th><th className="px-2">Pass</th><th className="px-2">State</th><th className="px-2">Sites</th><th className="px-2">Location</th><th /></tr></thead>
             <tbody>
-              {runs.data.map((r) => (
+              {page.map((r) => (
                 <tr key={r.id} className="border-b border-zinc-100">
                   <td className="px-2 py-1.5 text-zinc-600">{fmtDate(r.startedAt)}</td><td className="px-2">{r.passId} → {r.jurisdiction}</td>
                   <td className="px-2">{r.state}{r.pauseReason && <div className="text-xs text-[#7a5200]">{r.pauseReason}</div>}</td>
@@ -1166,7 +1261,7 @@ function RunsView({ meta }: { meta: Meta }) {
               ))}
             </tbody>
           </table>
-        )}
+        )}</Paged>}
       </Card>
     </div>
   );
@@ -1273,10 +1368,10 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
           </div>
           {running && <div className="mt-1.5 h-1.5 overflow-hidden rounded bg-zinc-200"><div className="h-full bg-sky-600" style={{ width: `${(100 * job.rows.length) / Math.max(1, job.total)}%` }} /></div>}
           {job.error && <p className="mt-1 text-[#a12324]">{job.error}</p>}
-          {notable.length > 0 && (
+          {notable.length > 0 && <Paged items={notable} k="checkrows">{(page) => (
             <table className="mt-2 w-full">
               <tbody>
-                {notable.map((r) => (
+                {page.map((r) => (
                   <tr key={r.siteId} className="align-top">
                     <td className="py-0.5 pr-3"><a className="text-sky-700" href={`#/site/${r.siteId}`}>{r.url}</a></td>
                     <td className={`pr-3 whitespace-nowrap font-medium ${CHECK_RESULT[r.result].cls}`}>{CHECK_RESULT[r.result].label}</td>
@@ -1286,7 +1381,7 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
                 ))}
               </tbody>
             </table>
-          )}
+          )}</Paged>}
           {job.rows.some((r) => r.result === "answers" && !r.change) && (
             <button type="button" className="mt-1 text-sky-700" onClick={() => setShowAll(!showAll)}>{showAll ? "Hide sites that answered" : `Show sites that answered (${job.rows.filter((r) => r.result === "answers" && !r.change).length})`}</button>
           )}
@@ -1332,9 +1427,10 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
       const v = (r: ReachRow): string | number => k === "site" ? (r.url || r.name) : k === "org" ? (r.organization || "~") : k === "tags" ? -r.tags.length
         : k === "last" ? -Date.parse(r.lastChecked ?? "1970") : k === "health" ? ({ dead: 0, failing: 1, active: 2 }[r.health?.state ?? "active"] * 100 - (r.health?.failures ?? 0)) : Math.min(...r.groups.map((g) => GROUP_ORDER.indexOf(g)));
       const A = v(a), B = v(b);
-      return (A < B ? -1 : A > B ? 1 : (a.url || a.name).localeCompare(b.url || b.name)) * d;
+      return (cmpVal(A, B) || natural.compare(a.url || a.name, b.url || b.name)) * d;
     });
   }, [rows, q, tags, match, group, org, loc, src, hs, sort]);
+  const pg = usePaged(filtered, "unreachable", JSON.stringify([q, tags, match, group, org, loc, src, hs, sort]));
 
   if (!res.data) return <p className="text-sm text-zinc-500">{res.error ?? "Loading…"}</p>;
   const { groups } = res.data;
@@ -1382,7 +1478,8 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
         {rows.length === 0 ? (
           <p className="text-sm text-zinc-500">Nothing unreachable{res.data.notScanned ? " among the scanned sites" : ""}.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div id={pg.anchor} className="overflow-x-auto">
+            {pg.pager}
             <table className="w-full text-sm">
               <thead className="border-b border-zinc-200 bg-zinc-50">
                 <tr>
@@ -1396,7 +1493,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((r) => {
+                {pg.pageItems.map((r) => {
                   // Each distinct redirect chain once, labelled with the locations that saw it.
                   const chains = new Map<string, { hops: Hop[]; where: string[] }>();
                   for (const l of r.locations) if (!l.reachable && l.redirects?.length) {
@@ -1448,6 +1545,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                 {filtered.length === 0 && <tr><td colSpan={7} className="px-3 py-4 text-sm text-zinc-500">Nothing matches these filters.</td></tr>}
               </tbody>
             </table>
+            {pg.pageItems.length >= 20 && pg.pager}
           </div>
         )}
         <p className="mt-3 text-xs text-zinc-500">
@@ -1477,6 +1575,12 @@ function ImportView({ meta }: { meta: Meta }) {
     } catch (e: any) { setMsg(e.message); setPreview(null); }
     finally { setBusy(false); }
   };
+  const [listQ, setListQ] = useState("");
+  const listed = useMemo(() => {
+    const needle = listQ.trim().toLowerCase();
+    const all = sites.data ?? [];
+    return needle ? all.filter((s) => `${s.url} ${s.name} ${s.businessUnit} ${s.ownerNames.join(" ")} ${s.environment}`.toLowerCase().includes(needle)) : all;
+  }, [sites.data, listQ]);
   const pick = async (f?: File) => { if (!f) return; setFileName(f.name); setCsv(await f.text()); setPreview(null); setMsg(null); };
   // Preview again when the mode changes, so the numbers match what Save will do.
   useEffect(() => { if (csv && preview && !preview.saved) send(true); }, [mode]);
@@ -1542,19 +1646,23 @@ function ImportView({ meta }: { meta: Meta }) {
           </ul>
         </Card>
       )}
-      <Card title={`Current list (${sites.data?.length ?? 0})`}>
+      <Card title={`Current list (${listQ ? `${listed.length} of ` : ""}${sites.data?.length ?? 0})`}
+        right={<input value={listQ} onChange={(e) => setListQ(e.target.value)} placeholder="Search URL, organization, owner…" aria-label="Search the list"
+          className="w-64 rounded border border-zinc-300 px-2 py-1 text-xs" />}>
+        <Paged items={listed} k="sitelist" reset={listQ} size={50}>{(page) => (
         <table className="w-full text-sm">
           <thead className="bg-zinc-50 text-left text-xs text-zinc-600"><tr><th className="px-2 py-1.5">URL</th><th className="px-2">Organization</th><th className="px-2">Owners</th><th className="px-2">Env</th><th className="px-2">Notes</th></tr></thead>
           <tbody>
-            {(sites.data ?? []).map((s) => (
+            {page.map((s) => (
               <tr key={s.id} className="border-b border-zinc-100">
                 <td className="px-2 py-1"><a href={`#/site/${s.id}`} className="text-sky-700">{s.url}</a></td><td className="px-2">{s.businessUnit}</td>
                 <td className="px-2 text-xs">{s.ownerNames.join(", ")}</td><td className="px-2 text-xs">{s.environment}</td>
                 <td className="px-2 text-xs text-zinc-500">{[s.pairedWith && `paired with ${s.pairedWith}`, s.excludePaths.length && `excludes ${s.excludePaths.join(", ")}`, s.archivedOrg && "archived org", !s.trimbleOwned && "not Trimble-owned (held)"].filter(Boolean).join(" · ")}</td>
               </tr>
             ))}
+            {listed.length === 0 && <tr><td colSpan={5} className="px-2 py-3 text-zinc-500">{listQ ? "No sites match." : "The list is empty."}</td></tr>}
           </tbody>
-        </table>
+        </table>)}</Paged>
       </Card>
     </div>
   );

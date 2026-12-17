@@ -218,6 +218,16 @@ away when regional scanners take over, and setting `SCANNER_MODE=cloud` hides th
 - **Issues:** findings grouped by check and subject (for example, one cookie across many
   sites). Use “Export all findings (CSV)” to send results on.
 
+Long lists come in pages: Sites, Site list (which also has a search box), Unreachable,
+Cookies, Scans, a site's history, cookies and trackers, the rows under each issue, the
+sites listed for a cookie, and the reachability check results. Above the list (and below
+it, when the page is long) are the row count, first / previous / next / last, a page
+number box (type a page and press Enter) and **Rows per page**: 25, 50, 100, 250 or All.
+Each list remembers its own page size in this browser. Changing a filter, search or sort
+goes back to page 1, and a link to one cookie opens the page it is on. Tables sort names
+in natural order, so `site2` comes before `site10`. Inline lists of site links, such as
+the sites under an issue, show the first 20 and then **and N more**.
+
 A summary in the terminal:
 
 ```bash
