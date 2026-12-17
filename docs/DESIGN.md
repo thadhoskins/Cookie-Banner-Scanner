@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.15)
+# Cookie Compliance Monitor — Design (Draft v0.16)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.15):**
+**Decisions so far (v0.16):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -23,6 +23,7 @@ should be confirmed or overridden.
 | Pages | **Short crawl** per site, staying **inside the target domain** (§5.1a). The sites themselves span many domains. |
 | Geo | **Both methods.** Real regional servers are the main method, since the OneTrust location override only helps the 10% of sites on OneTrust (§5.2). |
 | AI | **Gemini is removed.** A model assists where it helps, but results must be **repeatable and consistent**, so model outputs are stored once and reused, never regenerated per scan (§6.6). |
+| Model usage | **Batch everything** (v0.16). No model call is made while a scan runs or while someone waits. Requests are queued, deduplicated across sites, packed several items to a request, and sent as batch jobs at the end of a sweep, at about half the price, with prompt caching on top (§6.6a). |
 | Model vendor | ⚠ **UNRESOLVED (Q1).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
 | Site access | **Allowlisting is possible for some sites but unlikely for most.** The scanner loads sites the way a normal browser does. **No proxies for now:** a site that can't be scanned is flagged to admins as `SCAN_BLOCKED` (§5.5). |
 | Crawl scope | **Strict:** same hostname only (§5.1a). |
@@ -730,8 +731,10 @@ The baseline therefore judges **behavior**, against the cookie knowledge base
      "preferences" (set by an admin or the model, below).
   3. **Model-assisted discovery** (§6.6): give the model the banner's DOM
      and a screenshot, and get back the selectors for the reject/accept
-     controls. They're **stored on the site** and reused on every later
-     scan, so discovery runs once per banner version, not once per scan.
+     controls. The request is **queued for the next batch** (§6.6a); the scan
+     doesn't wait, and records `REJECT_PATH_UNKNOWN` for now. The selectors
+     that come back are **stored on the site** and used from the next scan
+     on, so discovery runs once per banner version, not once per scan.
      When stored selectors stop matching (banner redesigned), discovery runs
      again, and the change is logged.
 - If no reject path can be found, the result is `NO_REJECT_FIRST_LAYER` (or
@@ -907,7 +910,7 @@ that the M0 spike measures for real**.
 | Compute | Fargate on-demand x86 $0.04656/vCPU-h + $0.00511/GB-h → 2 vCPU/4 GB task ≈ $0.114/h, ~3 browsers per task ≈ $0.038 per browser-hour; ~11 browser-minutes per site, plus ~30% for startup, retries and page discovery. **Fargate Spot on arm64 (§3.2) cuts this to roughly a quarter** (≈ $0.002–0.003) | **≈ $0.009** on-demand |
 | Evidence storage | ~10 MB per site-scan (gzipped bodiless HARs, screenshots, DOM snippets, raw observations). S3 Standard $0.026/GB-mo for 90 days, then Glacier Instant Retrieval $0.005/GB-mo, kept indefinitely | **≈ $0.0001 per month retained** (≈ $0.0006/year) |
 | Data transfer | Inbound is free; workers use public IPs (no NAT) | ≈ $0 |
-| Model calls | Off until a vendor is approved; afterwards only for new cookies and changed banners | — |
+| Model calls | Off until a vendor is approved; afterwards only for new cookies and changed banners, sent in batches at about half price (§6.6a) and shared across every site with the same cookie or banner | — |
 | **Total** | | **≈ $0.01 per site per full scan** |
 
 **Annual variable cost, 500 sites, 2 jurisdictions:**
@@ -1143,18 +1146,22 @@ person must be able to see why.
    computed by the same severity rules as every other finding. Model
    findings count by default, and only the Privacy team can remove them (§6.5).
 
-**Volume:** after the first sweep, model calls happen only for *new* cookies
-and *changed* banners. That's probably a few hundred calls a week across 500+
-sites. The initial backfill (thousands of cookies) can use the **Message
-Batches API** at roughly half the cost.
+**Volume:** after the first sweep, model work happens only for *new* cookies
+and *changed* banners. That's probably a few hundred items a week across 500+
+sites, and fewer requests than that, because items are packed several to a
+request. **All of it, the initial backfill included, goes through batches**
+(§6.6a).
 
 **Vendor — ⚠ UNRESOLVED (Q1).** No vendor is chosen yet. The design
 requires:
 
-- A small **`ModelProvider` interface** (classify cookie, locate banner
-  controls, assess banner, write remediation), with one adapter per vendor.
-  Whatever is chosen must support structured (schema-constrained) output,
-  image input, and ideally a batch mode for the backfill.
+- A small, **batch-first `ModelProvider` interface** (§6.6a): `submit(items)`
+  returns a job ID, `poll(job)` and `results(job)` collect the answers. The
+  four tasks (classify cookie, locate banner controls, assess banner, write
+  remediation) are item types, with one adapter per vendor. Whatever is
+  chosen must support structured (schema-constrained) output, image input,
+  **a discounted batch mode** (now a requirement, not a nice-to-have), and
+  prompt caching.
 - **Every model feature is off by default** (a feature flag per use). With
   them off, the tool still works fully:
 
@@ -1169,6 +1176,86 @@ requires:
   approved: no new vendor contract, IAM-based access, and traffic stays in
   AWS. Claude (`claude-opus-5-5`) is one candidate there. Still
   **unresolved**; listed only so the interface is designed with it in mind.
+  **Batching changes this comparison** (§6.6a): Anthropic's Message Batches
+  endpoint is offered on the Claude API and on Claude Platform on AWS, but not
+  on Bedrock. Bedrock has its own batch inference jobs (files in and out of
+  S3) with their own pricing and minimum job size, which must be checked for
+  the chosen model before relying on them. Either way the adapter hides the
+  difference.
+
+### 6.6a Batch every model call (cost)
+
+**Rule:** the scanner and the dashboard **never call a model directly and
+never wait for one.** Model work is reference data (§6.6), so it can arrive
+later. Every request goes through a queue and is sent as part of a batch job.
+
+**How it flows:**
+
+1. **Queue, don't call.** When a scan meets something only a model can answer
+   (an unknown cookie, a banner with no known controls, a changed banner
+   fingerprint), it writes a `model_job` item keyed by the same cache key as
+   §6.6 (task, prompt version, model ID, normalized input). If the answer is
+   already stored, nothing is queued. The scan finishes straight away with
+   the no-model result: `UNCLASSIFIED_COOKIE` marked *model pending*, or
+   `REJECT_PATH_UNKNOWN`.
+2. **Deduplicate across sites.** The queue holds each key once. A cookie seen
+   on 300 sites, or one banner template used by 40 sites, is one item. Its
+   answer is applied to every site that has it.
+3. **Pack several items per request.** Cookie classification sends many
+   cookies in one request (start at about 50, tuned against the labeled test
+   set) with one shared instruction block and an output array keyed by item
+   ID. Banner tasks carry screenshots, so they go one banner per request, but
+   still share the instruction block. Answers are stored per item, so packing
+   doesn't change the cache.
+4. **Flush at the end of a sweep.** After a pass ends, one job sends
+   everything the pass queued. A daily flush picks up stragglers (single-site
+   scans, rechecks). A size cap splits very large backlogs across jobs.
+   Remediation text is generated the same way when a check's template version
+   changes, never on demand.
+5. **Cache the shared part.** Each request puts the stable content first
+   (instructions, rubric, output schema, worked examples) with a prompt-cache
+   breakpoint, and the item data last. Within a batch, cache hits are
+   best-effort; the 1-hour cache lifetime suits jobs that run for a while.
+   The batch discount and caching stack.
+6. **Collect and apply.** A scheduled job polls until the batch ends, writes
+   each answer to `model_call` and the reference tables (cookie KB, banner
+   profile), then **rescores** the affected scans from their stored
+   observations (re-evaluation without rescanning, §6.3, the same step used
+   for rule changes). Classifications need no rescan. New banner
+   selectors are used from each site's next scan; a site can also be queued
+   for a rescan of just that jurisdiction.
+7. **Retry in the next batch.** Items that come back errored or expired go
+   into the next job. After 3 failures they go to the human review queue.
+
+**Facts to design around (Anthropic Message Batches, as documented at the
+time of writing; confirm against current pricing before estimating):**
+
+| Item | Value |
+|---|---|
+| Price | 50% of standard on every token, cache reads and writes included |
+| Size | Up to 100,000 requests or 256 MB per batch |
+| Turnaround | Most batches end within an hour; up to 24 hours, after which unfinished requests expire |
+| Results | Kept 29 days; we copy them into `model_call` as soon as the batch ends |
+| Order | Results come back in any order, so each is matched by its item ID |
+| Prompt cache | Writes cost 1.25× (5-minute) or 2× (1-hour) the input price; reads cost a small fraction of it, depending on the model |
+| Not in a batch | Multi-step tool loops: each request is one shot, so each task is written as a single request with all its inputs included |
+
+**What a person sees:** a cookie or banner waiting for a model answer shows
+*model pending* in the dashboard, with the time it was queued. It is never
+shown as compliant while it waits.
+
+**Exceptions:** none in Phase 1 (dashboard only; nobody is waiting on a model
+answer). If a "classify now" button is added later, it still queues the item,
+flagged for a small batch sent within minutes, rather than calling the model
+directly. A direct, full-price call would need an admin setting, and that
+setting is off by default.
+
+**In AWS (§3):** `model_job` items live in DynamoDB (`pending`, `submitted`,
+`done`, `failed`). An EventBridge schedule runs a Lambda that sends a job at
+the end of each sweep and once a day, and another that polls open jobs every
+15–30 minutes and applies the results. Inputs and screenshots for banner
+items are read from the evidence bucket. No compute stays running while a
+batch waits.
 
 ---
 
@@ -1218,7 +1305,9 @@ site_field_source(site_id, field, source_import_id)    -- per-field provenance
 import_batch(id, filename, source_kind[sites|onetrust|other], uploaded_by, at, summary_json)
 banner_profile(site_id, jurisdiction_id, fingerprint, reject_sel, accept_sel, prefs_sel,
                source[cmp|human|model], model_call_id, verified_at)
-model_call(id, task, prompt_version, model_id, input_hash, output_json, confidence, created_at)
+model_call(id, task, prompt_version, model_id, input_hash, output_json, confidence, created_at, batch_id)
+model_job(input_hash, task, prompt_version, model_id, status[pending|submitted|done|failed],
+          batch_id, attempts, first_queued_at, site_ids[])   -- §6.6a: one row per key, many sites
 ```
 
 ---
@@ -1340,13 +1429,19 @@ redirect to another host of the same domain gets an info **host switch** note, b
 banner set up for one host may not work on the other. "Scan new sites" scans only sites with
 no result from the current location. Sitemaps are now loaded in a browser tab. Rules `2026-12-r4`.
 
+Added in v0.16: **every model call is batched** (§6.6a). Scans queue model work instead of
+calling a model; the queue deduplicates across sites, packs several items to a request, uses
+prompt caching, and is sent as batch jobs at the end of a sweep. Answers are applied by
+rescoring. The provider interface is batch-first, and a discounted batch mode is now a
+requirement for the model vendor (Q1). Long dashboard lists are paged.
+
 Built in milestones:
 
 | Milestone | Scope | Exit criteria |
 |---|---|---|
 | **M0 Spike (≈1 wk), local** | Playwright scan of the **21-site trial list** (including the required `trimble.com` and `www.trimble.com`; §4.4), run **locally** as a **US sweep** and an **EU sweep over VPN**, with the OneTrust override as a cross-check, and the **egress check** verified before each sweep (§3a). Confirm the published OneTrust config fetch and the geo override. **Measure the blocked rate** with the realistic browser profile, and **measure browser-minutes, bytes and evidence size per site** (inputs to the cost model in §5.7). Run the **full current export** through import + dedup. | Evidence that scenario capture works with and without OneTrust, the CMP each spike host uses, measured per-site time and size, a dedup preview of the real list, and a list of blockers. |
 | **M1 Engine + storage (local)** | Local stack (§3a), storage interface (local JSON now; DynamoDB + S3 in the cloud, §3.3), import from XLSX and CSV with dedup (path-scoped sites, `www` pairs, environment and ownership flags), jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini, the simulated scoring, and the AI Studio scaffolding** (`@google/genai`, `metadata.json`, the AI Studio entries in `.env.example`, the AI Studio comments in `vite.config.ts`). | Scanning a site produces deterministic findings stored in the DB, and all live `trimble.com` hosts scan unattended in both sweeps. |
-| **M2 Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
+| **M2 Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, sent only as batches (§6.6a), with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
 | **M3 Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs, Needs attention. **Exports: site report (PDF/CSV), issue report, table CSV, stable links.** Privacy-only removal. | The privacy team can answer "which sites need help" and "which issues span sites" without help, and can send a site owner a report they understand. |
 | **M4 Hardening + AWS** | Serverless AWS deployment (§3) with CDK: hub stack, scan-region stacks (EU, US-CA), Fargate Spot workers, DynamoDB/S3 store, dispatcher and ingest. TID/Okta sign-in and roles (Viewer, Privacy, Admin), rule-set versioning UI, extra jurisdictions as the Privacy team defines them. | Production on AWS, with CloudWatch alarms (egress mismatch, dead-letter queue, failure and blocked rates) and an AWS Budgets alert. |
 
@@ -1388,6 +1483,9 @@ features (until a vendor is approved).
   per-site selector override for the rest.
 - **Flaky results** (timing-dependent tags). Mitigation: settle time, and a
   confirm-on-rescan rule before an issue goes Critical.
+- **Model answers arrive late.** Batching means a classification can take
+  up to a day. Mitigation: items show *model pending* and are never treated
+  as compliant while they wait; rescoring applies the answer without a rescan.
 - **Model false positives count by default.** Model-assessed findings flag
   sites until someone removes them. Mitigation: a "model-assessed" label, a
   queue in "Needs attention", fingerprint-based removal so the same banner
@@ -1460,7 +1558,10 @@ features (until a vendor is approved).
 
 3. ⚠ **Model vendor — UNRESOLVED; awaiting answer.** Which model provider
    (if any) is approved? On AWS, Amazon Bedrock is the obvious route. Model
-   features stay off until this is answered. No keys exist today.
+   features stay off until this is answered. No keys exist today. Because
+   every call is batched (§6.6a), the answer should also settle which batch
+   route is used: Anthropic's Message Batches (Claude API or Claude Platform
+   on AWS) or Bedrock's batch inference jobs.
 4. **Consent-log pollution:** do the OneTrust admins mind each scan's
    Accept/Reject clicks being recorded as consent receipts (§5.5)?
 5. **Analytics heads-up:** who tells site/analytics teams to expect about
