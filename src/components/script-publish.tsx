@@ -73,8 +73,9 @@ export function ScriptPublish() {
         <div>
           <h1>Script publish status</h1>
           <p className="lede">
-            New cookies found by a scan do not appear in the banner until the website script is published. Load each
-            site’s last publish date and status from OneTrust.
+            New cookies found by a scan do not appear in the banner until the website script is published. This view
+            compares the last publish to the latest scan’s cookie delta so you can publish only when cookies were added
+            or removed.
           </p>
         </div>
         <div className={status?.configured ? "pill ready" : "pill"}>
@@ -134,8 +135,8 @@ export function ScriptPublish() {
               Show
               <select value={listFilter} onChange={(event) => setListFilter(event.target.value as ListFilter)}>
                 <option value="all">All websites</option>
-                <option value="needs">May need a publish</option>
-                <option value="published">Published and current</option>
+                <option value="needs">Needs publish (status or cookie changes)</option>
+                <option value="published">No publish needed</option>
               </select>
             </label>
             <label>
@@ -151,8 +152,8 @@ export function ScriptPublish() {
                   <th>Flags</th>
                   <th>Publish status</th>
                   <th>Last published</th>
-                  <th>Version</th>
-                  <th>Published by</th>
+                  <th>Added</th>
+                  <th>Removed</th>
                   <th>Last scan</th>
                   <th>Organization</th>
                 </tr>
@@ -170,13 +171,16 @@ export function ScriptPublish() {
                         </span>
                       </td>
                       <td data-label="Publish status">{row.publishStatus ?? "—"}</td>
-                      <td data-label="Last published">{formatWhen(row.publishDate)}</td>
-                      <td data-label="Version">{row.publishVersion ?? "—"}</td>
-                      <td data-label="Published by">{row.publishBy ?? "—"}</td>
+                      <td data-label="Last published">
+                        {formatWhen(row.publishDate)}
+                        {row.publishVersion ? <div className="reason" style={{ color: "var(--muted)" }}>{row.publishVersion}</div> : null}
+                      </td>
+                      <td data-label="Added">{row.addedCookieCount == null ? "—" : row.addedCookieCount}</td>
+                      <td data-label="Removed">{row.removedCookieCount == null ? "—" : row.removedCookieCount}</td>
                       <td data-label="Last scan">{formatWhen(row.lastScannedDate)}</td>
                       <td data-label="Organization">
                         {row.orgName || "—"}
-                        {needs && reason ? <div className="reason">{reason}</div> : null}
+                        {reason ? <div className="reason">{reason}</div> : null}
                       </td>
                     </tr>
                   );

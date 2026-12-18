@@ -167,7 +167,7 @@ describe("OneTrust client", () => {
     await assert.rejects(() => listWebsites(config, fetchImpl), /COOKIE scope/);
   });
 
-  it("loads script publish details for each website", async () => {
+  it("loads script publish details and cookie deltas for each website", async () => {
     clearTokenCache();
     const fetchImpl: typeof fetch = async (input, init) => {
       const url = String(input);
@@ -202,6 +202,19 @@ describe("OneTrust client", () => {
           { status: 200 },
         );
       }
+      if (url.includes("/scans/") && url.includes("/scandelta")) {
+        return new Response(JSON.stringify({ addedCookies: [{ name: "a" }, { name: "b" }], removedCookies: [{ name: "c" }] }), {
+          status: 200,
+        });
+      }
+      if (url.includes(`/domains/${DOMAIN}/scans`)) {
+        return new Response(
+          JSON.stringify({
+            content: [{ scanId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", crawlEndDt: "2026-12-10T09:00:00Z", status: "COMPLETED" }],
+          }),
+          { status: 200 },
+        );
+      }
       throw new Error(`Unexpected ${init?.method ?? "GET"} ${url}`);
     };
     const scripts = await listWebsiteScripts(config, fetchImpl);
@@ -209,5 +222,8 @@ describe("OneTrust client", () => {
     assert.equal(scripts[0]?.publishStatus, "PUBLISHED");
     assert.equal(scripts[0]?.publishVersion, "202612.1.0");
     assert.equal(scripts[0]?.lastScannedDate, "2026-12-10T09:00:00Z");
+    assert.equal(scripts[0]?.addedCookieCount, 2);
+    assert.equal(scripts[0]?.removedCookieCount, 1);
+    assert.equal(scripts[0]?.latestScanId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
   });
 });

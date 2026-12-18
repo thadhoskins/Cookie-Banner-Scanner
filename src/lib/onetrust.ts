@@ -1,5 +1,5 @@
 import { parseOneTrustHost } from "./hosts";
-import { needsScriptPublish, parsePublishStatus, type ScriptPublishRow } from "./scripts";
+import { needsScriptPublish, parseInstant, parsePublishStatus, type ScriptPublishRow } from "./scripts";
 import { buildSchedulePayload, type DomainRef, type ScheduleInput, type SchedulePayloadItem } from "./schedule";
 
 export type OneTrustConfig = {
@@ -233,6 +233,113 @@ export async function getScriptDetails(
   };
 }
 
+export async function getLatestCompletedScan(
+  config: OneTrustConfig,
+  domainId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ scanId: string; crawlEndDt: string | null } | null> {
+  const token = await accessToken(config, fetchImpl);
+  const url = new URL(`${origin(config.host)}/api/cmp/v1/webscans/domains/${encodeURIComponent(domainId)}/scans`);
+  url.searchParams.set("status", "COMPLETED");
+  url.searchParams.set("page", "0");
+  url.searchParams.set("size", "10");
+  const response = await request(
+    url.toString(),
+    { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } },
+    fetchImpl,
+  );
+  if (!response.ok) {
+    throw new OneTrustError(`Could not list scans. ${await errorMessage(response)}`, response.status);
+  }
+  const body = (await response.json()) as { content?: unknown };
+  const content = Array.isArray(body.content) ? body.content : [];
+  let best: { scanId: string; crawlEndDt: string | null; sortKey: number } | null = null;
+  for (const entry of content) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    if (typeof row.scanId !== "string" || row.scanId.length === 0) continue;
+    const crawlEndDt = optionalDate(row.crawlEndDt) ?? optionalDate(row.crawlStartDt);
+    const sortKey = parseInstant(crawlEndDt) ?? 0;
+    if (!best || sortKey > best.sortKey) {
+      best = { scanId: row.scanId, crawlEndDt, sortKey };
+    }
+  }
+  return best ? { scanId: best.scanId, crawlEndDt: best.crawlEndDt } : null;
+}
+
+export async function getScanDelta(
+  config: OneTrustConfig,
+  domainId: string,
+  scanId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ addedCookieCount: number; removedCookieCount: number }> {
+  const token = await accessToken(config, fetchImpl);
+  const url = `${origin(config.host)}/api/cmp/v1/webscans/domains/${encodeURIComponent(domainId)}/scans/${encodeURIComponent(scanId)}/scandelta`;
+  const response = await request(
+    url,
+    { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } },
+    fetchImpl,
+  );
+  if (!response.ok) {
+    throw new OneTrustError(`Could not load scan delta. ${await errorMessage(response)}`, response.status);
+  }
+  const body = (await response.json()) as { addedCookies?: unknown; removedCookies?: unknown };
+  const added = Array.isArray(body.addedCookies) ? body.addedCookies.length : 0;
+  const removed = Array.isArray(body.removedCookies) ? body.removedCookies.length : 0;
+  return { addedCookieCount: added, removedCookieCount: removed };
+}
+
+function emptyDeltaFields(): Pick<
+  ScriptPublishRow,
+  "latestScanId" | "addedCookieCount" | "removedCookieCount" | "deltaError"
+> {
+  return { latestScanId: null, addedCookieCount: null, removedCookieCount: null, deltaError: null };
+}
+
+async function loadCookieDeltaForPublish(
+  config: OneTrustConfig,
+  site: Website,
+  publishDate: string | null,
+  publishStatus: ReturnType<typeof parsePublishStatus>,
+  fetchImpl: typeof fetch,
+): Promise<Pick<ScriptPublishRow, "latestScanId" | "addedCookieCount" | "removedCookieCount" | "deltaError">> {
+  if (publishStatus !== "PUBLISHED") return emptyDeltaFields();
+  const publishedAt = parseInstant(publishDate);
+  const scannedAt = parseInstant(site.lastScannedDate);
+  if (publishedAt == null || scannedAt == null || scannedAt <= publishedAt) {
+    return { latestScanId: null, addedCookieCount: 0, removedCookieCount: 0, deltaError: null };
+  }
+  try {
+    const latest = await getLatestCompletedScan(config, site.domainId, fetchImpl);
+    if (!latest) {
+      return {
+        latestScanId: null,
+        addedCookieCount: null,
+        removedCookieCount: null,
+        deltaError: "No completed scan found to compare cookie changes.",
+      };
+    }
+    const latestAt = parseInstant(latest.crawlEndDt) ?? scannedAt;
+    if (latestAt <= publishedAt) {
+      return { latestScanId: latest.scanId, addedCookieCount: 0, removedCookieCount: 0, deltaError: null };
+    }
+    const delta = await getScanDelta(config, site.domainId, latest.scanId, fetchImpl);
+    return {
+      latestScanId: latest.scanId,
+      addedCookieCount: delta.addedCookieCount,
+      removedCookieCount: delta.removedCookieCount,
+      deltaError: null,
+    };
+  } catch (cause) {
+    return {
+      latestScanId: null,
+      addedCookieCount: null,
+      removedCookieCount: null,
+      deltaError: cause instanceof Error ? cause.message : "Could not load scan delta.",
+    };
+  }
+}
+
 export async function listWebsiteScripts(
   config: OneTrustConfig,
   fetchImpl: typeof fetch = fetch,
@@ -247,6 +354,7 @@ export async function listWebsiteScripts(
         const at = index + offset;
         try {
           const details = await getScriptDetails(config, site.domainId, fetchImpl, scriptType);
+          const delta = await loadCookieDeltaForPublish(config, site, details.publishDate, details.publishStatus, fetchImpl);
           rows[at] = {
             domainId: site.domainId,
             domainName: site.domainName,
@@ -256,6 +364,7 @@ export async function listWebsiteScripts(
             publishDate: details.publishDate,
             publishVersion: details.publishVersion,
             publishBy: details.publishBy,
+            ...delta,
             error: null,
           };
         } catch (cause) {
@@ -268,6 +377,7 @@ export async function listWebsiteScripts(
             publishDate: null,
             publishVersion: null,
             publishBy: null,
+            ...emptyDeltaFields(),
             error: cause instanceof Error ? cause.message : "Could not load script details.",
           };
         }
