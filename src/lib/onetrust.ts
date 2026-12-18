@@ -1,4 +1,5 @@
 import { parseOneTrustHost } from "./hosts";
+import { needsScriptPublish, parsePublishStatus, type ScriptPublishRow } from "./scripts";
 import { buildSchedulePayload, type DomainRef, type ScheduleInput, type SchedulePayloadItem } from "./schedule";
 
 export type OneTrustConfig = {
@@ -197,6 +198,88 @@ export async function listWebsites(config: OneTrustConfig, fetchImpl: typeof fet
 
 /** OneTrust rejects more than 5 domains per schedule request. */
 const SCHEDULE_BATCH = 5;
+
+/** Keep script-detail fetches modest to stay under rate limits. */
+const SCRIPT_CONCURRENCY = 5;
+
+export async function getScriptDetails(
+  config: OneTrustConfig,
+  domainId: string,
+  fetchImpl: typeof fetch = fetch,
+  scriptType: "production" | "test" = "production",
+): Promise<{
+  publishStatus: ReturnType<typeof parsePublishStatus>;
+  publishDate: string | null;
+  publishVersion: string | null;
+  publishBy: string | null;
+}> {
+  const token = await accessToken(config, fetchImpl);
+  const url = new URL(`${origin(config.host)}/api/cmp/v1/domains/${encodeURIComponent(domainId)}/script-details`);
+  url.searchParams.set("scriptType", scriptType);
+  const response = await request(
+    url.toString(),
+    { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } },
+    fetchImpl,
+  );
+  if (!response.ok) {
+    throw new OneTrustError(`Could not load script details. ${await errorMessage(response)}`, response.status);
+  }
+  const body = (await response.json()) as Record<string, unknown>;
+  return {
+    publishStatus: parsePublishStatus(body.publishStatus),
+    publishDate: optionalDate(body.publishDate),
+    publishVersion: textField(body.publishVersion) || null,
+    publishBy: textField(body.publishBy) || null,
+  };
+}
+
+export async function listWebsiteScripts(
+  config: OneTrustConfig,
+  fetchImpl: typeof fetch = fetch,
+  scriptType: "production" | "test" = "production",
+): Promise<ScriptPublishRow[]> {
+  const websites = await listWebsites(config, fetchImpl);
+  const rows: ScriptPublishRow[] = new Array(websites.length);
+  for (let index = 0; index < websites.length; index += SCRIPT_CONCURRENCY) {
+    const slice = websites.slice(index, index + SCRIPT_CONCURRENCY);
+    const settled = await Promise.all(
+      slice.map(async (site, offset) => {
+        const at = index + offset;
+        try {
+          const details = await getScriptDetails(config, site.domainId, fetchImpl, scriptType);
+          rows[at] = {
+            domainId: site.domainId,
+            domainName: site.domainName,
+            orgName: site.orgName,
+            lastScannedDate: site.lastScannedDate,
+            publishStatus: details.publishStatus,
+            publishDate: details.publishDate,
+            publishVersion: details.publishVersion,
+            publishBy: details.publishBy,
+            error: null,
+          };
+        } catch (cause) {
+          rows[at] = {
+            domainId: site.domainId,
+            domainName: site.domainName,
+            orgName: site.orgName,
+            lastScannedDate: site.lastScannedDate,
+            publishStatus: null,
+            publishDate: null,
+            publishVersion: null,
+            publishBy: null,
+            error: cause instanceof Error ? cause.message : "Could not load script details.",
+          };
+        }
+      }),
+    );
+    void settled;
+  }
+  return rows;
+}
+
+export { needsScriptPublish };
+export type { ScriptPublishRow };
 
 export async function scheduleWebsites(
   config: OneTrustConfig,

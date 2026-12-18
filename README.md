@@ -1,6 +1,9 @@
-# Cookie scan schedules
+# Cookie Consent tools
 
-Sets every website in OneTrust Cookie Consent to one scan per month. The Cookie Consent app has no bulk monthly schedule, so this app calls `POST /api/cmp/v1/webscans/domains/schedule` with `intervalType` `MONTH` and `timeInterval` `1`.
+Two tabs:
+
+1. **Scan schedules** — sets every website in OneTrust Cookie Consent to one scan per month. The Cookie Consent app has no bulk monthly schedule, so this app calls `POST /api/cmp/v1/webscans/domains/schedule` with `intervalType` `MONTH` and `timeInterval` `1`.
+2. **Script publish** — loads each website’s script publish status and date (`GET /api/cmp/v1/domains/{domainId}/script-details`). New cookies found by a scan do not appear in the banner until the script is published; sites scanned after their last publish are flagged.
 
 ## Secrets
 
