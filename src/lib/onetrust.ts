@@ -14,7 +14,14 @@ import {
   type PublishRequestItem,
   type PublishScriptType,
 } from "./publish";
-import { needsScriptPublish, parseInstant, parsePublishStatus, type ScriptPublishRow } from "./scripts";
+import {
+  emptyChannelDetails,
+  needsScriptPublish,
+  parseInstant,
+  parsePublishStatus,
+  type ScriptChannelDetails,
+  type ScriptPublishRow,
+} from "./scripts";
 import { buildSchedulePayload, type DomainRef, type ScheduleInput, type SchedulePayloadItem } from "./schedule";
 
 export type OneTrustConfig = {
@@ -564,10 +571,24 @@ async function loadCookieDeltaForPublish(
   }
 }
 
+function toChannelDetails(details: {
+  publishStatus: ReturnType<typeof parsePublishStatus>;
+  publishDate: string | null;
+  publishVersion: string | null;
+  publishBy: string | null;
+}): ScriptChannelDetails {
+  return {
+    publishStatus: details.publishStatus,
+    publishDate: details.publishDate,
+    publishVersion: details.publishVersion,
+    publishBy: details.publishBy,
+  };
+}
+
+/** Load test and production script details for every website (banner cookies need production). */
 export async function listWebsiteScripts(
   config: OneTrustConfig,
   fetchImpl: typeof fetch = fetch,
-  scriptType: "production" | "test" = "production",
 ): Promise<ScriptPublishRow[]> {
   const websites = await listWebsites(config, fetchImpl);
   const rows: ScriptPublishRow[] = new Array(websites.length);
@@ -577,17 +598,26 @@ export async function listWebsiteScripts(
       slice.map(async (site, offset) => {
         const at = index + offset;
         try {
-          const details = await getScriptDetails(config, site.domainId, fetchImpl, scriptType);
-          const delta = await loadCookieDeltaForPublish(config, site, details.publishDate, details.publishStatus, fetchImpl);
+          const [testDetails, productionDetails] = await Promise.all([
+            getScriptDetails(config, site.domainId, fetchImpl, "test"),
+            getScriptDetails(config, site.domainId, fetchImpl, "production"),
+          ]);
+          const test = toChannelDetails(testDetails);
+          const production = toChannelDetails(productionDetails);
+          const delta = await loadCookieDeltaForPublish(
+            config,
+            site,
+            production.publishDate,
+            production.publishStatus,
+            fetchImpl,
+          );
           rows[at] = {
             domainId: site.domainId,
             domainName: site.domainName,
             orgName: site.orgName,
             lastScannedDate: site.lastScannedDate,
-            publishStatus: details.publishStatus,
-            publishDate: details.publishDate,
-            publishVersion: details.publishVersion,
-            publishBy: details.publishBy,
+            test,
+            production,
             ...delta,
             error: null,
           };
@@ -597,10 +627,8 @@ export async function listWebsiteScripts(
             domainName: site.domainName,
             orgName: site.orgName,
             lastScannedDate: site.lastScannedDate,
-            publishStatus: null,
-            publishDate: null,
-            publishVersion: null,
-            publishBy: null,
+            test: emptyChannelDetails(),
+            production: emptyChannelDetails(),
             ...emptyDeltaFields(),
             error: cause instanceof Error ? cause.message : "Could not load script details.",
           };

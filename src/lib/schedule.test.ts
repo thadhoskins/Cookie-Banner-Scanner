@@ -199,9 +199,21 @@ describe("OneTrust client", () => {
         );
       }
       if (url.includes("/script-details")) {
+        const scriptType = new URL(url).searchParams.get("scriptType");
+        if (scriptType === "test") {
+          return new Response(
+            JSON.stringify({
+              publishStatus: "PUBLISHED",
+              publishDate: "2026-12-01T08:00:00",
+              publishVersion: "202612.1.0",
+              publishBy: "Test User",
+            }),
+            { status: 200 },
+          );
+        }
         return new Response(
           JSON.stringify({
-            publishStatus: "PUBLISHED",
+            publishStatus: "PUBLISHING",
             publishDate: "2026-12-01T09:00:00",
             publishVersion: "202612.1.0",
             publishBy: "Test User",
@@ -227,12 +239,13 @@ describe("OneTrust client", () => {
     };
     const scripts = await listWebsiteScripts(config, fetchImpl);
     assert.equal(scripts.length, 1);
-    assert.equal(scripts[0]?.publishStatus, "PUBLISHED");
-    assert.equal(scripts[0]?.publishVersion, "202612.1.0");
+    assert.equal(scripts[0]?.test.publishStatus, "PUBLISHED");
+    assert.equal(scripts[0]?.production.publishStatus, "PUBLISHING");
+    assert.equal(scripts[0]?.production.publishVersion, "202612.1.0");
     assert.equal(scripts[0]?.lastScannedDate, "2026-12-10T09:00:00Z");
-    assert.equal(scripts[0]?.addedCookieCount, 2);
-    assert.equal(scripts[0]?.removedCookieCount, 1);
-    assert.equal(scripts[0]?.latestScanId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    // Production is still publishing, so cookie delta is not loaded yet.
+    assert.equal(scripts[0]?.addedCookieCount, null);
+    assert.equal(scripts[0]?.removedCookieCount, null);
   });
 
   it("aggregates cookie deltas across every completed scan after publish", async () => {
