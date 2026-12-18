@@ -41,7 +41,7 @@ export const REACH_TAGS: Record<ReachTag, { label: string; group: ReachGroup; he
   "redirects-away": { label: "Redirects to another site", group: "other", help: "The start page sends visitors to a different host, so this site itself can't be scanned." },
   "scan-error": { label: "Scanner error", group: "other", help: "The scanner failed on this site; scanning again may work." },
   "some-locations": { label: "Some locations only", group: "other", help: "Unreachable from some scan locations but reachable from others (possible geo-blocking)." },
-  "quick-check": { label: "Quick check", group: "other", help: "Found by the quick reachability check (one plain request before a pass, or the Check reachability button), so no browser scan ran." },
+  "quick-check": { label: "Reachability check", group: "other", help: "Found by the reachability check (before a compliance scan, or on its own), so no compliance scan ran." },
   "marked-dead": { label: "Marked dead", group: "dead", help: "Marked dead after repeated failures, or by hand. Passes skip it; Recheck brings it back if it works again." },
   "inventory-check": { label: "Inventory check", group: "other", help: "Found by the domain-inventory liveness check (`npm run inventory -- --probe`), not by a scan." },
 };

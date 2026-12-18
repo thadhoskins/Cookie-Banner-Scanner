@@ -13,6 +13,30 @@ npm version minor --no-git-tag-version
 
 (`patch` or `major` instead of `minor` as fits.) Commit both files with the change.
 
+## 0.5.0 — 2026-12-18
+
+- **One reachability check** replaces the quick check, "Check reachability" and "Recheck".
+  For each site: one plain request, then a browser load of the start page. Results: Live,
+  Redirected, Blocked (bot wall or sign-in: reachable), Down, or Checker error.
+- **On its own, for any list:** the Unreachable tab's *Reachability check* panel checks the
+  offline sites, the dead sites, all sites, or a pasted list of addresses (ones not in the site
+  list are checked but not recorded). A site's page has *Check reachability*. The results table
+  shows the result, detail, status now and what changed; click a count to filter.
+- **Before a compliance scan:** a *Check reachability first* box on every scan form (Scan now,
+  Start pass, the cloud Start scan), ticked by default. Untick it to save time when you know
+  the sites are online. `REACHABILITY_CHECK` sets the default (`QUICK_CHECK` still works).
+- Before a scan, the check now also skips sites the browser finds down (404, parked, "no site
+  here", timeouts), not only those with no DNS or a refused connection.
+- Health: Down counts a failure; Live, Redirected and Blocked bring an offline or dead site
+  back (not one marked dead by hand). Results from a plain request alone move nothing.
+- Cloud: the hub's check is the plain request; offline sites it can't settle are confirmed by
+  a scan from the home scanner.
+- CLI: `npm run check -- --offline | --dead | --online | --all | --site a,b | --sites file`,
+  with `--no-browser` and `--no-record`.
+- API: `POST /api/reachability/check` takes `{ filter, siteIds, list }` (the old `scope` still
+  works); `POST /api/sites/:id/check` (and the old `/recheck`); `POST /api/runs` takes
+  `reachabilityCheck` (the old `quickCheck` still works).
+
 ## 0.4.0 — 2026-12-18
 
 - **Location check:** each geolocation service is tried 3 times; errors name the HTTP status,

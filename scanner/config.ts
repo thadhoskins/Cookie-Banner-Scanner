@@ -122,8 +122,8 @@ export const SETTINGS = {
   darkPatterns: bool(process.env.DARK_PATTERN_CHECKS, true),
   /** Fetch privacy, cookie-policy, Do Not Sell and banner links to check they work. */
   linkChecks: bool(process.env.LINK_CHECKS, true),
-  /** Plain HTTP request to every site before a pass; sites whose name doesn't resolve or that refuse connections are skipped. */
-  quickCheck: bool(process.env.QUICK_CHECK, true),
+  /** Run the reachability check (reachcheck.ts) before a compliance scan, and skip the sites it finds down. The scan form can turn it off. QUICK_CHECK is the old name. */
+  reachabilityCheck: bool(process.env.REACHABILITY_CHECK ?? process.env.QUICK_CHECK, true),
   quickCheckTimeoutMs: Number(process.env.QUICK_CHECK_TIMEOUT_MS || 12000),
   quickCheckConcurrency: Math.max(1, Number(process.env.QUICK_CHECK_CONCURRENCY || 16)),
   /** A site is marked dead after this many failed scans or checks in a row... */

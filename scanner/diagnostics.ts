@@ -27,7 +27,7 @@ export function environmentSnapshot() {
     mode: process.env.SCANNER_MODE === "cloud" ? "cloud" : "local",
     settings: {
       concurrency: SETTINGS.concurrency, maxPages: SETTINGS.maxPages, settleMs: SETTINGS.settleMs, navTimeoutMs: SETTINGS.navTimeoutMs,
-      quickCheck: SETTINGS.quickCheck, darkPatterns: SETTINGS.darkPatterns, linkChecks: SETTINGS.linkChecks, headful: SETTINGS.headful,
+      reachabilityCheck: SETTINGS.reachabilityCheck, darkPatterns: SETTINGS.darkPatterns, linkChecks: SETTINGS.linkChecks, headful: SETTINGS.headful,
       browserChannel: SETTINGS.browserChannel, markerHeader: SETTINGS.markerHeader,
       locationServices: SETTINGS.egressServices.map((s) => s.name), ipEcho: SETTINGS.ipEchoUrl ? hostOf(SETTINGS.ipEchoUrl) : "off",
       locationRecheckEvery: SETTINGS.egressRecheckEvery, locationAttempts: SETTINGS.egressAttempts, locationReuseMinutes: SETTINGS.egressReuseMinutes,

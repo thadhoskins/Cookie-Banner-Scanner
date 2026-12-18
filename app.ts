@@ -11,7 +11,7 @@ import { checkEgress, publicIp, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
 import { deadSiteIds, getHealth, healthRules, isOffline, loadHealth, setManual } from "./scanner/health";
 import { startPass, type PassHandle } from "./scanner/pass";
-import { checkSites, recheckSite, type CheckRow, type CheckScope } from "./scanner/quickcheck";
+import { checkReachability, selectSites, selectionCounts, type CheckFilter, type CheckSelection, type ReachCheck } from "./scanner/reachcheck";
 import { closeBrowser } from "./scanner/browser";
 import { importSites } from "./scanner/importer";
 import { issueRows, issueSummary, paginate, queryCookies, querySiteList, querySites, queryUnreachable, wantsPage, type Query } from "./scanner/lists";
@@ -23,7 +23,7 @@ import { APP_VERSION, buildId } from "./scanner/version";
 import { errorInfo, logger, readLogs, type Level } from "./scanner/log";
 import type { EgressInfo, SiteScan } from "./scanner/types";
 import type { Auth } from "./scanner/cloud/auth";
-import { cancelCheck, cloudMode, homePass, hubDeps, loadCheck, recheckScan, scannerList, startCheck, startScans } from "./scanner/cloud/hub";
+import { cancelCheck, checkCounts, cloudMode, homePass, hubDeps, loadCheck, scannerList, startCheck, startScans, type CheckJob, type CheckRow } from "./scanner/cloud/hub";
 import { cancelRun, resumeRun } from "./scanner/cloud/dispatcher";
 
 export const app = express();
@@ -60,7 +60,7 @@ app.get("/api/meta", async (req, res) => {
   res.json({
     version: { app: APP_VERSION, build: buildId() ?? null },
     jurisdictions: JURISDICTIONS, passes: PASSES, checks: CHECKS, cookieChecks: [...COOKIE_CHECKS], ruleSetVersion: RULE_SET_VERSION, kb: KB_STATS,
-    settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel, quickCheck: SETTINGS.quickCheck, dead: healthRules() },
+    settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel, reachabilityCheck: SETTINGS.reachabilityCheck, dead: healthRules() },
     activeRun: cloud ? listRuns().find((r) => r.state === "running")?.id ?? null : active && active.run.state === "running" ? active.run.id : null,
     deadSites: deadSiteIds().size,
     siteCount: loadSites().length,
@@ -277,45 +277,75 @@ app.post("/api/sites/:id/health", (req, res) => {
 const passRunning = () => !!active && active.run.state === "running";
 const idleBrowser = () => { if (!passRunning()) closeBrowser().catch(() => undefined); };
 
-// One site: quick check, then a browser load. Takes up to about a minute.
-app.post("/api/sites/:id/recheck", async (req, res) => {
+// ---------------------------------------------------------------- reachability check
+// One check, on its own or before a scan: is the site live, redirected, blocked, or down?
+// Takes a selection: site ids, a preset (all, online, offline, dead) and/or a pasted list.
+
+const FILTERS: CheckFilter[] = ["all", "online", "offline", "dead"];
+function parseSelection(body: any): CheckSelection {
+  const sel: CheckSelection = {};
+  if (Array.isArray(body?.siteIds)) sel.siteIds = body.siteIds.filter((x: unknown) => typeof x === "string").slice(0, 5000);
+  if (FILTERS.includes(body?.filter)) sel.filter = body.filter;
+  // Old buttons: scope "active" (every site not dead) and "dead".
+  else if (body?.scope === "dead") sel.filter = "dead";
+  else if (body?.scope === "active") sel.filter = "all";
+  const list = Array.isArray(body?.list) ? body.list : typeof body?.list === "string" ? body.list.split(/[\s,;]+/) : [];
+  const clean = list.filter((x: unknown) => typeof x === "string" && x.trim()).map((x: string) => x.trim()).slice(0, 5000);
+  if (clean.length) sel.list = clean;
+  return sel;
+}
+const trimCheck = ({ browser: _b, ...r }: ReachCheck): CheckRow => r;
+
+// One site, answered right away (locally; takes up to about a minute). In the cloud it starts a hub check.
+const checkOne = async (req: express.Request, res: express.Response) => {
   const site = loadSites().find((s) => s.id === req.params.id);
   if (!site) return res.status(404).json({ error: "Site not found" });
   if (cloudMode()) {
     try {
-      const [run] = await recheckScan([site]);
-      return res.json({ queued: true, runId: run.id, restored: false, detail: `Recheck queued as a scan from the ${run.passId} scanner (run ${run.id}). The result shows here in a few minutes.` });
-    } catch (e: any) { return res.status(e.status || 500).json({ error: e.message }); }
+      const job = await startCheck({ siteIds: [site.id] });
+      return res.json({ queued: true, job, detail: "Check started. The result shows here in a minute; an offline site that answers is confirmed by a scan from the home scanner." });
+    } catch (e: any) { return res.status(e.status || 500).json({ error: e.message, job: e.job }); }
   }
-  try { res.json(await recheckSite(site)); }
-  catch (e: any) { res.status(500).json({ error: String(e?.message || e) }); }
+  try {
+    const [c] = await checkReachability([site]);
+    res.json({ check: c, health: getHealth(site.id) });
+  } catch (e: any) { res.status(500).json({ error: String(e?.message || e) }); }
   finally { if (!check || check.state !== "running") idleBrowser(); }
-});
+};
+app.post("/api/sites/:id/check", checkOne);
+app.post("/api/sites/:id/recheck", checkOne); // the old name
 
-// Background check: scope "active" = quick check of every active site; "dead" = recheck every dead site.
-interface CheckJob { id: string; scope: CheckScope; state: "running" | "done" | "failed" | "cancelled"; startedAt: string; finishedAt?: string; total: number; rows: CheckRow[]; error?: string }
+// A check of many sites, in the background.
 let check: CheckJob | null = null;
 let checkCancelled = false;
-app.get("/api/reachability/check", (_req, res) => res.json({ job: cloudMode() ? loadCheck() : check }));
+const counts = () => cloudMode() ? checkCounts() : selectionCounts(loadSites(), loadHealth());
+app.get("/api/reachability/check", (_req, res) => res.json({ job: cloudMode() ? loadCheck() : check, counts: counts() }));
 app.post("/api/reachability/check", async (req, res, next) => {
   if (!cloudMode()) return next();
-  try { res.json({ job: await startCheck(req.body?.scope === "dead" ? "dead" : "active") }); }
+  try { res.json({ job: await startCheck(parseSelection(req.body)) }); }
   catch (e: any) { res.status(e.status || 500).json({ error: e.message, job: e.job }); }
 });
 app.post("/api/reachability/check", (req, res) => {
   if (check?.state === "running") return res.status(409).json({ error: "A check is already running", job: check });
-  const scope: CheckScope = req.body?.scope === "dead" ? "dead" : "active";
-  const dead = deadSiteIds();
-  const sites = loadSites().filter((s) => s.trimbleOwned && (scope === "dead" ? dead.has(s.id) : !dead.has(s.id)));
-  if (!sites.length) return res.status(400).json({ error: scope === "dead" ? "No sites are marked dead." : "No sites to check. Import a site list first." });
-  const job: CheckJob = { id: new Date().toISOString(), scope, state: "running", startedAt: new Date().toISOString(), total: sites.length, rows: [] };
+  const { sites, label, unknown } = selectSites(parseSelection(req.body), loadSites(), loadHealth());
+  if (!sites.length) return res.status(400).json({ error: unknown.length ? `Not in the site list and not an address: ${unknown.join(", ")}` : "No sites match. Import a site list first, or choose other sites." });
+  const job: CheckJob = {
+    id: new Date().toISOString(), label, state: "running", startedAt: new Date().toISOString(), total: sites.length,
+    siteIds: sites.filter((s) => s.inList !== false).map((s) => s.id), adhoc: sites.filter((s) => s.inList === false).map((s) => s.url), rows: [], unknown,
+  };
   check = job;
   checkCancelled = false;
-  console.log(`${scope === "dead" ? "Rechecking" : "Quick check of"} ${sites.length} site(s)...`);
-  checkSites(sites, scope, { cancelled: () => checkCancelled, onRow: (r) => { job.rows.push(r); if (r.change) console.log(`  ${r.url}: ${r.change}`); } })
+  logger.info("reach.start", `Reachability check of ${label}: ${sites.length} site(s)`, { data: { label, total: sites.length, unknown } });
+  checkReachability(sites, { cancelled: () => checkCancelled, onResult: (c) => job.rows.push(trimCheck(c)) })
     .then(() => { job.state = checkCancelled ? "cancelled" : "done"; })
-    .catch((e) => { job.state = "failed"; job.error = String(e?.message || e); })
-    .finally(() => { job.finishedAt = new Date().toISOString(); console.log(`Check ${job.state}: ${job.rows.length}/${job.total}`); if (scope === "dead") idleBrowser(); });
+    .catch((e) => { job.state = "failed"; job.error = String(e?.message || e); logger.error("reach.failed", `Reachability check failed: ${job.error}`, { err: errorInfo(e) }); })
+    .finally(() => {
+      job.finishedAt = new Date().toISOString();
+      const by: Record<string, number> = {};
+      for (const r of job.rows) by[r.verdict] = (by[r.verdict] ?? 0) + 1;
+      logger.info("reach.done", `Reachability check ${job.state}: ${job.rows.length}/${job.total} (${Object.entries(by).map(([k, v]) => `${v} ${k}`).join(", ") || "none"})`, { data: { state: job.state, by } });
+      idleBrowser();
+    });
   res.json({ job });
 });
 app.post("/api/reachability/check/cancel", (_req, res) => { if (cloudMode()) cancelCheck(); else checkCancelled = true; res.json({ ok: true }); });
@@ -364,7 +394,9 @@ app.post("/api/runs", async (req, res, next) => {
 });
 app.post("/api/runs", (req, res) => {
   try {
-    const { passId, siteIds, maxPages, freshCrawl, quickCheck, scope } = req.body || {};
+    const { passId, siteIds, maxPages, freshCrawl, scope } = req.body || {};
+    // "quickCheck" is the old name of the option.
+    const reach = req.body?.reachabilityCheck ?? req.body?.quickCheck;
     let sites = loadSites();
     const chosen = Array.isArray(siteIds) && siteIds.length > 0;
     if (chosen) sites = sites.filter((s) => siteIds.includes(s.id));
@@ -377,7 +409,7 @@ app.post("/api/runs", (req, res) => {
     if (!sites.length) return res.status(400).json({ error: "No sites to scan. Import a site list first." });
     // Sites picked one by one are scanned even if marked dead; a whole-list pass skips dead sites.
     res.json(begin({ passId, sites, maxPages: maxPages ? Number(maxPages) : undefined, freshCrawl: !!freshCrawl, includeDead: chosen,
-      quickCheck: typeof quickCheck === "boolean" ? quickCheck : undefined }));
+      reachabilityCheck: typeof reach === "boolean" ? reach : undefined }));
   } catch (e: any) { res.status(e.status || 400).json({ error: e.message }); }
 });
 

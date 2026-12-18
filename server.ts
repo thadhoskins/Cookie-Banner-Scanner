@@ -8,11 +8,20 @@ import { loadLatest } from "./scanner/store";
 import { RULE_SET_VERSION } from "./scanner/config";
 import { app } from "./app";
 import { errorInfo, logger } from "./scanner/log";
+import { closeBrowser } from "./scanner/browser";
 
 // 4300 by default (3000 is often taken). If the port is busy, the next free one is used.
 // Anything that escapes a handler is logged before Node reports it.
 process.on("unhandledRejection", (e) => logger.error("process.unhandled", `Unhandled promise rejection: ${(e as any)?.message ?? e}`, { err: errorInfo(e) }));
 process.on("uncaughtException", (e) => { logger.error("process.crash", `Uncaught exception: ${e.message}`, { err: errorInfo(e) }); console.error(e); process.exit(1); });
+// Stop cleanly on Ctrl-C or a kill. Playwright's own handler closes an open browser but leaves
+// the process running, so close it here (for at most 5 s) and then exit.
+const stop = (signal: NodeJS.Signals) => {
+  logger.info("server.stop", `Stopping (${signal})`);
+  Promise.race([closeBrowser().catch(() => undefined), new Promise((r) => setTimeout(r, 5000))]).finally(() => process.exit(signal === "SIGINT" ? 130 : 143));
+};
+process.once("SIGTERM", stop);
+process.once("SIGINT", stop);
 
 const PORT = Number(process.env.PORT || 4300);
 const PORT_TRIES = 20;

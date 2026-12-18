@@ -868,21 +868,29 @@ again.
   N times), and one bad site never stalls a sweep.
 - **Cost:** see §5.7.
 
-### 5.6a Quick check and dead sites
+### 5.6a Reachability check and dead sites
 
 **Why.** The first browser load already works as a liveness check: a dead site costs one
 page load, not the ~40 of a live one. What remains is the wait. A site that times out can
-hold a browser slot for up to `NAV_TIMEOUT_MS` (45 s), in every pass. The quick check removes
-the clear cases cheaply, and the dead state stops a retired site from costing anything at all.
+hold a browser slot for up to `NAV_TIMEOUT_MS` (45 s), in every pass. The reachability check
+settles the question once per site, cheaply, and the dead state stops a retired site from
+costing anything at all.
 
-**Quick check (before each pass).** One plain GET per site, 16 at a time, with redirects
-followed by hand. A site is skipped only when its name doesn't resolve, or it refuses
-connections over both HTTPS and HTTP, because then a browser load would fail the same way.
-Anything else goes to the browser, which decides. That includes a reset, a timeout, a
-404, or a bot wall that turns away plain requests. A skipped site gets a minimal stored
-result (`quickCheck` set, no scenarios), so the dashboards and the Unreachable tab treat it
-like any other not-live result. The check uses the browser's host-resolver rules, so tests
-and the browser see the same hosts.
+**The check (`scanner/reachcheck.ts`).** One plain GET per site (16 at a time, redirects
+followed by hand), then one browser load of the start page (`SCAN_CONCURRENCY` at a time).
+No DNS, or refused over both HTTPS and HTTP, is *down* without a browser load, because the
+browser would fail the same way. Otherwise the browser decides: **live** (a real page),
+**redirected** (another site, which loads), **blocked** (a bot wall or sign-in page: the site
+answered), or **down** (404/410, parked, "no site here", timeout, TLS, 5xx). A failure of
+the checker itself is a **checker error**. The probe uses the browser's host-resolver rules,
+so tests and the browser see the same hosts.
+
+**Where it runs.** On its own, for any selection: one site, chosen ids, a preset (all,
+online, offline, dead) or a pasted list. Pasted entries that aren't in the site list are
+checked but never recorded. And optionally before a compliance scan (the *Check reachability
+first* box, `REACHABILITY_CHECK`): sites found down get a minimal stored result
+(`quickCheck` set, no scenarios), so the dashboards and the Unreachable tab treat it like
+any other not-live result.
 
 **Health record (per site, `data/sites/health.json`; a `SiteHealth` item in DynamoDB later).**
 Every stored scan, and every standalone check, adds an event:
@@ -891,7 +899,7 @@ Every stored scan, and every standalone check, adds an event:
 |---|---|
 | fail | dead or offline: no DNS, refused or failed connection, timeout, TLS, 404/410, parked, no site on the host, broken redirect, 5xx |
 | ok | the site answered: a normal page, bot protection, sign-in, or a redirect to a working site |
-| neutral | scanner error; a quick check that got an answer, or none for another reason (the browser scan decides) |
+| neutral | scanner or checker error; a result from a plain request alone (no browser load) other than no DNS or refused |
 
 A success resets the count. Because every location's scan adds events, a site that works
 from one location breaks the run, so geo-blocking alone never marks a site dead.
@@ -903,15 +911,14 @@ outage would otherwise mark a site dead. Dead sites are not deleted. Passes skip
 (unless picked one by one), and the Sites list hides them by default. A person can mark a
 site dead by hand, with a note.
 
-**Coming back.** A recheck (one site, or every dead site) runs the quick check and then,
-if the site answered, one real browser load. A parked page, a hosting "no site here" page,
-a 404 or a 5xx keeps the site dead. A working page, a bot wall or a sign-in page restores it,
-and the next pass scans it. A site marked dead by hand comes back only by hand
-(*Bring back*), so a "check all" can't undo a retirement.
+**Coming back.** A reachability check (one site, the offline or dead list, or a pasted list)
+that finds the site live, redirected or blocked restores it, and the next pass scans it. A
+parked page, a hosting "no site here" page, a 404 or a 5xx keeps it down. A site marked dead
+by hand comes back only by hand (*Bring back*), so a "check all" can't undo a retirement.
 
-**Cloud (§3).** The dispatcher drops dead sites from the sweep. A small weekly job, a Lambda
-using the same quick check, rechecks the dead ones, and restores them only after a regional
-scanner's browser load confirms them.
+**Cloud (§3).** The dispatcher drops dead sites from the sweep. The hub has no browser, so
+its check is the plain request alone: no DNS and refused count; anything else about an
+offline site is settled by a scan from the home scanner, whose browser load confirms it.
 
 ### 5.7 Cost per site scan, and what it means for frequency
 

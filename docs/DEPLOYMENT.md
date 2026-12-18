@@ -206,7 +206,7 @@ Then edit `dev.json`:
 | `domain` | no | `null`, or `{ "name": "monitor.example.com", "certificateArn": "arn:aws:acm:us-east-1:…" }`. Without it, the dashboard is served at its CloudFront address. See §8. |
 | `oidc` | yes | Sign-in settings; see the next table. |
 | `scanners` | yes | One entry per location; see "Each scanner" below. The scanner stacks are built from this list, and the hub approves these scanners automatically when they register (§7.6). |
-| `homePass` | no | The location used for "Scan this site", rechecks of dead sites and other one-site scans. Default `us`. It needs a scanner. |
+| `homePass` | no | The location used for "Scan this site", scans that confirm a reachability check of offline sites, and other one-site scans. Default `us`. It needs a scanner. |
 | `schedule` | no | The full sweep: an [EventBridge Scheduler expression](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) and an IANA time zone. `null` for no schedule. The default runs Mondays at 03:17 Central time, within a 30-minute flexible window. |
 | `nat` | no | `instance` (default): a t4g.nano NAT instance, about $7 a month including its public IP, but a single instance that you look after. `gateway`: a managed NAT gateway, about $36 a month plus data, with nothing to maintain. |
 | `alertEmail` | no | Gets alarm and budget emails. AWS sends one confirmation email per topic (hub and each scanner), and each must be confirmed. |
@@ -656,8 +656,7 @@ Work through these checks after the first deploy, and after any change to the in
 | Scans page → scan form | admin | Chosen locations; all active sites, or only sites never scanned there; the page limit; and whether to rediscover pages. |
 | Site list → **Scan the new sites** | admin | Sites added by the last import, from every location. |
 | A site's page → **Scan this site** | admin | One site, from the `homePass` location, through the priority queue. |
-| Unreachable → **Recheck dead sites** | admin | Dead sites, as one scan from the `homePass` location. A site that answers is live again. |
-| Unreachable → **Check reachability** | admin | A quick HTTP check of every active site from the hub (no browser), in the background. |
+| Unreachable → **Reachability check** (offline, dead, all, or a pasted list) and a site's page → **Check reachability** | admin | The reachability check, in the background on the tasks Lambda: one plain HTTP request per site from the hub (no browser there). No DNS or a refused connection counts a failure. Other results from a plain request alone are *unconfirmed* and move nothing, except that an **offline** site they don't settle is confirmed by a scan from the `homePass` location, which loads it in a browser and brings it back if it works. |
 | `npm run cloud -- sweep --env dev [--pass eu] [--new] [--pages 10]` | operator | The same as the schedule, from the command line. |
 
 ### 11.2 What happens
@@ -1064,10 +1063,10 @@ You can add or override these through `hubEnvironment`:
 | `JOB_TTL_HOURS` | 72 | Jobs expire this long after they are sent. |
 | `DARK_PATTERN_CHECKS` | `true` | Banner design checks. Sent with each job, so set it here, not on the scanners. |
 | `LINK_CHECKS` | `true` | Privacy and cookie policy link checks. Sent with each job. |
-| `QUICK_CHECK` | `true` | A fast HTTP check before starting a browser, so dead sites are skipped cheaply. Sent with each job. |
+| `REACHABILITY_CHECK` | `true` | The default of the scan forms' *Check reachability first* box: each scanner checks the site (plain request, then a browser load) before scanning it, and stores sites that are down as not live without scanning. The form's choice is sent with each job (as `options.quickCheck`, its protocol name). `QUICK_CHECK` is the old name. |
 | `SESSION_HOURS` | 8 | Sign-in session length. |
-| `QUICK_CHECK_TIMEOUT_MS` | 12000 | Reachability check: timeout per site. |
-| `QUICK_CHECK_CONCURRENCY` | 16 | Reachability check: sites at once. |
+| `QUICK_CHECK_TIMEOUT_MS` | 12000 | Reachability check: timeout of the plain request. |
+| `QUICK_CHECK_CONCURRENCY` | 16 | Reachability check: sites at once (browser loads use `SCAN_CONCURRENCY`). |
 | `INVENTORY_ALWAYS_INCLUDE` | `trimble.com,www.trimble.com` | Hosts always kept by inventory filters. |
 
 ### 19.2 Scanner settings (task environment)

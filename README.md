@@ -334,15 +334,50 @@ a failure and doesn't change the status. The Issues tab lists every site it appl
 Scans stored before this change are re-scored when the server starts (rules `2026-12-r4`),
 so redirect-only sites change from Non-compliant to Redirected without rescanning.
 
-### Quick check and dead sites
+### Reachability check and dead sites
 
-**Quick check.** Before a pass scans anything, it sends one plain request to every site
-(16 at a time, about a minute for 500 sites). A site whose name doesn't resolve, or that
-refuses connections over both HTTPS and HTTP, is skipped: its result says *Not live: Quick
-check: …* and it carries the *Quick check* tag here. Every other site still gets the full
-browser scan, which decides, so a site behind bot protection or one that only works in a
-browser is never skipped. Untick *Quick check first* in the Scan now dialog, or set
-`QUICK_CHECK=false`, to turn it off.
+**Reachability check.** One check answers "is this site reachable?" for any list of sites.
+For each site it sends one plain request and then loads the start page once in the browser.
+The result is one of these:
+
+| Result | Meaning |
+|---|---|
+| **Live** | The start page loads a real page. |
+| **Redirected** | The start page sends visitors to another site, which loads. |
+| **Blocked** | The site answered, but bot protection or a sign-in page kept the checker out. It is reachable. |
+| **Down** | No working page: the name doesn't resolve, the connection fails or times out, or the page is a 404/410, parked, a hosting "no site here" page, a certificate or server error. |
+| **Checker error** | The checker itself failed (for example the browser closed). It says nothing about the site. |
+
+A site whose name doesn't resolve, or that refuses connections over HTTPS and HTTP, is Down
+without a browser load. Bot walls and sign-in pages count as reachable.
+
+**Running it on its own.** Use the **Reachability check** panel at the top of the
+**Unreachable** tab:
+- **Check offline sites (N):** every offline site, dead ones included. Use it to see whether
+  anything has come back.
+- **Check dead sites (N):** only the sites marked dead.
+- **Check all sites (N):** every company-owned site in the list.
+- **Check a list:** paste addresses or host names, one per line, then click *Check listed*.
+  Entries that match the site list are recorded like any other check. Entries that don't
+  match are checked but not recorded.
+- **One site:** click *Check reachability* on the site's page.
+
+The results table shows each site's result, the detail, its status now (online, offline,
+dead) and what changed. Click a result count to see only those sites. *Stop* ends a check
+early. Click the panel's header to collapse it; collapsed, it shows the last check in one
+line, or the progress of one that is running.
+
+**Before a compliance scan.** Every scan form has a **Check reachability first** box, ticked
+by default: *Scan now*, *Start pass* on the Scans tab, and *Start scan* in the cloud. Sites
+the check finds Down are stored as *Not live: Reachability check: …* and are not scanned;
+they carry the *Reachability check* tag here. Every other site gets the full scan. Untick the
+box to save time when you know the sites are online; the browser scan then finds any that
+are down itself. `REACHABILITY_CHECK=false` makes unticked the default.
+
+**What a check counts.** Down counts a failure in site health. Live, Redirected and Blocked
+count as answering, which resets the failure count and brings an offline or dead site back.
+A checker error counts nothing. (In the cloud, the hub sends only the plain request: see the
+deployment guide.)
 
 **Failing and dead.** Each site keeps a record of its scans and checks:
 - A scan or check that finds the site dead or offline is a **failure**: name doesn't resolve,
@@ -367,34 +402,36 @@ A dead site stays in the list with all its history, but passes skip it. You can 
 example, a site that was retired), with an optional note.
 
 **Bringing a site back.**
-- **One site:** *Recheck now* on its page. It sends a plain request and, if the site
-  answers, loads it once in the browser, so a parked page or a hosting "no site here" page
-  doesn't count as back. A site that works again is restored, and the next pass scans it.
-- **All dead sites:** *Recheck dead sites* at the top of this tab.
+- **A reachability check** that finds the site Live, Redirected or Blocked brings it back,
+  and the next pass scans it. Check one site from its page, or every offline or dead site
+  from the Unreachable tab. A parked page or a hosting "no site here" page is still Down.
 - **By hand:** *Bring back* on the site page. A site someone marked dead by hand only comes
-  back this way. A recheck that finds it working says so, but leaves it dead.
-
-*Check reachability*, at the top of this tab, runs the quick check on every active site
-without scanning. Sites that don't resolve or that refuse connections count a failure. Click the
-section's header to collapse it. Collapsed, it shows the last check's result in one line,
-or its progress while one runs. The page remembers whether it was open.
+  back this way. A check that finds it working says so, but leaves it dead.
 
 From the command line:
 
 ```bash
-npm run check
+npm run check -- --offline
 ```
 
 ```bash
-npm run check -- --dead
+npm run check -- --site www.example.com,s-12
+```
+
+```bash
+npm run check -- --sites my-list.txt
 ```
 
 ```bash
 npm run check -- --list
 ```
 
-`--site <id or host>` checks one site (a recheck if it's dead). `--mark-dead <id or host>
---note "retired"` and `--restore <id or host>` do what the buttons do.
+With no options, `npm run check` checks every company-owned site. Choose sites with
+`--offline`, `--dead`, `--online` or `--all`, with `--site` (ids, host names or addresses,
+comma-separated), or with `--sites <file>` (one address per line, or a CSV with an address
+column). `--no-browser` sends only the plain request. `--no-record` checks without recording
+anything. `--list` lists the failing and dead sites. `--mark-dead <id or host> --note
+"retired"` and `--restore <id or host>` do what the buttons on the site page do.
 
 ### How much to trust a finding
 
@@ -488,8 +525,8 @@ challenge; a not-found page) and scan them with real Chromium. They need no inte
 See `.env.example`. Common settings: `MAX_PAGES`, `SCAN_CONCURRENCY`, `SETTLE_MS`,
 `BROWSER_CHANNEL` and `HEADFUL`.
 `DARK_PATTERN_CHECKS=false` skips the three banner-design visits, and `LINK_CHECKS=false`
-skips opening links, for a faster scan. `QUICK_CHECK=false` turns off the quick check before
-a pass. `DEAD_AFTER_FAILURES` (default 3) and `DEAD_AFTER_DAYS` (default 2) set when a site
+skips opening links, for a faster scan. `REACHABILITY_CHECK=false` unticks *Check
+reachability first* by default (the old name, `QUICK_CHECK`, still works). `DEAD_AFTER_FAILURES` (default 3) and `DEAD_AFTER_DAYS` (default 2) set when a site
 is marked dead, and `OFFLINE_AFTER_FAILURES` (default 3) when it is tagged offline.
 
 The cookie knowledge base is the Open Cookie Database (`kb/ocd-cookies.json`,

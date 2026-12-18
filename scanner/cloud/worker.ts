@@ -7,9 +7,9 @@ import { closeBrowser } from "../browser";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction, pass as passDef } from "../config";
 import { readCrawlCache, writeCrawlCache } from "../crawl";
 import { environmentSnapshot, locationFields, logSiteFailure, scanFields, stepTracker } from "../diagnostics";
-import { createLogger, errorInfo, textSink } from "../log";
+import { createLogger, errorInfo, textSink, type Logger } from "../log";
 import { checkEgress, locationCheck, verifyEgress } from "../egress";
-import { quickCheck, quickCheckScan } from "../quickcheck";
+import { checkReachability, unreachableScan } from "../reachcheck";
 import { scanSite } from "../scan";
 import type { EgressInfo, SiteScan } from "../types";
 import {
@@ -41,7 +41,7 @@ export interface WorkerConfig {
   skipEgressCheck?: boolean;
 }
 
-export interface ScanContext { egress?: EgressInfo; onStep: (step: string) => void }
+export interface ScanContext { egress?: EgressInfo; onStep: (step: string) => void; log?: Logger }
 export type ScanFn = (job: ScanJob, ctx: ScanContext) => Promise<{ scan: SiteScan; outcome: "scanned" | "skipped" }>;
 
 export interface WorkerDeps {
@@ -82,9 +82,10 @@ export const engineScan: ScanFn = async (job, ctx) => {
   if (job.options.darkPatterns !== undefined) SETTINGS.darkPatterns = job.options.darkPatterns;
   if (job.options.linkChecks !== undefined) SETTINGS.linkChecks = job.options.linkChecks;
   if (job.options.quickCheck) {
-    ctx.onStep("quick check");
-    const [r] = await quickCheck([site], { concurrency: 1 });
-    if (r?.skip) return { scan: quickCheckScan(r, p, job.runId, ctx.egress), outcome: "skipped" };
+    // The reachability check first ("quickCheck" is the protocol's name for the option).
+    ctx.onStep("reachability check");
+    const [c] = await checkReachability([site], { jurisdiction: p.jurisdiction, record: false, probeConcurrency: 1, browserConcurrency: 1, logger: ctx.log });
+    if (c?.verdict === "down") return { scan: unreachableScan(c, site, p, job.runId, ctx.egress), outcome: "skipped" };
   }
   const scan = await scanSite(site, p, { runId: job.runId, egress: ctx.egress, maxPages: job.options.maxPages, freshCrawl: job.options.freshCrawl, onStep: ctx.onStep });
   return { scan, outcome: "scanned" };
@@ -211,7 +212,7 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
     const evidenceDir = path.join(SETTINGS.dataDir, "evidence", job.runId, job.site.id);
     try {
       onStep("started");
-      const { scan: s, outcome } = await scan(job, { egress, onStep });
+      const { scan: s, outcome } = await scan(job, { egress, onStep, log: JL });
       onStep("uploading");
       for (const f of filesUnder(evidenceDir)) {
         const rel = path.relative(path.join(SETTINGS.dataDir, "evidence"), f).split(path.sep).join("/");

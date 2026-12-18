@@ -4,7 +4,7 @@ import { locationCheck } from "./egress";
 import { environmentSnapshot, FailureTally, locationFields, logSiteFailure, scanFields, stepTracker } from "./diagnostics";
 import { errorInfo, logger, textSink } from "./log";
 import { deadSiteIds, recordScan, transition } from "./health";
-import { quickCheck, quickCheckScan } from "./quickcheck";
+import { checkReachability, unreachableScan, VERDICTS } from "./reachcheck";
 import { scanSite } from "./scan";
 import { loadRun, newRunId, saveRun, saveScan } from "./store";
 import type { EgressInfo, RunInfo, Site, SiteScan } from "./types";
@@ -16,8 +16,8 @@ export interface PassOptions {
   resumeRunId?: string;
   freshCrawl?: boolean;
   concurrency?: number;
-  /** Plain HTTP check first; skip sites with no DNS or that refuse connections. Default SETTINGS.quickCheck. */
-  quickCheck?: boolean;
+  /** Run the reachability check first and skip the sites it finds down (reachcheck.ts). Default SETTINGS.reachabilityCheck. */
+  reachabilityCheck?: boolean;
   /** Scan sites marked dead too (normally skipped). */
   includeDead?: boolean;
   onLog?: (line: string) => void;
@@ -104,17 +104,20 @@ export function startPass(opts: PassOptions): PassHandle {
       run.completed.push(scan.siteId);
     };
 
-    if ((opts.quickCheck ?? SETTINGS.quickCheck) && queue.length) {
-      log(`Quick check: one plain request to each of ${queue.length} site(s)...`, "quickcheck.start");
+    if ((opts.reachabilityCheck ?? SETTINGS.reachabilityCheck) && queue.length) {
+      log(`Reachability check of ${queue.length} site(s) before scanning...`, "reach.start");
       const qs = Date.now();
-      const results = await quickCheck(queue.map((id) => byId.get(id)!), { cancelled: () => cancelled });
-      const skip = results.filter((r) => r.skip);
-      for (const r of skip) {
-        queue.splice(queue.indexOf(r.site.id), 1);
-        store(quickCheckScan(r, p, run.id, run.egress), "[quick check]");
-        L.info("site.skipped", `[quick check] ${r.site.url} → skipped: ${r.probe.detail}`, { siteId: r.site.id, host: r.site.host, data: { why: "quick-check", probe: r.probe } });
+      // Not recorded here: each site's stored scan (skipped or full) records its health once.
+      const results = await checkReachability(queue.map((id) => byId.get(id)!), { jurisdiction: j.id, record: false, cancelled: () => cancelled, logger: L.child({}, []) });
+      const down = results.filter((c) => c.verdict === "down");
+      for (const c of down) {
+        const s = byId.get(c.siteId)!;
+        queue.splice(queue.indexOf(c.siteId), 1);
+        store(unreachableScan(c, s, p, run.id, run.egress), "[reachability]");
+        L.info("site.skipped", `[reachability] ${s.url} → skipped, down: ${c.detail}`, { siteId: s.id, host: s.host, data: { why: "unreachable", tags: c.tags } });
       }
-      L.info("quickcheck.done", `Quick check: ${results.length - skip.length} answered or need the browser to tell, ${skip.length} skipped (no DNS or connection refused).`, { ms: Date.now() - qs, data: { checked: results.length, skipped: skip.length } });
+      const by = (v: string) => results.filter((c) => c.verdict === v).length;
+      L.info("reach.done", `Reachability check: ${by("live")} live, ${by("redirected")} redirected, ${by("blocked")} blocked (scanned anyway), ${down.length} down (skipped)${by("error") ? `, ${by("error")} checker error(s) (scanned anyway)` : ""}.`, { ms: Date.now() - qs, data: { checked: results.length, byVerdict: Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, by(v)])) } });
       save();
     }
 

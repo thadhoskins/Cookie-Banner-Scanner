@@ -1,4 +1,4 @@
-// Site health (dead-site lifecycle) and the quick reachability probe.
+// Site health (dead-site lifecycle) and the reachability check.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -8,7 +8,7 @@ import path from "node:path";
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "ccm-health-"));
 const h = await import("../scanner/health");
 const { probeUrl, resolverRules } = await import("../scanner/probe");
-const { shouldSkip } = await import("../scanner/quickcheck");
+const rc = await import("../scanner/reachcheck");
 const { buildUnreachable } = await import("../scanner/reachability");
 import type { SiteScan } from "../scanner/types";
 import type { HealthEvent, HealthSource } from "../scanner/health";
@@ -68,7 +68,7 @@ test("what a scan counts as: dead/offline fail, bot walls and sign-in answer, sc
   assert.equal(h.eventForScan(blocked("denied", "Sign-in required (401)")).outcome, "ok");
   assert.equal(h.eventForScan(blocked("error", "HTTP 503")).outcome, "fail");
   assert.equal(h.eventForScan(scan({ live: true }, { error: "page.evaluate: Target closed" })).outcome, "neutral");
-  assert.equal(h.eventForScan(scan({ live: false, reason: "Quick check: connection refused" }, { quickCheck: { detail: "x", failure: "refused" } })).source, "quick-check");
+  assert.equal(h.eventForScan(scan({ live: false, reason: "Quick check: connection refused" }, { quickCheck: { detail: "x", failure: "refused" } })).source, "check");
 });
 
 test("health is stored per site and dead sites show in the Unreachable report even with clean scans", () => {
@@ -94,23 +94,44 @@ const fake = (routes: Record<string, Route>) => async (url: string) => {
   return { status: r.status, headers: { get: (n: string) => (n === "location" ? r.location ?? null : n === "content-type" ? r.type ?? "text/html" : null) } };
 };
 
-test("quick check: only no-DNS and refused-on-both are skipped", async () => {
-  const dns = await probeUrl("https://gone.example.com/", { fetch: fake({ "https://gone.example.com/": "dns" }) });
-  assert.equal(dns.failure, "dns");
-  assert.equal(shouldSkip(dns), true);
-  const refused = await probeUrl("https://off.example.com/", { fetch: fake({}) });
-  assert.equal(refused.failure, "refused");
+test("reachability check without a browser: no DNS and refused are confirmed down, the rest is left unconfirmed", async () => {
+  const site = (url: string) => ({ id: new URL(url).host, url, host: new URL(url).host, name: "", businessUnit: "", ownerNames: [], trimbleOwned: true }) as any;
+  const check = (url: string, routes: Record<string, Route>) => rc.checkSite(site(url), { browser: false, fetch: fake(routes) });
+
+  const dns = await check("https://gone.example.com/", { "https://gone.example.com/": "dns" });
+  assert.equal(dns.probe.failure, "dns");
+  assert.equal(dns.verdict, "down");
+  assert.equal(dns.confirmed, true);
+  assert.deepEqual(dns.tags, ["dns"]);
+  assert.equal(rc.healthEventFor(dns).outcome, "fail");
+
+  const refused = await check("https://off.example.com/", {});
+  assert.equal(refused.verdict, "down");
+  assert.equal(refused.confirmed, true);
   assert.match(refused.detail, /HTTPS: connection refused; HTTP: connection refused/);
-  assert.equal(shouldSkip(refused), true);
-  const httpOnly = await probeUrl("https://old.example.com/shop/", { fetch: fake({ "http://old.example.com/shop/": { status: 200 } }) });
-  assert.equal(httpOnly.state, "live");
-  assert.equal(shouldSkip(httpOnly), false);
-  const reset = await probeUrl("https://waf.example.com/", { fetch: fake({ "https://waf.example.com/": "reset", "http://waf.example.com/": "refused" }) });
-  assert.equal(reset.failure, "reset");
-  assert.equal(shouldSkip(reset), false, "a reset may be a firewall turning away plain requests: let the browser try");
-  const notFound = await probeUrl("https://a.example.com/", { fetch: fake({ "https://a.example.com/": { status: 404 } }) });
-  assert.equal(notFound.state, "not-live");
-  assert.equal(shouldSkip(notFound), false, "404s are left to the browser scan, which records the details");
+
+  const httpOnly = await check("https://old.example.com/shop/", { "http://old.example.com/shop/": { status: 200 } });
+  assert.equal(httpOnly.verdict, "live");
+  assert.equal(httpOnly.confirmed, false);
+  assert.equal(rc.healthEventFor(httpOnly).outcome, "neutral", "an answer to a plain request alone does not bring a site back");
+
+  const reset = await check("https://waf.example.com/", { "https://waf.example.com/": "reset", "http://waf.example.com/": "refused" });
+  assert.equal(reset.verdict, "down");
+  assert.equal(reset.confirmed, false);
+  assert.equal(rc.healthEventFor(reset).outcome, "neutral", "a reset may be a firewall turning away plain requests: it counts nothing");
+
+  const notFound = await check("https://a.example.com/", { "https://a.example.com/": { status: 404 } });
+  assert.equal(notFound.verdict, "down");
+  assert.deepEqual(notFound.tags, ["not-found"]);
+
+  const wall = await check("https://w.example.com/", { "https://w.example.com/": { status: 403 } });
+  assert.equal(wall.verdict, "blocked");
+  const signIn = await check("https://s.example.com/", { "https://s.example.com/": { status: 401 } });
+  assert.deepEqual(signIn.tags, ["sign-in"]);
+
+  const away = await check("https://moved.example.com/", { "https://moved.example.com/": { status: 301, location: "https://other.test/" }, "https://other.test/": { status: 200 } });
+  assert.equal(away.verdict, "redirected");
+  assert.equal(away.finalUrl, "https://other.test/");
 });
 
 test("resolver rules from the browser args apply to the probe", () => {

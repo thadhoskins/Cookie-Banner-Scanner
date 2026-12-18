@@ -2,6 +2,7 @@
 // user start a scan from it. Remove this file (and its three uses in App.tsx) once the
 // regional scanners run each jurisdiction from its own region (docs/DESIGN.md §3b).
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { ReachabilityBox } from "./ReachBox";
 import { AlertTriangle, CheckCircle2, Loader2, MapPin, Play, RefreshCw, X } from "lucide-react";
 
 interface PassVerdict { passId: string; ok: boolean; reason: string }
@@ -21,7 +22,7 @@ interface Ctx {
   refresh: () => void;
   passes: PassDef[];
   activeRun: RunLite | null;
-  start: (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean; scope?: "new" }) => Promise<void>;
+  start: (opts: { passId: string; siteIds?: string[]; maxPages?: number; reachabilityCheck?: boolean; scope?: "new" }) => Promise<void>;
 }
 const LocalScanContext = createContext<Ctx | null>(null);
 const useLocalScan = () => useContext(LocalScanContext);
@@ -82,7 +83,7 @@ export function LocalScanProvider({ enabled, passes, activeRunId, children }: { 
     return () => { live = false; clearInterval(t); };
   }, [runId]);
 
-  const start = useCallback(async (opts: { passId: string; siteIds?: string[]; maxPages?: number; quickCheck?: boolean; scope?: "new" }) => {
+  const start = useCallback(async (opts: { passId: string; siteIds?: string[]; maxPages?: number; reachabilityCheck?: boolean; scope?: "new" }) => {
     const r = await json<RunLite>("/api/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(opts) });
     setRunId(r.id);
     setActiveRun(r);
@@ -143,8 +144,8 @@ export function RunIndicator() {
 }
 
 /** "Scan now": starts the pass that matches this machine's current location. */
-export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, defaultMaxPages, defaultQuickCheck = true, label = "Scan now", compact, initialScope }: {
-  siteId?: string; siteName?: string; totalSites?: number; deadSites?: number; defaultMaxPages: number; defaultQuickCheck?: boolean; label?: string; compact?: boolean;
+export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, defaultMaxPages, defaultReachabilityCheck = true, label = "Scan now", compact, initialScope }: {
+  siteId?: string; siteName?: string; totalSites?: number; deadSites?: number; defaultMaxPages: number; defaultReachabilityCheck?: boolean; label?: string; compact?: boolean;
   /** Which "What to scan" option starts picked. */
   initialScope?: "site" | "all" | "new";
 }) {
@@ -152,7 +153,7 @@ export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, def
   const [open, setOpen] = useState(false);
   const [scope, setScope] = useState<"site" | "all" | "new">(initialScope ?? (siteId ? "site" : "all"));
   const [maxPages, setMaxPages] = useState(String(defaultMaxPages));
-  const [quick, setQuick] = useState(defaultQuickCheck);
+  const [reach, setReach] = useState(defaultReachabilityCheck);
   // Rechecks and "Mark as dead" change this while the page is open, so read it again on open.
   const [deadNow, setDeadNow] = useState<number | null>(null);
   const [unscanned, setUnscanned] = useState<Record<string, number>>({});
@@ -173,7 +174,7 @@ export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, def
     if (!matched) return;
     setBusy(true); setMsg(null);
     try {
-      await start({ passId: matched.id, siteIds: scope === "site" && siteId ? [siteId] : undefined, scope: scope === "new" ? "new" : undefined, maxPages: Number(maxPages) || undefined, quickCheck: quick });
+      await start({ passId: matched.id, siteIds: scope === "site" && siteId ? [siteId] : undefined, scope: scope === "new" ? "new" : undefined, maxPages: Number(maxPages) || undefined, reachabilityCheck: reach });
       setOpen(false);
       window.location.hash = "/runs";
     } catch (e: any) { setMsg(e.message); }
@@ -215,12 +216,9 @@ export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, def
               <input type="radio" checked={scope === "new"} onChange={() => setScope("new")} disabled={!!matched && unscanned[matched.jurisdiction] === 0} />
               New sites only{matched ? ` (${unscanned[matched.jurisdiction] ?? "…"} not yet scanned in ${matched.jurisdiction})` : ": not yet scanned from this location"}
             </label>
-            {scope === "all" && dead > 0 && <p className="pl-6 text-xs text-zinc-500">{dead} site(s) marked dead are skipped. Recheck them on the Unreachable tab.</p>}
+            {scope === "all" && dead > 0 && <p className="pl-6 text-xs text-zinc-500">{dead} site(s) marked dead are skipped. Check them on the Unreachable tab.</p>}
           </fieldset>
-          <label className="mb-3 flex items-start gap-2 text-xs text-zinc-600">
-            <input type="checkbox" className="mt-0.5" checked={quick} onChange={(e) => setQuick(e.target.checked)} />
-            <span>Quick check first: one plain request to each site, and skip the ones whose name doesn't resolve or that refuse connections.</span>
-          </label>
+          <ReachabilityBox checked={reach} onChange={setReach} />
           <label className="mb-3 flex items-center gap-2 text-xs text-zinc-600">
             Pages per site
             <input type="number" min={1} max={50} value={maxPages} onChange={(e) => setMaxPages(e.target.value)} className="w-16 rounded border border-zinc-300 px-2 py-1 text-sm" />
