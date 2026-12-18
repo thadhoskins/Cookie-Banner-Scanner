@@ -80,6 +80,12 @@ export function Scheduler() {
   const selectedSites = visible.filter((site) => selected.has(site.domainId));
   const needsCount = websites.filter((site) => needsMonthlySchedule(site)).length;
   const justSetUpCount = websites.filter((site) => justSetUp.has(site.domainId)).length;
+  const reviewMatchesSelection = useMemo(() => {
+    if (review == null || review.length === 0) return false;
+    if (review.length !== selectedSites.length) return false;
+    const ids = new Set(selectedSites.map((site) => site.domainId.toLowerCase()));
+    return review.every((item) => ids.has(item.domainId.toLowerCase()));
+  }, [review, selectedSites]);
 
   async function loadWebsites() {
     setBusy("websites");
@@ -313,7 +319,16 @@ export function Scheduler() {
             </label>
             <label>
               Filter
-              <input type="search" value={query} placeholder="Website or organization" onChange={(event) => setQuery(event.target.value)} />
+              <input
+                type="search"
+                value={query}
+                placeholder="Website or organization"
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  setReview(null);
+                  setOutcomes(null);
+                }}
+              />
             </label>
             <label className="check">
               <input
@@ -346,7 +361,12 @@ export function Scheduler() {
               <button className="button" type="button" disabled={busy != null || selectedSites.length === 0} onClick={() => void reviewSchedule()}>
                 {busy === "review" ? "Reviewing" : "Review schedule"}
               </button>
-              <button className="button primary" type="button" disabled={busy != null || review == null || selectedSites.length === 0} onClick={() => void applySchedule()}>
+              <button
+                className="button primary"
+                type="button"
+                disabled={busy != null || !reviewMatchesSelection || selectedSites.length === 0}
+                onClick={() => void applySchedule()}
+              >
                 {busy === "apply" ? "Scheduling" : "Schedule scans"}
               </button>
             </div>
