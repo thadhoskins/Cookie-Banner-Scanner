@@ -1,5 +1,5 @@
-import { Scheduler } from "@/components/scheduler";
+import { App } from "@/components/app";
 
 export default function HomePage() {
-  return <Scheduler />;
+  return <App />;
 }
