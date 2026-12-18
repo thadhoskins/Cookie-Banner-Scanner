@@ -195,7 +195,8 @@ export async function listWebsites(config: OneTrustConfig, fetchImpl: typeof fet
   return websites;
 }
 
-const SCHEDULE_BATCH = 50;
+/** OneTrust often rejects large schedule payloads; send one domain per request. */
+const SCHEDULE_BATCH = 1;
 
 export async function scheduleWebsites(
   config: OneTrustConfig,
