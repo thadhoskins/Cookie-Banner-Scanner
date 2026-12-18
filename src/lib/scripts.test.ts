@@ -41,7 +41,7 @@ describe("script publish helpers", () => {
       false,
     );
     assert.equal(hasCookieChanges({ addedCookieCount: 1, removedCookieCount: 0 }), true);
-    assert.match(publishNeedsReason({ ...basePublished, addedCookieCount: 2, removedCookieCount: 1 }), /2 added/);
+    assert.match(publishNeedsReason({ ...basePublished, addedCookieCount: 2, removedCookieCount: 1 }), /Scans after last publish.*2 added/);
   });
 
   it("flags when a newer scan exists but delta could not be loaded", () => {

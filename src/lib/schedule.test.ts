@@ -210,6 +210,7 @@ describe("OneTrust client", () => {
       if (url.includes(`/domains/${DOMAIN}/scans`)) {
         return new Response(
           JSON.stringify({
+            totalPages: 1,
             content: [{ scanId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", crawlEndDt: "2026-12-10T09:00:00Z", status: "COMPLETED" }],
           }),
           { status: 200 },
@@ -225,5 +226,135 @@ describe("OneTrust client", () => {
     assert.equal(scripts[0]?.addedCookieCount, 2);
     assert.equal(scripts[0]?.removedCookieCount, 1);
     assert.equal(scripts[0]?.latestScanId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+  });
+
+  it("aggregates cookie deltas across every completed scan after publish", async () => {
+    clearTokenCache();
+    const scanEarly = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const scanLate = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const deltaCalls: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/oauth/token")) {
+        return new Response(JSON.stringify({ access_token: "token-4", expires_in: 3600, "ot-scopes": "COOKIE" }), { status: 200 });
+      }
+      if (url.includes("/api/cmp/v1/webscans?")) {
+        return new Response(
+          JSON.stringify({
+            totalPages: 1,
+            content: [
+              {
+                domainId: DOMAIN,
+                domainName: "example.com",
+                status: "COMPLETED",
+                lastScannedDate: "2026-12-20T09:00:00Z",
+                orgName: "Org",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/script-details")) {
+        return new Response(
+          JSON.stringify({
+            publishStatus: "PUBLISHED",
+            publishDate: "2026-12-01T09:00:00",
+            publishVersion: "202612.1.0",
+            publishBy: "Test User",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes(`/domains/${DOMAIN}/scans`) && !url.includes("/scandelta")) {
+        const page = new URL(url).searchParams.get("page") ?? "0";
+        if (page === "0") {
+          return new Response(
+            JSON.stringify({
+              totalPages: 2,
+              content: [
+                { scanId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", crawlEndDt: "2026-11-15T09:00:00Z", status: "COMPLETED" },
+                { scanId: scanEarly, crawlEndDt: "2026-12-10T09:00:00Z", status: "COMPLETED" },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            totalPages: 2,
+            content: [{ scanId: scanLate, crawlEndDt: "2026-12-20T09:00:00Z", status: "COMPLETED" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes(`/scans/${scanEarly}/scandelta`)) {
+        deltaCalls.push(scanEarly);
+        return new Response(JSON.stringify({ addedCookies: [{ name: "a" }, { name: "b" }], removedCookies: [] }), { status: 200 });
+      }
+      if (url.includes(`/scans/${scanLate}/scandelta`)) {
+        deltaCalls.push(scanLate);
+        return new Response(JSON.stringify({ addedCookies: [], removedCookies: [] }), { status: 200 });
+      }
+      throw new Error(`Unexpected ${init?.method ?? "GET"} ${url}`);
+    };
+    const scripts = await listWebsiteScripts(config, fetchImpl);
+    assert.equal(scripts[0]?.addedCookieCount, 2);
+    assert.equal(scripts[0]?.removedCookieCount, 0);
+    assert.equal(scripts[0]?.latestScanId, scanLate);
+    assert.equal(scripts[0]?.deltaError, null);
+    assert.deepEqual(deltaCalls, [scanEarly, scanLate]);
+  });
+
+  it("errors when a newer lastScannedDate has no dated completed scan after publish", async () => {
+    clearTokenCache();
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/oauth/token")) {
+        return new Response(JSON.stringify({ access_token: "token-5", expires_in: 3600, "ot-scopes": "COOKIE" }), { status: 200 });
+      }
+      if (url.includes("/api/cmp/v1/webscans?")) {
+        return new Response(
+          JSON.stringify({
+            totalPages: 1,
+            content: [
+              {
+                domainId: DOMAIN,
+                domainName: "example.com",
+                status: "COMPLETED",
+                lastScannedDate: "2026-12-20T09:00:00Z",
+                orgName: "Org",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/script-details")) {
+        return new Response(
+          JSON.stringify({
+            publishStatus: "PUBLISHED",
+            publishDate: "2026-12-01T09:00:00",
+            publishVersion: "202612.1.0",
+            publishBy: "Test User",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes(`/domains/${DOMAIN}/scans`)) {
+        return new Response(
+          JSON.stringify({
+            totalPages: 1,
+            content: [{ scanId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", crawlEndDt: "2026-11-01T09:00:00Z", status: "COMPLETED" }],
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`Unexpected ${init?.method ?? "GET"} ${url}`);
+    };
+    const scripts = await listWebsiteScripts(config, fetchImpl);
+    assert.equal(scripts[0]?.addedCookieCount, null);
+    assert.equal(scripts[0]?.removedCookieCount, null);
+    assert.match(scripts[0]?.deltaError ?? "", /no dated completed scan after publish/i);
   });
 });

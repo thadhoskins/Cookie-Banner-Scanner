@@ -87,7 +87,7 @@ export function ScriptPublish() {
           <h1>Script publish status</h1>
           <p className="lede">
             New cookies found by a scan do not appear in the banner until the website script is published. This view
-            compares the last publish to the latest scan’s cookie delta so you can publish only when cookies were added
+            compares the last publish to cookie changes across completed scans since then so you can publish only when cookies were added
             or removed.
           </p>
         </div>

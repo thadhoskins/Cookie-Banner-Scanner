@@ -41,7 +41,8 @@ export function hasCookieChanges(row: {
 
 /**
  * New cookies from a scan do not appear in the banner until the website script is published.
- * Flag unpublished scripts, or published scripts whose latest scan after publish added/removed cookies.
+ * Flag unpublished scripts, or published scripts whose post-publish scans added/removed cookies
+ * (counts are aggregated across every completed scan after the last publish, not only the newest).
  */
 export function needsScriptPublish(row: {
   publishStatus: PublishStatus | null;
@@ -96,7 +97,7 @@ export function publishNeedsReason(row: {
     const parts: string[] = [];
     if ((row.addedCookieCount ?? 0) > 0) parts.push(`${row.addedCookieCount} added`);
     if ((row.removedCookieCount ?? 0) > 0) parts.push(`${row.removedCookieCount} removed`);
-    return `Scan after last publish changed cookies (${parts.join(", ")}). Publish so the banner updates.`;
+    return `Scans after last publish changed cookies (${parts.join(", ")}). Publish so the banner updates.`;
   }
   return "";
 }

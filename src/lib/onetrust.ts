@@ -233,38 +233,62 @@ export async function getScriptDetails(
   };
 }
 
+export type CompletedScan = {
+  scanId: string;
+  crawlEndDt: string | null;
+};
+
+/** Paginate completed scans; OneTrust has no reliable sort on this endpoint. */
+export async function listCompletedScans(
+  config: OneTrustConfig,
+  domainId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CompletedScan[]> {
+  const token = await accessToken(config, fetchImpl);
+  const scans: CompletedScan[] = [];
+  let page = 0;
+  let totalPages = 1;
+  while (page < totalPages && page < 30) {
+    const url = new URL(`${origin(config.host)}/api/cmp/v1/webscans/domains/${encodeURIComponent(domainId)}/scans`);
+    url.searchParams.set("status", "COMPLETED");
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("size", "100");
+    const response = await request(
+      url.toString(),
+      { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } },
+      fetchImpl,
+    );
+    if (!response.ok) {
+      throw new OneTrustError(`Could not list scans. ${await errorMessage(response)}`, response.status);
+    }
+    const body = (await response.json()) as { content?: unknown; totalPages?: unknown };
+    const content = Array.isArray(body.content) ? body.content : [];
+    for (const entry of content) {
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      if (typeof row.scanId !== "string" || row.scanId.length === 0) continue;
+      const crawlEndDt = optionalDate(row.crawlEndDt) ?? optionalDate(row.crawlStartDt);
+      scans.push({ scanId: row.scanId, crawlEndDt });
+    }
+    totalPages = typeof body.totalPages === "number" ? body.totalPages : page + 1;
+    page += 1;
+  }
+  return scans;
+}
+
 export async function getLatestCompletedScan(
   config: OneTrustConfig,
   domainId: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ scanId: string; crawlEndDt: string | null } | null> {
-  const token = await accessToken(config, fetchImpl);
-  const url = new URL(`${origin(config.host)}/api/cmp/v1/webscans/domains/${encodeURIComponent(domainId)}/scans`);
-  url.searchParams.set("status", "COMPLETED");
-  url.searchParams.set("page", "0");
-  url.searchParams.set("size", "10");
-  const response = await request(
-    url.toString(),
-    { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } },
-    fetchImpl,
-  );
-  if (!response.ok) {
-    throw new OneTrustError(`Could not list scans. ${await errorMessage(response)}`, response.status);
+): Promise<CompletedScan | null> {
+  const scans = await listCompletedScans(config, domainId, fetchImpl);
+  let best: { scan: CompletedScan; sortKey: number } | null = null;
+  for (const scan of scans) {
+    const sortKey = parseInstant(scan.crawlEndDt);
+    if (sortKey == null) continue;
+    if (!best || sortKey > best.sortKey) best = { scan, sortKey };
   }
-  const body = (await response.json()) as { content?: unknown };
-  const content = Array.isArray(body.content) ? body.content : [];
-  let best: { scanId: string; crawlEndDt: string | null; sortKey: number } | null = null;
-  for (const entry of content) {
-    if (!entry || typeof entry !== "object") continue;
-    const row = entry as Record<string, unknown>;
-    if (typeof row.scanId !== "string" || row.scanId.length === 0) continue;
-    const crawlEndDt = optionalDate(row.crawlEndDt) ?? optionalDate(row.crawlStartDt);
-    const sortKey = parseInstant(crawlEndDt) ?? 0;
-    if (!best || sortKey > best.sortKey) {
-      best = { scanId: row.scanId, crawlEndDt, sortKey };
-    }
-  }
-  return best ? { scanId: best.scanId, crawlEndDt: best.crawlEndDt } : null;
+  return best?.scan ?? null;
 }
 
 export async function getScanDelta(
@@ -310,8 +334,9 @@ async function loadCookieDeltaForPublish(
     return { latestScanId: null, addedCookieCount: 0, removedCookieCount: 0, deltaError: null };
   }
   try {
-    const latest = await getLatestCompletedScan(config, site.domainId, fetchImpl);
-    if (!latest) {
+    // scandelta is vs the previous scan only — sum every completed scan after publish.
+    const scans = await listCompletedScans(config, site.domainId, fetchImpl);
+    if (scans.length === 0) {
       return {
         latestScanId: null,
         addedCookieCount: null,
@@ -319,15 +344,37 @@ async function loadCookieDeltaForPublish(
         deltaError: "No completed scan found to compare cookie changes.",
       };
     }
-    const latestAt = parseInstant(latest.crawlEndDt) ?? scannedAt;
-    if (latestAt <= publishedAt) {
-      return { latestScanId: latest.scanId, addedCookieCount: 0, removedCookieCount: 0, deltaError: null };
+
+    const postPublish: { scan: CompletedScan; sortKey: number }[] = [];
+    for (const scan of scans) {
+      const sortKey = parseInstant(scan.crawlEndDt);
+      if (sortKey == null || sortKey <= publishedAt) continue;
+      postPublish.push({ scan, sortKey });
     }
-    const delta = await getScanDelta(config, site.domainId, latest.scanId, fetchImpl);
+    postPublish.sort((a, b) => a.sortKey - b.sortKey);
+
+    if (postPublish.length === 0) {
+      return {
+        latestScanId: null,
+        addedCookieCount: null,
+        removedCookieCount: null,
+        deltaError: "Last scan is newer than publish, but no dated completed scan after publish was found.",
+      };
+    }
+
+    let addedCookieCount = 0;
+    let removedCookieCount = 0;
+    for (const { scan } of postPublish) {
+      const delta = await getScanDelta(config, site.domainId, scan.scanId, fetchImpl);
+      addedCookieCount += delta.addedCookieCount;
+      removedCookieCount += delta.removedCookieCount;
+    }
+
+    const latest = postPublish[postPublish.length - 1]!.scan;
     return {
       latestScanId: latest.scanId,
-      addedCookieCount: delta.addedCookieCount,
-      removedCookieCount: delta.removedCookieCount,
+      addedCookieCount,
+      removedCookieCount,
       deltaError: null,
     };
   } catch (cause) {
