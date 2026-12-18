@@ -2,7 +2,7 @@
 //   npm run import -- data/sites/trial.csv [--merge] [--dry-run]   (replaces the list; --merge adds and updates)
 //   npm run inventory -- domains.csv dns.csv [--not-owned rogue.csv] [--probe] [--out data/sites/inventory.csv]
 //   npm run egress -- [--pass california]
-//   npm run scan -- --pass texas [--sites data/sites/trial.csv] [--only id1,id2] [--new] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
+//   npm run scan -- --pass us [--sites data/sites/trial.csv] [--only id1,id2] [--new] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
 //                  (--new: only sites with no scan in that pass's location yet)
 //   npm run check [-- --dead] [--site <id|host>] [--mark-dead <id|host> [--note "..."]] [--restore <id|host>] [--list]
 //   npx tsx cli.ts report [--jurisdiction EU]
@@ -20,6 +20,7 @@ const positional = argv.slice(1).filter((a, i, arr) => !a.startsWith("--") && !V
 if (flag("headful")) process.env.HEADFUL = "true";
 
 const { SETTINGS, PASSES, jurisdiction, pass: passDef } = await import("./scanner/config");
+(await import("./scanner/migrate")).migrateData();
 const sitesMod = await import("./scanner/sites");
 const { importSites } = await import("./scanner/importer");
 
@@ -202,7 +203,7 @@ async function main() {
       return;
     }
     default:
-      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <texas|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
+      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <us|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
   }
 }
 

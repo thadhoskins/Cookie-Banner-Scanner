@@ -106,7 +106,12 @@ test("OneTrust parsers", () => {
 
 test("egress verification", () => {
   const mk = (country: string, region?: string) => ({ sources: [{ name: "a", ok: true, country, region }, { name: "b", ok: false, error: "x" }], checkedAt: "" });
-  assert.equal(verifyEgress(mk("US", "TX"), jurisdiction("US-TX")).ok, true);
+  assert.equal(verifyEgress(mk("US", "TX"), jurisdiction("US")).ok, true);
+  assert.equal(verifyEgress(mk("US", "VA"), jurisdiction("US")).ok, true);
+  assert.equal(verifyEgress(mk("US", "CA"), jurisdiction("US")).ok, false, "the US baseline must not be California");
+  assert.match(verifyEgress(mk("US", "California"), jurisdiction("US")).reason, /not CA/);
+  assert.equal(verifyEgress(mk("US", "CA"), jurisdiction("US-CA")).ok, true);
+  assert.equal(jurisdiction("US-TX").id, "US", "the old Texas id still resolves");
   assert.equal(verifyEgress(mk("US", "TX"), jurisdiction("US-CA")).ok, false);
   assert.equal(verifyEgress(mk("DE", "HE"), jurisdiction("EU")).ok, true);
   assert.equal(verifyEgress(mk("NL"), jurisdiction("EU")).ok, true);

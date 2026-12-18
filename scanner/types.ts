@@ -62,7 +62,7 @@ export interface Jurisdiction {
   regime: Regime;
   scenarios: ScenarioId[];
   /** Expected location from the egress check. */
-  geo: { country: string; state?: string; countries?: string[] };
+  geo: { country: string; state?: string; countries?: string[]; /** US states that fail the check (the US baseline must not be California). */ notStates?: string[] };
   /** OneTrust geolocation override payload for this jurisdiction. */
   otGeo: { country: string; state?: string; stateName?: string; continent: string };
   locale: string;
@@ -72,7 +72,7 @@ export interface Jurisdiction {
 }
 
 export interface PassDef {
-  id: string; // "texas" | "california" | "eu"
+  id: string; // "us" | "california" | "eu"
   label: string;
   network: string;
   jurisdiction: string; // jurisdiction id produced by real egress
@@ -319,4 +319,19 @@ export interface RunInfo {
   failed: string[];
   progress: { siteId: string; step: string }[];
   log: string[];
+  /** Cloud runs: the scanner that runs it, and how it was started (docs/SCANNERS.md). */
+  cloud?: {
+    scannerId: string;
+    /** Runs started together (one per location) share a batch id. */
+    batchId: string;
+    origin: "schedule" | "manual" | "recheck";
+    adhoc: boolean;
+    jobs: number;
+    tasksStarted: number;
+    /** Times the run was resumed (each resume sends the unfinished jobs again). */
+    resumes?: number;
+    options: { maxPages?: number; freshCrawl: boolean; quickCheck: boolean };
+  };
+  /** Cloud runs: jobs that ended without a scan (cancelled, expired, refused). */
+  skipped?: { siteId: string; outcome: string; detail?: string }[];
 }

@@ -126,6 +126,16 @@ export function cachedPages(site: Site, maxPages: number): string[] | null {
   } catch { return null; }
 }
 
+/** The stored crawl list as it is (no age check): the hub sends it with each job; scanners send theirs back. */
+export function readCrawlCache(siteId: string): CrawlCache | null {
+  try { return JSON.parse(fs.readFileSync(cacheFile(siteId), "utf8")); } catch { return null; }
+}
+export function writeCrawlCache(siteId: string, c: { createdAt: string; maxPages: number; pages: string[] }) {
+  const f = cacheFile(siteId);
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, JSON.stringify({ siteId, createdAt: c.createdAt, maxPages: c.maxPages, pages: c.pages }, null, 2));
+}
+
 export function savePages(site: Site, maxPages: number, pages: string[]) {
   const f = cacheFile(site.id);
   fs.mkdirSync(path.dirname(f), { recursive: true });

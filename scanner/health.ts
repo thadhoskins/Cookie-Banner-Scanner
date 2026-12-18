@@ -9,6 +9,7 @@
 //   another is never marked dead.
 // - Dead sites stay in the list with their history; passes skip them. A recheck that finds the
 //   site back restores it, unless someone marked it dead by hand (then only "Bring back" does).
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { SETTINGS } from "./config";
@@ -131,7 +132,7 @@ export function loadHealth(): Record<string, SiteHealth> {
 
 function saveHealth(all: Record<string, SiteHealth>) {
   fs.mkdirSync(path.dirname(file()), { recursive: true });
-  const tmp = `${file()}.${process.pid}.tmp`;
+  const tmp = `${file()}.${randomUUID()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(all, null, 1));
   fs.renameSync(tmp, file());
 }

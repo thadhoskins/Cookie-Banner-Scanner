@@ -68,10 +68,12 @@ export function verifyEgress(e: EgressInfo, j: Jurisdiction): EgressVerdict {
   if (ok.length === 0) {
     return { ok: false, reason: `Could not determine location (${e.sources.map((s) => `${s.name}: ${s.error || "no country"}`).join("; ")})` };
   }
-  const want = j.geo.countries?.length ? `one of ${j.geo.countries.join("/")}` : j.geo.country + (j.geo.state ? `-${j.geo.state}` : "");
+  const want = (j.geo.countries?.length ? `one of ${j.geo.countries.join("/")}` : j.geo.country + (j.geo.state ? `-${j.geo.state}` : ""))
+    + (j.geo.notStates?.length ? ` (not ${j.geo.notStates.join("/")})` : "");
   for (const s of ok) {
     const countryOk = j.geo.countries?.length ? j.geo.countries.includes(s.country!) : s.country === j.geo.country;
-    const stateOk = !j.geo.state || (s.region || "").toUpperCase() === j.geo.state;
+    const region = (regionCode(s.country, s.region) ?? s.region ?? "").toUpperCase();
+    const stateOk = (!j.geo.state || region === j.geo.state) && !(j.geo.notStates ?? []).includes(region);
     if (!countryOk || !stateOk) {
       return { ok: false, reason: `${s.name} says ${s.country}${s.region ? "-" + s.region : ""}; this pass needs ${want}` };
     }

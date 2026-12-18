@@ -197,7 +197,7 @@ export function ScanNowButton({ siteId, siteName, totalSites, deadSites = 0, def
             {egress && (
               matched
                 ? <div className="mt-1 text-xs text-[#006c10]">✓ Matches the {matched.label.replace(/^\d+\.\s*/, "")}: results will count for {matched.jurisdiction}.</div>
-                : <div className="mt-1 text-xs text-[#7a5200]">No pass matches this location. Connect the VPN for the region you want to scan ({passes.filter((p) => p.id !== "texas").map((p) => p.network.replace(/^VPN with an? /, "")).join("; ")}), then check again.</div>
+                : <div className="mt-1 text-xs text-[#7a5200]">No pass matches this location. Connect the VPN for the region you want to scan ({passes.filter((p) => p.id !== "us").map((p) => p.network.replace(/^VPN with an? /, "")).join("; ")}), then check again.</div>
             )}
             <button onClick={refresh} className="mt-1.5 inline-flex items-center gap-1 text-xs text-sky-700">
               <RefreshCw size={11} className={checking ? "animate-spin" : ""} /> Check location again

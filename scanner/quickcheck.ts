@@ -76,7 +76,7 @@ export interface RecheckResult {
 
 /** Load the start page once in the browser. Bot walls and sign-in pages count as answering. */
 async function browserLoad(site: Site): Promise<NonNullable<RecheckResult["browser"]>> {
-  const ctx = await newScanContext(site, jurisdiction("US-TX"));
+  const ctx = await newScanContext(site, jurisdiction("US"));
   try {
     const page = await ctx.newPage();
     const { res, err, redirects } = await goto(page, site.url);

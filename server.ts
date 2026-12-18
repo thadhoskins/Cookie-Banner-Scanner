@@ -370,8 +370,12 @@ async function frontEnd() {
   }
 }
 
-// Stored scans scored with older rules are re-scored at start-up (no rescanning; observations are unchanged).
+// Stored data from older versions is migrated, and scans scored with older rules are re-scored
+// at start-up (no rescanning; observations are unchanged).
 {
+  const { migrateData } = await import("./scanner/migrate");
+  const m = migrateData();
+  if (m.latest || m.scans || m.runs) console.log(`Migrated stored data to the US baseline: ${m.latest} latest, ${m.scans} scan, ${m.runs} run file(s).`);
   const stale = loadLatest().filter((s) => s.ruleSetVersion !== RULE_SET_VERSION).length;
   if (stale) {
     const { rescoreAll } = await import("./scanner/rescore");

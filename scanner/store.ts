@@ -1,17 +1,28 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { SETTINGS } from "./config";
 import type { RunInfo, SiteScan } from "./types";
 
-// M0 storage: JSON files under DATA_DIR. (Postgres comes in a later milestone.)
+// Storage: JSON files under DATA_DIR, on local disk or (in the cloud hub) on an EFS volume
+// shared by the API and ingest functions.
 const dir = (...p: string[]) => path.join(SETTINGS.dataDir, ...p);
 
 function writeJson(file: string, data: unknown) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${file}.${randomUUID()}.tmp`; // unique: several functions can share the volume
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
   fs.renameSync(tmp, file);
+  if (file.startsWith(dir("latest") + path.sep)) bumpLatest();
 }
+
+// The latest scans are read on most API requests. They are cached in memory and reloaded only
+// when the generation file changes: every write under latest/ (this process or another) bumps it.
+const genFile = () => dir("latest", ".generation");
+function bumpLatest() {
+  fs.writeFileSync(genFile(), `${Date.now()}.${randomUUID()}`);
+}
+let latestCache: { gen: string; dirKey: string; scans: SiteScan[] } | null = null;
 
 function readJson<T>(file: string): T | null {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
@@ -48,12 +59,17 @@ export function loadScan(runId: string, siteId: string): SiteScan | null {
 export function loadLatest(): SiteScan[] {
   const root = dir("latest");
   if (!fs.existsSync(root)) return [];
+  let gen = "";
+  try { gen = fs.readFileSync(genFile(), "utf8"); } catch { /* none yet */ }
+  if (gen && latestCache && latestCache.gen === gen && latestCache.dirKey === root) return latestCache.scans;
   const out: SiteScan[] = [];
   for (const j of fs.readdirSync(root)) {
     const d = path.join(root, j);
     if (!fs.statSync(d).isDirectory()) continue;
     for (const f of fs.readdirSync(d)) if (f.endsWith(".json")) { const s = readJson<SiteScan>(path.join(d, f)); if (s) out.push(s); }
   }
+  if (!gen) { bumpLatest(); gen = fs.readFileSync(genFile(), "utf8"); }
+  latestCache = { gen, dirKey: root, scans: out };
   return out;
 }
 

@@ -11,7 +11,7 @@ const site = (n: number, extra: Partial<Site> = {}): Site => ({
   businessUnit: n % 2 ? "Org A" : "Org B", ownerNames: [], environment: "production", archivedOrg: false, trimbleOwned: true,
   seedPaths: [], excludePaths: [], ...extra,
 });
-const J = [{ id: "EU", regime: "opt-in" }, { id: "US-TX", regime: "reference" }];
+const J = [{ id: "EU", regime: "opt-in" }, { id: "US", regime: "reference" }];
 
 test("paginate: page size, clamping, all rows, and the page holding a focused row", () => {
   const rows = Array.from({ length: 120 }, (_, i) => i);
@@ -110,7 +110,7 @@ test("issues: one line per check, and the subjects under a check with where each
     f("COOKIE_BEFORE_CONSENT", "a", "_ga_X2", { cookie: { pattern: "_ga_*", platform: "Google Analytics" } }),
     f("COOKIE_BEFORE_CONSENT", "b", "_ga_X3", { cookie: { pattern: "_ga_*", platform: "Google Analytics" } }),
     f("NO_REJECT_FIRST_LAYER", "c", "-", { severity: "critical" }),
-    f("NO_REJECT_FIRST_LAYER", "d", "-", { severity: "critical", jurisdiction: "US-TX" }),
+    f("NO_REJECT_FIRST_LAYER", "d", "-", { severity: "critical", jurisdiction: "US" }),
     f("SCAN_BLOCKED", "e", "-", { severity: "info" }),
   ];
   const s = issueSummary(findings, {}, ["EU"]);

@@ -78,7 +78,7 @@ test("site-c (reject ignored) in the EU: after-reject findings", async () => {
   assert.equal(s.status, "non-compliant");
 });
 
-test("site-d (OneTrust) EU via geo override check, Texas real geo", async () => {
+test("site-d (OneTrust) EU via geo override check, US baseline real geo", async () => {
   fx.geo.country = "DE"; fx.geo.state = "";
   const eu = await scanSite(site("site-d"), pass("eu"), { runId: "t-eu" });
   const s0 = eu.scenarios[0];
@@ -99,9 +99,10 @@ test("site-d (OneTrust) EU via geo override check, Texas real geo", async () => 
   assert.equal(s2.cookies.find((c) => c.name === "_ga")?.otCategory, "C0002");
   assert.equal(s2.cookies.find((c) => c.name === "_fbp")?.otCategory, "C0004");
 
-  // Texas: real geo says US-TX → the default GENERIC rule. Texas is a reference jurisdiction.
+  // US baseline: real geo says a US state other than California → the default GENERIC rule. It is a reference jurisdiction.
   fx.geo.country = "US"; fx.geo.state = "TX";
-  const tx = await scanSite(site("site-d"), pass("texas"), { runId: "t-tx" });
+  const tx = await scanSite(site("site-d"), pass("us"), { runId: "t-us" });
+  assert.equal(tx.jurisdiction, "US");
   assert.equal(tx.scenarios[0].cmp.onetrust?.ruleId, OT_RULES.DEFAULT);
   assert.equal(tx.status, "reference");
   assert.ok(tx.scenarios.some((x) => x.scenario === "S3"));

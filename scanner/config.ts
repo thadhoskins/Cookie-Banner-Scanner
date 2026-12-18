@@ -39,36 +39,38 @@ export const JURISDICTIONS: Jurisdiction[] = [
     enabled: true,
   },
   {
-    id: "US-TX",
-    name: "Texas (US baseline)",
-    // "reference" = recorded for comparison, no compliance status.
-    // Set JURISDICTION_US_TX_REGIME=opt-out to treat Texas (TDPSA) as a
-    // jurisdiction with its own status.
-    regime: process.env.JURISDICTION_US_TX_REGIME === "opt-out" ? "opt-out" : "reference",
+    id: "US",
+    name: "US baseline (outside California)",
+    // "reference" = recorded for comparison with California, no compliance status.
+    regime: "reference",
     scenarios: ["S0", "S1", "S2", "S3"],
-    geo: { country: "US", state: "TX" },
-    otGeo: { country: "US", state: "TX", stateName: "Texas", continent: "NA" },
+    geo: { country: "US", notStates: ["CA"] },
+    otGeo: { country: "US", continent: "NA" },
     locale: "en-US",
-    timezoneId: "America/Chicago",
+    timezoneId: "America/New_York",
     acceptLanguage: "en-US,en;q=0.9",
     enabled: true,
   },
 ];
 
 export const PASSES: PassDef[] = [
-  { id: "texas", label: "1. Texas pass", network: "Normal connection (Texas)", jurisdiction: "US-TX", geoMethod: "egress" },
+  { id: "us", label: "1. US pass", network: "Normal connection (US, outside California)", jurisdiction: "US", geoMethod: "egress" },
   { id: "california", label: "2. California pass", network: "VPN with a California exit", jurisdiction: "US-CA", geoMethod: "vpn" },
   { id: "eu", label: "3. EU pass", network: "VPN with an EU exit (expected: Germany)", jurisdiction: "EU", geoMethod: "vpn" },
 ];
 
 export function jurisdiction(id: string): Jurisdiction {
-  const j = JURISDICTIONS.find((x) => x.id === id);
+  const j = JURISDICTIONS.find((x) => x.id === (LEGACY_JURISDICTION_IDS[id] ?? id));
   if (!j) throw new Error(`Unknown jurisdiction ${id}`);
   return j;
 }
 
+/** Old names still accepted on the command line and in stored data. */
+export const LEGACY_PASS_IDS: Record<string, string> = { texas: "us" };
+export const LEGACY_JURISDICTION_IDS: Record<string, string> = { "US-TX": "US" };
+
 export function pass(id: string): PassDef {
-  const p = PASSES.find((x) => x.id === id);
+  const p = PASSES.find((x) => x.id === (LEGACY_PASS_IDS[id] ?? id));
   if (!p) throw new Error(`Unknown pass "${id}". Use one of: ${PASSES.map((x) => x.id).join(", ")}`);
   return p;
 }
