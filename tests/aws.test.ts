@@ -80,10 +80,10 @@ test("SCANNERS from the environment, and the sender check", async () => {
   iam.on(GetRoleCommand, { RoleName: "eu-task" }).resolves({ Role: { RoleId: "AROAEU", RoleName: "eu-task", Arn: "a", Path: "/", CreateDate: new Date() } });
   iam.on(GetRoleCommand, { RoleName: "eu-dlq" }).rejects(new Error("NoSuchEntity"));
   const check = (await A.senderCheckFromEnv({ SCANNER_ROLES: JSON.stringify({ eu: ["eu-task", "eu-dlq"] }) }))!;
-  assert.equal(check("eu", "AROAEU:1234"), true);
-  assert.equal(check("eu", "AROAUS:1234"), false);
-  assert.equal(check("us", "AROAEU:1234"), false);
-  assert.equal(check("eu", undefined), false);
+  assert.equal(await check("eu", "AROAEU:1234"), true);
+  assert.equal(await check("eu", "AROAUS:1234"), false);
+  assert.equal(await check("us", "AROAEU:1234"), false);
+  assert.equal(await check("eu", undefined), false);
 });
 
 test("dead letters become failed results at the hub", async () => {

@@ -1,0 +1,96 @@
+// Deployment settings for one environment (dev, prod): infra/environments/<env>.json.
+// infra/environments/example.json is the template; docs/DEPLOYMENT.md §3 explains each field.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export interface ScannerSpec {
+  /** Short id, also used in resource names: us, eu, ca. */
+  id: string;
+  /** The location it scans as: us (US baseline), california, eu. */
+  passId: "us" | "california" | "eu";
+  region: string;
+  /** Most tasks one dispatch starts. Each task runs `slots` browsers. */
+  maxTasks?: number;
+  slots?: number;
+  cpu?: number;
+  memoryMiB?: number;
+  /** Fargate Spot first (cheaper), on-demand when Spot has no capacity. Default true. */
+  spot?: boolean;
+}
+
+export interface DeployConfig {
+  env: string;
+  account: string;
+  /** The hub (dashboard, API, data): us-east-1. */
+  hubRegion: string;
+  /** Optional custom domain for the dashboard; without it the CloudFront address is used. */
+  domain?: { name: string; certificateArn: string };
+  oidc: { issuer: string; clientId: string; scopes?: string; groupsClaim?: string; viewerGroups?: string[]; adminGroups?: string[] };
+  scanners: ScannerSpec[];
+  /** The scanner used for rechecks (a pass id). Default "us". */
+  homePass?: string;
+  /** EventBridge Scheduler: when the full sweep runs (in `timezone`), or null for none. */
+  schedule?: { sweep: string; timezone: string } | null;
+  /** "instance" (a t4g.nano NAT instance, cheapest) or "gateway" (managed NAT gateway). */
+  nat?: "instance" | "gateway";
+  /** Gets the alarm and budget emails. */
+  alertEmail?: string;
+  /** Monthly budget alert in USD (0 = none). */
+  budgetUsd?: number;
+  /** A prebuilt scanner image (ECR URI with tag). Without it, CDK builds scanner.Dockerfile on deploy. */
+  scannerImage?: string;
+  /** Recorded on every scan, e.g. a git commit. */
+  imageVersion?: string;
+}
+
+const ID = /^[a-z][a-z0-9]{1,11}$/;
+
+export function validate(c: DeployConfig): DeployConfig {
+  const errs: string[] = [];
+  if (!ID.test(c.env)) errs.push("env: 2–12 lowercase letters or digits, starting with a letter");
+  if (!/^\d{12}$/.test(c.account)) errs.push("account: the 12-digit AWS account id");
+  if (!c.hubRegion) errs.push("hubRegion is required");
+  if (!c.oidc?.issuer || !c.oidc?.clientId) errs.push("oidc.issuer and oidc.clientId are required");
+  if (!c.scanners?.length) errs.push("scanners: at least one");
+  const ids = new Set<string>(), passes = new Set<string>();
+  for (const s of c.scanners ?? []) {
+    if (!ID.test(s.id)) errs.push(`scanner id "${s.id}": 2–12 lowercase letters or digits`);
+    if (ids.has(s.id)) errs.push(`scanner id "${s.id}" is used twice`);
+    if (passes.has(s.passId)) errs.push(`two scanners scan as "${s.passId}"`);
+    if (!["us", "california", "eu"].includes(s.passId)) errs.push(`scanner ${s.id}: passId must be us, california or eu`);
+    ids.add(s.id); passes.add(s.passId);
+  }
+  if (c.homePass && !passes.has(c.homePass)) errs.push(`homePass "${c.homePass}" has no scanner`);
+  if (c.domain && !c.domain.certificateArn.includes(":us-east-1:")) errs.push("domain.certificateArn must be an ACM certificate in us-east-1 (CloudFront needs that)");
+  if (errs.length) throw new Error(`Deployment settings are not valid:\n- ${errs.join("\n- ")}`);
+  return c;
+}
+
+export function loadConfig(env: string, dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "environments")): DeployConfig {
+  const file = path.join(dir, `${env}.json`);
+  if (!fs.existsSync(file)) throw new Error(`No settings for "${env}": create ${file} from example.json (docs/DEPLOYMENT.md §3)`);
+  return validate(JSON.parse(fs.readFileSync(file, "utf8")));
+}
+
+/** Names fixed in advance, so the hub and the scanner stacks can refer to each other without stack outputs. */
+export const names = (c: Pick<DeployConfig, "env" | "account">) => {
+  const p = `ccm-${c.env}`;
+  return {
+    prefix: p,
+    hubBucket: `${p}-hub-${c.account}`,
+    reportsQueue: `${p}-scan-reports`,
+    oidcSecret: `${p}/oidc`,
+    apiFunction: `${p}-api`,
+    tasksFunction: `${p}-tasks`,
+    ingestFunction: `${p}-ingest`,
+    jobsQueue: (id: string) => `${p}-${id}-jobs.fifo`,
+    nowQueue: (id: string) => `${p}-${id}-now.fifo`,
+    cluster: (id: string) => `${p}-${id}`,
+    taskFamily: (id: string) => `${p}-scanner-${id}`,
+    taskRole: (id: string) => `${p}-${id}-scanner-task`,
+    execRole: (id: string) => `${p}-${id}-scanner-exec`,
+    dlqRole: (id: string) => `${p}-${id}-dlq-forwarder`,
+    parameter: (id: string) => `/${p}/scanners/${id}`,
+  };
+};

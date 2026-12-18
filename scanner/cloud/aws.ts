@@ -185,14 +185,23 @@ export async function senderCheckFromEnv(env = process.env): Promise<SenderCheck
   if (!env.SCANNER_ROLES) return undefined;
   const map = JSON.parse(env.SCANNER_ROLES) as Record<string, string[]>;
   const iam = new IAMClient({ region: env.AWS_REGION || "us-east-1" });
-  const ids = new Map<string, Set<string>>();
-  for (const [scanner, roles] of Object.entries(map)) {
+  const ids = new Map<string, { set: Set<string>; at: number }>();
+  const resolve = async (scanner: string) => {
     const set = new Set<string>();
-    for (const RoleName of roles) {
+    for (const RoleName of map[scanner] ?? []) {
       try { const r = await iam.send(new GetRoleCommand({ RoleName })); if (r.Role?.RoleId) set.add(r.Role.RoleId); } catch (e: any) { console.warn(`Role ${RoleName} not found yet: ${e?.message || e}`); }
     }
-    ids.set(scanner, set);
-  }
-  // SenderId for a role session is "<RoleId>:<session name>".
-  return (scannerId, senderId) => !!senderId && !!ids.get(scannerId)?.has(senderId.split(":")[0]);
+    ids.set(scanner, { set, at: Date.now() });
+    return set;
+  };
+  for (const scanner of Object.keys(map)) await resolve(scanner);
+  // SenderId for a role session is "<RoleId>:<session name>". A scanner deployed (or its roles
+  // replaced) after this function started is looked up again, at most every 5 minutes.
+  return async (scannerId, senderId) => {
+    if (!senderId || !(scannerId in map)) return false;
+    const roleId = senderId.split(":")[0];
+    let hit = ids.get(scannerId);
+    if (!hit?.set.has(roleId) && (!hit || Date.now() - hit.at > 5 * 60_000)) hit = { set: await resolve(scannerId), at: Date.now() };
+    return hit.set.has(roleId);
+  };
 }

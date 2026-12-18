@@ -1,0 +1,17 @@
+node_modules
+dist
+data
+cdk.out
+infra/cdk.out
+.git
+.env*
+coverage
+*.log
+tests
+docs
+src
+infra
+cdk.context.json
+scripts
+.claude
+*.md

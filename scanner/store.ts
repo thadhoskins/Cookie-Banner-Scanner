@@ -22,6 +22,8 @@ const genFile = () => dir("latest", ".generation");
 function bumpLatest() {
   fs.writeFileSync(genFile(), `${Date.now()}.${randomUUID()}`);
 }
+/** After files under latest/ change outside this module (a data import). */
+export function invalidateLatest() { fs.mkdirSync(dir("latest"), { recursive: true }); bumpLatest(); latestCache = null; }
 let latestCache: { gen: string; dirKey: string; scans: SiteScan[] } | null = null;
 
 function readJson<T>(file: string): T | null {

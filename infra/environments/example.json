@@ -1,0 +1,24 @@
+{
+  "env": "dev",
+  "account": "123456789012",
+  "hubRegion": "us-east-1",
+  "domain": null,
+  "oidc": {
+    "issuer": "https://idp.example.com/oauth2/default",
+    "clientId": "replace-with-client-id",
+    "scopes": "openid profile email groups",
+    "groupsClaim": "groups",
+    "viewerGroups": ["cookie-monitor-viewers", "cookie-monitor-admins"],
+    "adminGroups": ["cookie-monitor-admins"]
+  },
+  "scanners": [
+    { "id": "us", "passId": "us", "region": "us-east-1", "maxTasks": 4 },
+    { "id": "ca", "passId": "california", "region": "us-west-1", "maxTasks": 4 },
+    { "id": "eu", "passId": "eu", "region": "eu-central-1", "maxTasks": 4 }
+  ],
+  "homePass": "us",
+  "schedule": { "sweep": "cron(17 3 ? * MON *)", "timezone": "America/Chicago" },
+  "nat": "instance",
+  "alertEmail": "privacy-ops@example.com",
+  "budgetUsd": 75
+}

@@ -22,11 +22,11 @@ const finished = (run: RunInfo, siteId: string) => run.completed.includes(siteId
  * Who may report for which scanner. Ingest checks each message's SQS SenderId against this:
  * a report naming scanner "eu" must come from the eu scanner's roles. Omit to skip the check.
  */
-export type SenderCheck = (scannerId: string, senderId: string | undefined) => boolean;
+export type SenderCheck = (scannerId: string, senderId: string | undefined) => boolean | Promise<boolean>;
 
 export async function applyReportText(deps: HubDeps, text: string, senderId?: string, check?: SenderCheck): Promise<IngestOutcome> {
   const r = parseReport(text);
-  if (check && !check(r.scanner, senderId)) return { applied: false, note: `Rejected: ${r.type} for scanner ${r.scanner} from an unexpected sender (${senderId ?? "unknown"})` };
+  if (check && !(await check(r.scanner, senderId))) return { applied: false, note: `Rejected: ${r.type} for scanner ${r.scanner} from an unexpected sender (${senderId ?? "unknown"})` };
   return applyReport(deps, r);
 }
 

@@ -9,3 +9,10 @@ coverage/
 
 # Local site lists, scan results and evidence (never commit)
 data/
+
+# CDK output and per-environment deployment settings (account ids, domains, IdP): keep them
+# where your team keeps deployment config. infra/environments/example.json is the template.
+cdk.out/
+infra/environments/*.json
+!infra/environments/example.json
+cdk.context.json

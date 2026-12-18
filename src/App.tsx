@@ -4,6 +4,7 @@ import {
   Play, RefreshCw, Square, Upload, WifiOff, XCircle,
 } from "lucide-react";
 import { LocalScanProvider, LocationBadge, RunIndicator, ScanNowButton } from "./LocalScan";
+import { CloudScanButton, CloudScanForm, UserMenu, type CloudMeta, type UserT } from "./CloudScan";
 
 // ------------------------------------------------------------------ types (mirror scanner/types.ts)
 
@@ -17,7 +18,7 @@ interface Jurisdiction { id: string; name: string; regime: string; scenarios: st
 interface Pass { id: string; label: string; network: string; jurisdiction: string }
 interface HealthEvent { at: string; source: "scan" | "quick-check" | "recheck" | "manual"; outcome: "ok" | "fail" | "neutral"; jurisdiction?: string; runId?: string; tags: string[]; detail?: string }
 interface Health { siteId?: string; state: "active" | "failing" | "dead"; failures: number; firstFailureAt?: string; lastFailureAt?: string; lastOkAt?: string; deadSince?: string; deadBy?: "auto" | "manual"; deadReason?: string; restoredAt?: string; events?: HealthEvent[] }
-interface Meta { siteCount?: number; deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; quickCheck?: boolean; dead?: HealthRulesT }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean }
+interface Meta { siteCount?: number; deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; quickCheck?: boolean; dead?: HealthRulesT }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean; cloud?: CloudMeta; user?: UserT }
 interface FlatFinding { cookie?: { pattern: string; platform?: string }; siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string; confidence: Confidence; counted: boolean }
 interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string; confidence?: Confidence }
 interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; kbMatch?: string; kbHint?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
@@ -57,6 +58,8 @@ interface Run { id: string; passId: string; jurisdiction: string; startedAt: str
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(url, init);
   const body = await r.json().catch(() => ({}));
+  // Cloud mode: the session ended; sign in again and come back here.
+  if (r.status === 401 && body.login) { window.location.href = `${body.login}?next=${encodeURIComponent(location.pathname + location.hash)}`; throw new Error("Sign in to continue"); }
   // The page is reloaded from disk after a git pull, but the server keeps running the old code until restarted.
   if (r.status === 404 && body.error === "Unknown API route") throw new Error("The server is running older code than this page. Restart it: press Ctrl+C in the server window, then run npm run dev again (or npm run build, then npm start).");
   if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
@@ -376,7 +379,10 @@ export default function App() {
                 <RunIndicator />
                 <ScanNowButton totalSites={meta.data?.siteCount} deadSites={meta.data?.deadSites} defaultQuickCheck={meta.data?.settings.quickCheck ?? true} defaultMaxPages={meta.data!.settings.maxPages} compact />
               </>
-            ) : meta.data?.activeRun && <a href="#/runs" className="inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
+            ) : <>
+              {meta.data?.activeRun && <a href="#/runs" className="inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
+              <UserMenu user={meta.data?.user} />
+            </>}
             <div role="group" aria-label="Which findings count toward status" className="inline-flex overflow-hidden rounded border border-zinc-300"
               title="All findings: any high finding makes a site non-compliant. Confirmed only: findings that are likely, need a check by hand, or are about configuration or the scanner don't count; a site with only those is Needs review.">
               {([["all", "All findings"], ["confirmed", "Confirmed only"]] as const).map(([k, l]) => (
@@ -598,6 +604,7 @@ function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initialJ?: s
         </div>
         <div className="flex items-start gap-2">
           {meta.localMode && <ScanNowButton siteId={s.id} siteName={s.name} defaultMaxPages={s.maxPages ?? meta.settings.maxPages} label="Scan this site" />}
+          {meta.cloud && <CloudScanButton siteId={s.id} label="Scan this site" user={meta.user} />}
           {meta.jurisdictions.map((x) => (
             <button key={x.id} disabled={!row.results[x.id]} onClick={() => { setJ(x.id); setRunOverride(null); }}
               className={`rounded-lg border px-3 py-2 text-left disabled:opacity-40 ${cur === x.id ? "border-zinc-900 bg-white shadow-sm" : "border-zinc-200 bg-white"}`}>
@@ -678,7 +685,7 @@ function HealthPanel({ meta, siteId, onChange }: { meta: Meta; siteId: string; o
         {d.state === "dead" && <span className="text-xs text-zinc-700">since {fmtDate(d.deadSince)}. Passes skip this site.</span>}
         {d.state === "failing" && <span className="text-xs text-zinc-700">since {fmtDate(d.firstFailureAt)}. Marked dead after {rules.failures} failures in a row{rules.days > 0 ? ` over ${rules.days}+ days` : ""}.</span>}
         <span className="ml-auto flex flex-wrap gap-2">
-          {meta.localMode && <button type="button" className={btn} disabled={!!busy} onClick={recheck} title="One plain request, then a browser load if the site answers. Restores a dead site that works again.">
+          {(meta.localMode || meta.cloud) && <button type="button" className={btn} disabled={!!busy} onClick={recheck} title={meta.cloud ? "A scan from the home scanner (a plain request, then the browser). Restores a dead site that works again." : "One plain request, then a browser load if the site answers. Restores a dead site that works again."}>
             <RefreshCw size={12} className={busy === "recheck" ? "animate-spin" : ""} /> {busy === "recheck" ? "Rechecking…" : "Recheck now"}</button>}
           {d.state !== "dead" && <button type="button" className={btn} disabled={!!busy} onClick={markDead}><Ban size={12} /> Mark as dead</button>}
           {d.state === "dead" && <button type="button" className={btn} disabled={!!busy} onClick={restore}><Play size={12} /> Bring back</button>}
@@ -1234,6 +1241,7 @@ function RunsView({ meta }: { meta: Meta }) {
   const run = active.data;
   return (
     <div className="space-y-4">
+      {meta.cloud ? <Card title="Start a scan"><CloudScanForm cloud={meta.cloud} user={meta.user} defaultMaxPages={meta.settings.maxPages} onStarted={(id) => { setActiveId(id); runs.reload(); }} /></Card> :
       <Card title="Start a pass">
         <ol className="mb-3 list-decimal space-y-0.5 pl-5 text-sm text-zinc-700">
           {meta.passes.map((p) => <li key={p.id}><span className="font-medium">{p.label.replace(/^\d+\.\s*/, "")}</span> → {meta.jurisdictions.find((j) => j.id === p.jurisdiction)?.name}. Network: {p.network}.</li>)}
@@ -1254,7 +1262,8 @@ function RunsView({ meta }: { meta: Meta }) {
           </div>
         )}
         {msg && <p className="mt-2 text-sm text-[#a12324]">{msg}</p>}
-      </Card>
+      </Card>}
+      {meta.cloud && msg && <p className="text-sm text-[#a12324]">{msg}</p>}
       {run && (
         <Card title={`Run ${run.id}`} right={<span className="text-xs">{run.state}{run.state === "running" && <button onClick={() => cancel(run.id)} className="ml-2 inline-flex items-center gap-1 rounded border border-zinc-300 px-2 py-0.5"><Square size={10} /> Stop</button>}</span>}>
           <div className="mb-2 text-sm">{run.completed.length} / {run.siteIds.length} sites done{run.failed.length ? ` · ${run.failed.length} failed` : ""}</div>
@@ -1276,7 +1285,7 @@ function RunsView({ meta }: { meta: Meta }) {
                   <td className="px-2 tabular-nums">{r.completed.length}/{r.siteIds.length}</td>
                   <td className="px-2 text-xs text-zinc-600">{r.egress?.country ?? ""}{r.egress?.region ? `-${r.egress.region}` : ""}</td>
                   <td className="px-2 text-right">
-                    {(r.state === "paused" || r.state === "cancelled" || r.state === "failed") && !activeId && <button onClick={() => resume(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Resume</button>}
+                    {(r.state === "paused" || (!meta.cloud && (r.state === "cancelled" || r.state === "failed"))) && !activeId && <button onClick={() => resume(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Resume</button>}
                     {r.state === "running" && r.id !== activeId && <button onClick={() => setActiveId(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Watch</button>}
                   </td>
                 </tr>
@@ -1315,7 +1324,7 @@ function TagChip({ tag, info, on, count, onClick }: { tag: string; info: ReachRe
 }
 
 interface CheckRow { siteId: string; url: string; name: string; result: "answers" | "no-answer" | "down" | "back" | "answers-manual" | "still-dead"; detail: string; state: Health["state"]; failures: number; change?: string; at: string }
-interface CheckJob { id: string; scope: "active" | "dead"; state: "running" | "done" | "failed" | "cancelled"; startedAt: string; finishedAt?: string; total: number; rows: CheckRow[]; error?: string }
+interface CheckJob { id: string; scope: "active" | "dead"; state: "running" | "done" | "failed" | "cancelled"; startedAt: string; finishedAt?: string; total: number; rows: CheckRow[]; error?: string; runIds?: string[] }
 const CHECK_RESULT: Record<CheckRow["result"], { label: string; cls: string }> = {
   answers: { label: "Answers", cls: "text-[#006c10]" },
   "no-answer": { label: "No answer (browser will try)", cls: "text-[#7a5200]" },
@@ -1371,17 +1380,18 @@ function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadC
       </header>
       {open && <div id="reach-checks-body" className="p-4">
       <div className="flex flex-wrap items-center gap-3">
-        <button type="button" className={btn} disabled={running || !meta.localMode} onClick={() => start("active")}
+        <button type="button" className={btn} disabled={running || !(meta.localMode || meta.cloud)} onClick={() => start("active")}
           title="One plain request to every active site from this machine. Sites whose name doesn't resolve or that refuse connections count a failure.">
           <Globe size={14} /> Check reachability</button>
-        <button type="button" className={btn} disabled={running || !meta.localMode || deadCount === 0} onClick={() => start("dead")}
+        <button type="button" className={btn} disabled={running || !(meta.localMode || meta.cloud) || deadCount === 0} onClick={() => start("dead")}
           title="For each dead site: a plain request, then a browser load if it answers. Sites that work again are restored.">
           <RefreshCw size={14} /> Recheck dead sites ({deadCount})</button>
         {running && <button type="button" className="text-xs text-sky-700" onClick={() => api("/api/reachability/check/cancel", { method: "POST" })}>Stop</button>}
         <span className="text-xs text-zinc-500">A site is marked dead after {rules.failures} failed scans or checks in a row{rules.days > 0 ? `, spread over at least ${rules.days} day${rules.days === 1 ? "" : "s"}` : ""}. Passes skip dead sites; they keep their history.</span>
       </div>
       {err && <p className="mt-2 text-xs text-[#a12324]">{err}</p>}
-      {job && (
+      {job?.runIds && <p className="mt-2 text-xs text-zinc-700">Recheck of {job.total} dead site(s) queued as a scan from the home scanner ({job.runIds.join(", ")}). Sites that work again are restored when the results arrive; see <a className="text-sky-700" href="#/runs">Scans</a>.</p>}
+      {job && !job.runIds && (
         <div className="mt-3 rounded bg-zinc-50 p-2.5 text-xs">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span className="font-medium">{jobName}: {running ? `${job.rows.length} of ${job.total}…` : `${job.state}, ${job.rows.length} of ${job.total}`}</span>
@@ -1627,6 +1637,7 @@ function ImportView({ meta }: { meta: Meta }) {
             <span><b className="tabular-nums">{p.unchanged}</b> unchanged</span>
             {p.mode === "replace" && <span className={p.removed.length ? "text-[#a12324]" : ""}><b className="tabular-nums">{p.removed.length}</b> removed</span>}
             <span className="text-zinc-500">→ {p.sites.length} site(s) in the list</span>
+            {preview.saved && p.added.length > 0 && meta.cloud && <span className="ml-auto"><CloudScanButton label={`Scan the new site${p.added.length === 1 ? "" : "s"}`} user={meta.user} /></span>}
             {preview.saved && p.added.length > 0 && meta.localMode && (
               <span className="ml-auto"><ScanNowButton initialScope="new" label={`Scan the ${p.added.length} new site${p.added.length === 1 ? "" : "s"}`} totalSites={p.sites.length}
                 defaultMaxPages={meta.settings.maxPages} defaultQuickCheck={meta.settings.quickCheck ?? true} /></span>
