@@ -1,4 +1,12 @@
 import { parseOneTrustHost } from "./hosts";
+import {
+  classifyUnknownCookie,
+  isUnknownCookie,
+  parseInventoryCookie,
+  toUnknownCookieRow,
+  type InventoryCookie,
+  type UnknownCookieRow,
+} from "./cookies";
 import { needsScriptPublish, parseInstant, parsePublishStatus, type ScriptPublishRow } from "./scripts";
 import { buildSchedulePayload, type DomainRef, type ScheduleInput, type SchedulePayloadItem } from "./schedule";
 
@@ -296,7 +304,7 @@ export async function getScanDelta(
   domainId: string,
   scanId: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ addedCookieCount: number; removedCookieCount: number }> {
+): Promise<{ addedCookieCount: number; removedCookieCount: number; addedCookies: InventoryCookie[] }> {
   const token = await accessToken(config, fetchImpl);
   const url = `${origin(config.host)}/api/cmp/v1/webscans/domains/${encodeURIComponent(domainId)}/scans/${encodeURIComponent(scanId)}/scandelta`;
   const response = await request(
@@ -308,9 +316,171 @@ export async function getScanDelta(
     throw new OneTrustError(`Could not load scan delta. ${await errorMessage(response)}`, response.status);
   }
   const body = (await response.json()) as { addedCookies?: unknown; removedCookies?: unknown };
-  const added = Array.isArray(body.addedCookies) ? body.addedCookies.length : 0;
+  const addedRaw = Array.isArray(body.addedCookies) ? body.addedCookies : [];
   const removed = Array.isArray(body.removedCookies) ? body.removedCookies.length : 0;
-  return { addedCookieCount: added, removedCookieCount: removed };
+  const addedCookies = addedRaw.map(parseInventoryCookie).filter((cookie): cookie is InventoryCookie => cookie != null);
+  return { addedCookieCount: addedCookies.length || addedRaw.length, removedCookieCount: removed, addedCookies };
+}
+
+export async function listCookiesByFilter(
+  config: OneTrustConfig,
+  options: {
+    cookieName?: string;
+    status?: string[];
+    pageSize?: number;
+    maxPages?: number;
+  } = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<InventoryCookie[]> {
+  const token = await accessToken(config, fetchImpl);
+  const cookies: InventoryCookie[] = [];
+  let page = 0;
+  let totalPages = 1;
+  const pageSize = options.pageSize ?? 100;
+  const maxPages = options.maxPages ?? 30;
+  while (page < totalPages && page < maxPages) {
+    const url = new URL(`${origin(config.host)}/api/cmp/v1/webscans/languages/en/cookies/filter`);
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("size", String(pageSize));
+    url.searchParams.set("sortBy", "cookieName");
+    url.searchParams.set("direction", "asc");
+    if (options.cookieName) url.searchParams.set("cookieName", options.cookieName);
+    const response = await request(
+      url.toString(),
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          status: options.status ?? [],
+          source: [],
+          lifespan: [],
+          categories: [],
+          domainCategoryOverrides: [],
+          domains: [],
+        }),
+      },
+      fetchImpl,
+    );
+    if (!response.ok) {
+      throw new OneTrustError(`Could not list cookies. ${await errorMessage(response)}`, response.status);
+    }
+    const body = (await response.json()) as { content?: unknown; totalPages?: unknown };
+    const content = Array.isArray(body.content) ? body.content : [];
+    for (const entry of content) {
+      const cookie = parseInventoryCookie(entry);
+      if (cookie) cookies.push(cookie);
+    }
+    totalPages = typeof body.totalPages === "number" ? body.totalPages : page + 1;
+    page += 1;
+  }
+  return cookies;
+}
+
+async function findSimilarCategorizedCookies(
+  config: OneTrustConfig,
+  cookieName: string,
+  fetchImpl: typeof fetch,
+  cache: Map<string, InventoryCookie[]>,
+): Promise<InventoryCookie[]> {
+  const key = cookieName.toLowerCase();
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const matches = await listCookiesByFilter(
+    config,
+    { cookieName, status: ["REVIEWED"], pageSize: 20, maxPages: 1 },
+    fetchImpl,
+  );
+  const categorized = matches.filter((cookie) => !isUnknownCookie(cookie));
+  cache.set(key, categorized);
+  return categorized;
+}
+
+/**
+ * Unknown / uncategorized cookies with a suggested category.
+ * Uses OneTrust inventory (NEW + Unknown), similar reviewed cookies, and a known-cookie catalog
+ * (live Cookiepedia web lookup is Cloudflare-blocked).
+ */
+export async function listUnknownCookies(
+  config: OneTrustConfig,
+  fetchImpl: typeof fetch = fetch,
+): Promise<UnknownCookieRow[]> {
+  const websites = await listWebsites(config, fetchImpl);
+  const websiteById = new Map(websites.map((site) => [site.domainId.toLowerCase(), site]));
+  const websiteByName = new Map(websites.map((site) => [site.domainName.toLowerCase(), site]));
+
+  const inventory = await listCookiesByFilter(config, { status: ["NEW"], pageSize: 100, maxPages: 30 }, fetchImpl);
+  const unknownFromInventory = inventory.filter((cookie) => isUnknownCookie(cookie));
+
+  // Also pull newly added unknowns from each site's latest completed scan delta.
+  const fromScans: InventoryCookie[] = [];
+  for (let index = 0; index < websites.length; index += SCRIPT_CONCURRENCY) {
+    const slice = websites.slice(index, index + SCRIPT_CONCURRENCY);
+    await Promise.all(
+      slice.map(async (site) => {
+        try {
+          const latest = await getLatestCompletedScan(config, site.domainId, fetchImpl);
+          if (!latest) return;
+          const delta = await getScanDelta(config, site.domainId, latest.scanId, fetchImpl);
+          for (const cookie of delta.addedCookies) {
+            if (!isUnknownCookie(cookie)) continue;
+            fromScans.push({
+              ...cookie,
+              domains: cookie.domains.length > 0 ? cookie.domains : [site.domainName],
+              domainIds: cookie.domainIds.length > 0 ? cookie.domainIds : [site.domainId],
+              discoveredAt: cookie.discoveredAt || latest.crawlEndDt || site.lastScannedDate,
+              isNewFound: true,
+            });
+          }
+        } catch {
+          // Skip domains that fail scan/delta lookups; inventory NEW rows still cover many cases.
+        }
+      }),
+    );
+  }
+
+  const merged = new Map<string, InventoryCookie>();
+  for (const cookie of [...unknownFromInventory, ...fromScans]) {
+    const key = `${cookie.cookieName.toLowerCase()}|${cookie.host.toLowerCase()}|${(cookie.domainIds[0] || cookie.domains[0] || "").toLowerCase()}`;
+    const existing = merged.get(key);
+    if (!existing) {
+      merged.set(key, cookie);
+      continue;
+    }
+    // Prefer the row with a discovery date / cookie id.
+    if (!existing.discoveredAt && cookie.discoveredAt) merged.set(key, cookie);
+    else if (!existing.cookieId && cookie.cookieId) merged.set(key, { ...existing, cookieId: cookie.cookieId });
+  }
+
+  const similarCache = new Map<string, InventoryCookie[]>();
+  const rows: UnknownCookieRow[] = [];
+  for (const cookie of merged.values()) {
+    const similar = await findSimilarCategorizedCookies(config, cookie.cookieName, fetchImpl, similarCache);
+    const suggestion = classifyUnknownCookie(cookie, similar);
+    const domainId = cookie.domainIds[0] ?? null;
+    const site =
+      (domainId ? websiteById.get(domainId.toLowerCase()) : undefined) ||
+      (cookie.domains[0] ? websiteByName.get(cookie.domains[0].toLowerCase()) : undefined) ||
+      (cookie.host ? websiteByName.get(cookie.host.toLowerCase()) : undefined);
+    rows.push(
+      toUnknownCookieRow(cookie, suggestion, {
+        domainId: site?.domainId ?? domainId,
+        domainName: site?.domainName ?? cookie.domains[0] ?? cookie.host ?? "—",
+        discoveredAt: cookie.discoveredAt || site?.lastScannedDate || null,
+      }),
+    );
+  }
+
+  rows.sort((a, b) => {
+    const aTime = parseInstant(a.discoveredAt) ?? 0;
+    const bTime = parseInstant(b.discoveredAt) ?? 0;
+    if (aTime !== bTime) return bTime - aTime;
+    return a.cookieName.localeCompare(b.cookieName);
+  });
+  return rows;
 }
 
 function emptyDeltaFields(): Pick<

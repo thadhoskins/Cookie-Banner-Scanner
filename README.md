@@ -1,9 +1,10 @@
 # Cookie Consent tools
 
-Two tabs:
+Three tabs:
 
 1. **Scan schedules** — sets every website in OneTrust Cookie Consent to one scan per month. The Cookie Consent app has no bulk monthly schedule, so this app calls `POST /api/cmp/v1/webscans/domains/schedule` with `intervalType` `MONTH` and `timeInterval` `1`.
 2. **Script publish** — loads each website’s script publish status and date (`GET /api/cmp/v1/domains/{domainId}/script-details`), then cookie deltas for every completed scan after that publish (`.../scans/{scanId}/scandelta`). Each delta is vs the previous scan only, so counts are summed across post-publish scans. New cookies do not appear in the banner until publish; **Needs publish** when the script is unpublished or those aggregated adds/removes are non-zero.
+3. **Unknown cookies** — lists cookies still in Unknown / NEW, suggests a OneTrust category (`C0001`–`C0005`) from similar reviewed cookies in your tenant and a known-cookie catalog, and shows discovery time plus the reason for the suggestion. Suggestions are advisory; apply them in OneTrust Categorizations after review.
 
 ## Secrets
 

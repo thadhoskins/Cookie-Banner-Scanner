@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseOneTrustHost } from "./hosts";
-import { clearTokenCache, listWebsiteScripts, listWebsites, scheduleWebsites, type OneTrustConfig } from "./onetrust";
+import {
+  clearTokenCache,
+  listUnknownCookies,
+  listWebsiteScripts,
+  listWebsites,
+  scheduleWebsites,
+  type OneTrustConfig,
+} from "./onetrust";
 import { buildSchedulePayload, needsMonthlySchedule, parseScheduleBody, staggeredScanDate, STAGGER_DAYS } from "./schedule";
 
 const NOW = new Date("2026-12-18T16:00:00.000Z");
@@ -304,6 +311,108 @@ describe("OneTrust client", () => {
     assert.equal(scripts[0]?.latestScanId, scanLate);
     assert.equal(scripts[0]?.deltaError, null);
     assert.deepEqual(deltaCalls, [scanEarly, scanLate]);
+  });
+
+  it("lists unknown cookies with suggested categories and discovery dates", async () => {
+    clearTokenCache();
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/oauth/token")) {
+        return new Response(JSON.stringify({ access_token: "token-6", expires_in: 3600, "ot-scopes": "COOKIE" }), { status: 200 });
+      }
+      if (url.includes("/api/cmp/v1/webscans?") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            totalPages: 1,
+            content: [
+              {
+                domainId: DOMAIN,
+                domainName: "example.com",
+                status: "COMPLETED",
+                lastScannedDate: "2026-12-18T12:00:00Z",
+                orgName: "Org",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/cookies/filter") && method === "POST") {
+        const cookieName = new URL(url).searchParams.get("cookieName");
+        if (cookieName === "_ga") {
+          return new Response(
+            JSON.stringify({
+              totalPages: 1,
+              content: [
+                {
+                  cookieId: "11111111-1111-4111-8111-111111111111",
+                  cookieName: "_ga",
+                  host: "other.example.com",
+                  displayGroupName: "Performance",
+                  categoryId: "C0002",
+                  status: "REVIEWED",
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            totalPages: 1,
+            content: [
+              {
+                cookieId: "22222222-2222-4222-8222-222222222222",
+                cookieName: "_ga",
+                host: "example.com",
+                displayGroupName: "Unknown",
+                status: "NEW",
+                domains: ["example.com"],
+                domainCookieCategoryList: [{ domainId: DOMAIN }],
+                createdDate: "2026-12-17T09:00:00Z",
+              },
+              {
+                cookieId: "33333333-3333-4333-8333-333333333333",
+                cookieName: "brand_new_widget",
+                host: "widgets.example.com",
+                displayGroupName: "Unknown",
+                status: "NEW",
+                description: "Stores language preference",
+                domains: ["example.com"],
+                domainCookieCategoryList: [{ domainId: DOMAIN }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes(`/domains/${DOMAIN}/scans`) && !url.includes("/scandelta")) {
+        return new Response(
+          JSON.stringify({
+            totalPages: 1,
+            content: [{ scanId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", crawlEndDt: "2026-12-18T12:00:00Z", status: "COMPLETED" }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/scandelta")) {
+        return new Response(JSON.stringify({ addedCookies: [], removedCookies: [] }), { status: 200 });
+      }
+      throw new Error(`Unexpected ${method} ${url}`);
+    };
+
+    const rows = await listUnknownCookies(config, fetchImpl);
+    assert.ok(rows.length >= 2);
+    const ga = rows.find((row) => row.cookieName === "_ga");
+    assert.ok(ga);
+    assert.equal(ga?.suggestedCategoryId, "C0002");
+    assert.equal(ga?.suggestionSource, "onetrust-similar");
+    assert.equal(ga?.discoveredAt, "2026-12-17T09:00:00Z");
+    const widget = rows.find((row) => row.cookieName === "brand_new_widget");
+    assert.ok(widget);
+    assert.equal(widget?.suggestedCategoryId, "C0003");
+    assert.match(widget?.suggestionReason ?? "", /preference|functional/i);
   });
 
   it("errors when a newer lastScannedDate has no dated completed scan after publish", async () => {
