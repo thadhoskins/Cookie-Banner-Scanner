@@ -2,14 +2,21 @@
 
 Scans Trimble-owned websites in a real browser and reports whether their cookies and
 trackers behave correctly for each jurisdiction (EU opt-in, California opt-out, and a
-Texas/US reference). Where OneTrust is the consent platform, it also checks that cookies
+US baseline for comparison). Where OneTrust is the consent platform, it also checks that cookies
 behave the way OneTrust is configured. Results go to a local, sortable and filterable
 dashboard, with an issue view that shows problems shared by many sites.
 
-This is the **M0 local trial**. It runs on your own machine, stores everything as JSON
-under `data/` (git-ignored), and has no sign-in. The design is in
-[`docs/DESIGN.md`](docs/DESIGN.md); the next phase (AWS, with scanners in several
-regions) is planned in [`docs/SCANNERS.md`](docs/SCANNERS.md).
+It runs in two ways:
+
+- **Locally** (the M0 trial): on your own machine, with everything stored as JSON under
+  `data/` (git-ignored) and no sign-in. This README covers that.
+- **On AWS:** a hub in us-east-1 (the dashboard, API and data, behind company sign-in) and a
+  scanner in each location's region (US baseline in us-east-1, California in us-west-1, EU
+  in eu-central-1). See [Deploy to AWS](#deploy-to-aws).
+
+The design is in [`docs/DESIGN.md`](docs/DESIGN.md). How the hub and scanners talk is in
+[`docs/SCANNERS.md`](docs/SCANNERS.md), and how to deploy and run them in
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## What it does for each site
 
@@ -21,7 +28,7 @@ regions) is planned in [`docs/SCANNERS.md`](docs/SCANNERS.md).
    choice is remembered, and crawls the same pages.
 3. **S2 – accept.** Fresh browser. Clicks accept and crawls the same pages. This gives the
    full cookie inventory.
-4. **S3 – GPC** (California and Texas). Fresh browser with the Global Privacy Control
+4. **S3 – GPC** (California and the US baseline). Fresh browser with the Global Privacy Control
    signal on.
 5. **Banner design** (EU and California, when a banner is shown). Three short extra
    visits that never accept anything: they compare the accept and reject buttons (size,
@@ -45,7 +52,7 @@ consent implied by browsing on, closing the banner counting as accepting, a cook
 with no reject, no way to change the choice, broken links, and links to an unexpected
 page. A site's **Banner & links** tab shows what was measured. Each site gets one status per
 jurisdiction: compliant, at risk, non-compliant, not testable (blocked), not live, or
-reference (Texas, by default).
+reference (the US baseline, which is not scored).
 
 Cookie values are never stored, only their shape and a hash. The scanner never solves
 CAPTCHAs; blocked sites are flagged for admins.
@@ -161,10 +168,10 @@ Check where you appear to be at any time:
 npm run egress
 ```
 
-**1. Texas pass** (normal connection):
+**1. US pass** (normal connection, from anywhere in the US except California):
 
 ```bash
-npm run scan -- --pass texas
+npm run scan -- --pass us
 ```
 
 **2. California pass.** Connect your VPN to a California exit first:
@@ -207,7 +214,7 @@ If port 4300 is busy, the server uses the next free port and prints which one. T
 port yourself, set `PORT` in `.env`.
 
 The header shows **Scanning from** with the location this machine's internet traffic
-appears to come from, and which pass it matches (Texas, California or EU). Click it to
+appears to come from, and which pass it matches (US, California or EU). Click it to
 check again after you connect or disconnect the VPN. **Scan now** in the header, and
 **Scan this site** on a site's page, start a pass from this machine. Start is disabled
 when the location matches no pass. These controls are for local trials only: they go
@@ -425,7 +432,7 @@ challenge; a not-found page) and scan them with real Chromium. They need no inte
 ## Configuration
 
 See `.env.example`. Common settings: `MAX_PAGES`, `SCAN_CONCURRENCY`, `SETTLE_MS`,
-`BROWSER_CHANNEL`, `HEADFUL`, and `JURISDICTION_US_TX_REGIME=opt-out` to score Texas.
+`BROWSER_CHANNEL` and `HEADFUL`.
 `DARK_PATTERN_CHECKS=false` skips the three banner-design visits, and `LINK_CHECKS=false`
 skips opening links, for a faster scan. `QUICK_CHECK=false` turns off the quick check before
 a pass. `DEAD_AFTER_FAILURES` (default 3) and `DEAD_AFTER_DAYS` (default 2) set when a site
@@ -435,8 +442,26 @@ The cookie knowledge base is the Open Cookie Database (`kb/ocd-cookies.json`,
 Apache-2.0), plus Privacy-owned overrides in `kb/overrides.json`. The tracker list is in
 `kb/trackers.json`. Refresh the database with `npm run kb:update`.
 
+## Deploy to AWS
+
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) is the complete guide: account preparation, the
+settings file, sign-in with TID or Okta, the scanner image, deploy order, smoke test,
+operations, updates, costs, teardown and troubleshooting. In short:
+
+```bash
+cp infra/environments/example.json infra/environments/dev.json   # then edit it
+npm ci && npm test && npm run build:cloud
+npm run cdk -- bootstrap aws://<account>/us-east-1 aws://<account>/us-west-1 aws://<account>/eu-central-1 -c env=dev
+npm run cdk -- deploy Ccm-dev-Hub -c env=dev          # then register <Url>/auth/callback with the IdP
+npm run cloud -- secret --env dev                     # the IdP client secret
+npm run cdk -- deploy "Ccm-dev-Scanner-*" -c env=dev
+```
+
+Data from a local trial can be moved in with `npm run cloud -- push-data --env dev`.
+
 ## Not in this milestone
 
-There is no model-assisted review yet (the vendor is still to be decided), no sign-in,
-no OneTrust API import, no removal of findings by the Privacy team, and no database.
+There is no model-assisted review yet (the vendor is still to be decided), no OneTrust API
+import, and no removal of findings by the Privacy team. Sign-in exists only in the AWS
+deployment.
 See `docs/DESIGN.md` §10.

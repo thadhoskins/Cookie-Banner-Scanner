@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.18)
+# Cookie Compliance Monitor — Design (Draft v0.19)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.18):**
+**Decisions so far (v0.19):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -36,7 +36,7 @@ should be confirmed or overridden.
 | Issue decisions (Phase 1) | Issues are `open` until a rescan shows them fixed. **No accept-risk.** **Only the Privacy team can remove** a finding (false positive). |
 | Owners | The current list has **owner names, not emails**, and some rows have none. Names are stored and filterable. Routing waits for a later phase. |
 | Crawl size | **Configurable** globally and per site; **default 10 pages** (§5.1a). |
-| Hosting | **AWS, serverless and cost-optimized** (§3): static dashboard on S3 + CloudFront, API on API Gateway + Lambda, DynamoDB + S3 storage, and regional scanners on Fargate Spot that scale to zero. About **$2–3/month idle** and **$15–20/month with weekly sweeps** of 500 sites. |
+| Hosting | **AWS, serverless and cost-optimized** (§3): static dashboard on S3 + CloudFront, API on API Gateway + Lambda, EFS + S3 storage (v0.19; DynamoDB in the original design), and regional scanners on Fargate Spot that scale to zero. Deployment guide: [`DEPLOYMENT.md`](DEPLOYMENT.md). About **$10/month idle** and **$20–40/month with weekly sweeps** of 500 sites as built (v0.19; the NAT for the hub functions is most of the idle cost). |
 | Retention | **Indefinite** for results and evidence (§9). |
 | Dead sites | **Marked dead after repeated failed scans** (default 3 in a row over 2+ days), **not deleted**. Passes skip them. A recheck, for one site or all, restores those that work again. People can mark a site dead by hand (§5.6a). |
 | Offline sites | **Tagged offline after 3 failed scans or checks in a row** (unreachable; `OFFLINE_AFTER_FAILURES`), with no minimum span. Dead sites are offline too. Sites and Site list **hide offline sites by default**, with a Show filter for online, offline or all. Offline sites are still scanned; one success brings them back (§5.6a). |
@@ -100,6 +100,13 @@ billed per request.
 > baseline. How the hub and scanners talk (job and report messages, queues,
 > retries, cancel, versions, security) is in [`SCANNERS.md`](SCANNERS.md), which
 > supersedes §3.4 below and "How a probe works" in §3b where they differ.
+>
+> **v0.19 (built):** the hub keeps its data as JSON files on **EFS**, mounted by the API,
+> tasks and ingest functions, instead of DynamoDB (§3.3). That keeps one store
+> implementation for local and cloud. The API runs as a zip Lambda through serverless-http.
+> Sign-in is OIDC with PKCE, done by the API. [`SCANNERS.md`](SCANNERS.md) §11 lists every
+> difference from this section, and [`DEPLOYMENT.md`](DEPLOYMENT.md) is the deployment and
+> operations guide.
 
 ```
                       Trimble users (TID / Okta, OIDC + PKCE)
@@ -177,6 +184,10 @@ worker picks it up. The ECS capacity provider strategy falls back to
 on-demand Fargate if Spot capacity is short.
 
 ### 3.3 Data in DynamoDB (single table) and S3
+
+*Superseded in v0.19: the built hub keeps this data as JSON files on EFS (SCANNERS.md §5 and
+§11). This section is kept as the design to return to if the site count grows by an order of
+magnitude.*
 
 S3 holds the full record of every scan, using the same layout as M0's
 `data/` folder. DynamoDB holds only what the dashboard queries:
@@ -1455,6 +1466,17 @@ Changed in v0.18: **Texas is dropped from planning.** It was in the trial only b
 trial machine is in Texas. The cloud has no Texas jurisdiction, scanner or override; the
 non-California US view is the US baseline from us-east-1, and C0 renames the local `US-TX`
 reference to that baseline.
+
+Built in v0.19: the **AWS deployment**.
+- The hub stack and three scanner stacks, written in CDK.
+- The scanner image.
+- OIDC sign-in with viewer and admin roles.
+- Cloud mode for the dashboard: scanner status, cloud scan controls and pre-signed screenshot links.
+- Operator commands for the secret, data moves, sweeps and rescoring.
+- [`DEPLOYMENT.md`](DEPLOYMENT.md), the deployment guide.
+
+Hub storage moved from DynamoDB to EFS (§3.3). The local `US-TX` reference is now the US
+baseline, with a one-time data migration.
 
 Built in milestones:
 

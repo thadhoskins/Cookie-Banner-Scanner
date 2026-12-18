@@ -16,3 +16,4 @@ cdk.out/
 infra/environments/*.json
 !infra/environments/example.json
 cdk.context.json
+cdk-outputs*.json

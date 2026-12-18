@@ -55,6 +55,9 @@ test("settings are checked", () => {
   assert.throws(() => validate({ ...config, account: "12" }), /12-digit/);
   assert.throws(() => validate({ ...config, scanners: [...config.scanners, { id: "us", passId: "us", region: "us-east-2" }] }), /used twice/);
   assert.throws(() => validate({ ...config, homePass: "eu", scanners: config.scanners.filter((s) => s.passId !== "eu") }), /homePass/);
+  assert.throws(() => validate({ ...config, hubEnvironment: { PUBLIC_URL: "x" } }), /set by the deployment/);
+  assert.throws(() => validate({ ...config, scanners: [{ ...config.scanners[0], environment: { AWS_REGION: "x" } }] }), /set by the deployment/);
+  assert.throws(() => validate({ ...config, hubEnvironment: { "bad-name": "x" } }), /not an environment variable name/);
   assert.throws(() => validate({ ...config, domain: { name: "x", certificateArn: "arn:aws:acm:eu-west-1:1:certificate/x" } }), /us-east-1/);
 });
 
@@ -83,24 +86,31 @@ test("hub stack", () => {
   for (const p of ["/api/*", "/auth/*", "/evidence/*"]) assert.ok(cf.includes(`"PathPattern":"${p}"`), p);
   t.hasResourceProperties("AWS::Scheduler::Schedule", { ScheduleExpression: "cron(17 3 ? * MON *)", ScheduleExpressionTimezone: "America/Chicago" });
   t.hasResourceProperties("AWS::SecretsManager::Secret", { Name: "ccm-dev/oidc" });
+  for (const f of ["ccm-dev-api", "ccm-dev-tasks", "ccm-dev-ingest"]) t.hasResourceProperties("AWS::Lambda::Function", { FunctionName: f });
   t.resourceCountIs("AWS::Budgets::Budget", 1);
   t.resourceCountIs("AWS::EC2::NatGateway", 0);
   t.resourceCountIs("AWS::EC2::Instance", 1);
+  // The NAT instance takes traffic from the VPC only: without this the functions can't reach the IdP or AWS APIs.
+  const natSg = Object.entries<any>(t.findResources("AWS::EC2::SecurityGroup")).find(([, r]) => r.Properties.GroupDescription === "Security Group for NAT instances")!;
+  const ingress = [...(natSg[1].Properties.SecurityGroupIngress ?? []), ...Object.values<any>(t.findResources("AWS::EC2::SecurityGroupIngress")).filter((r) => JSON.stringify(r.Properties.GroupId).includes(natSg[0])).map((r) => r.Properties)];
+  assert.equal(ingress.length, 1, JSON.stringify(ingress));
+  assert.deepEqual(ingress[0].CidrIp, { "Fn::GetAtt": [Object.keys(t.findResources("AWS::EC2::VPC"))[0], "CidrBlock"] });
+  assert.equal(ingress[0].IpProtocol, "-1");
 });
 
-test("hub stack with a custom domain and a NAT gateway", () => {
+test("hub stack with a custom domain, a NAT gateway and extra settings", () => {
   const app = new App();
-  const c = validate({ ...config, nat: "gateway", domain: { name: "monitor.example.com", certificateArn: "arn:aws:acm:us-east-1:123456789012:certificate/abc" } });
+  const c = validate({ ...config, nat: "gateway", hubEnvironment: { STATUS_MODE: "confirmed" }, domain: { name: "monitor.example.com", certificateArn: "arn:aws:acm:us-east-1:123456789012:certificate/abc" } });
   const t = Template.fromStack(new HubStack(app, "Hub", { env: { account: c.account, region: "us-east-1" }, config: c, root }));
   noCycles(t);
   t.resourceCountIs("AWS::EC2::NatGateway", 1);
-  t.hasResourceProperties("AWS::Lambda::Function", { Handler: "api.handler", Environment: { Variables: Match.objectLike({ PUBLIC_URL: "https://monitor.example.com" }) } });
+  t.hasResourceProperties("AWS::Lambda::Function", { Handler: "api.handler", Environment: { Variables: Match.objectLike({ PUBLIC_URL: "https://monitor.example.com", STATUS_MODE: "confirmed" }) } });
   t.hasResourceProperties("AWS::CloudFront::Distribution", { DistributionConfig: Match.objectLike({ Aliases: ["monitor.example.com"] }) });
 });
 
 test("scanner stack", () => {
   const app = new App();
-  const s = config.scanners.find((x) => x.id === "eu")!;
+  const s = { ...config.scanners.find((x) => x.id === "eu")!, environment: { NAV_TIMEOUT_MS: "60000" } };
   const t = Template.fromStack(new ScannerStack(app, "ScannerEu", { env: { account: config.account, region: s.region }, config, scanner: s, root }));
   noCycles(t);
   t.hasResourceProperties("AWS::SQS::Queue", { QueueName: "ccm-dev-eu-jobs.fifo", FifoQueue: true, RedrivePolicy: Match.objectLike({ maxReceiveCount: 3 }), VisibilityTimeout: 900 });
@@ -110,7 +120,7 @@ test("scanner stack", () => {
   for (const g of Object.values<any>(sgs)) assert.equal(g.Properties.SecurityGroupIngress, undefined, "no inbound rules");
   t.hasResourceProperties("AWS::ECS::TaskDefinition", {
     Family: "ccm-dev-scanner-eu", RuntimePlatform: { CpuArchitecture: "ARM64", OperatingSystemFamily: "LINUX" },
-    ContainerDefinitions: [Match.objectLike({ Image: config.scannerImage, Environment: Match.arrayWith([{ Name: "SCANNER_PASS", Value: "eu" }, { Name: "HUB_BUCKET", Value: "ccm-dev-hub-123456789012" }]) })],
+    ContainerDefinitions: [Match.objectLike({ Image: config.scannerImage, Environment: Match.arrayWith([{ Name: "SCANNER_PASS", Value: "eu" }, { Name: "HUB_BUCKET", Value: "ccm-dev-hub-123456789012" }, { Name: "NAV_TIMEOUT_MS", Value: "60000" }]) })],
   });
   t.hasResourceProperties("AWS::IAM::Role", { RoleName: "ccm-dev-eu-scanner-task" });
   const policies = JSON.stringify(t.findResources("AWS::IAM::Policy"));
@@ -120,4 +130,5 @@ test("scanner stack", () => {
   t.hasResourceProperties("AWS::SSM::Parameter", { Name: "/ccm-dev/scanners/eu" });
   t.hasResourceProperties("AWS::ECS::ClusterCapacityProviderAssociations", { CapacityProviders: Match.arrayWith(["FARGATE_SPOT"]) });
   t.hasResourceProperties("AWS::Lambda::Function", { Handler: "lambdas.deadLetters" });
+  t.hasResourceProperties("AWS::Logs::MetricFilter", { FilterPattern: "\"Location check FAILED\"" });
 });

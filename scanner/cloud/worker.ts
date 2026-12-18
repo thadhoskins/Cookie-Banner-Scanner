@@ -124,7 +124,8 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
     if (cfg.skipEgressCheck) { log("Location check skipped (SKIP_EGRESS_CHECK)"); return true; }
     egress = await (deps.checkEgress ?? checkEgress)();
     const v = verifyEgress(egress, j);
-    log(`Location check: ${v.reason}`);
+    // "Location check FAILED" is what the scanner stack's alarm looks for (infra/scanner-stack.ts).
+    log(`Location check ${v.ok ? "passed" : "FAILED"}: ${v.reason}`);
     if (!v.ok) {
       stopping = "egress-mismatch";
       await status("egress-mismatch", { egress: { country: egress.country, region: egress.region, matches: false, reason: v.reason } } as any);

@@ -40,13 +40,16 @@ export class HubStack extends Stack {
     // ------------------------------------------------------------ network (for EFS)
     // Lambdas that mount EFS run in a VPC. They reach AWS APIs, the IdP and sites (the
     // reachability check) through one NAT: an instance by default (a few dollars a month).
+    const natInstance = c.nat === "gateway" ? undefined
+      : ec2.NatProvider.instanceV2({ instanceType: new ec2.InstanceType("t4g.nano"), machineImage: ec2.MachineImage.latestAmazonLinux2023({ cpuType: ec2.AmazonLinuxCpuType.ARM_64 }), defaultAllowedTraffic: ec2.NatTrafficDirection.OUTBOUND_ONLY });
     const vpc = new ec2.Vpc(this, "Vpc", {
       maxAzs: 2, natGateways: 1,
-      natGatewayProvider: c.nat === "gateway" ? ec2.NatProvider.gateway()
-        : ec2.NatProvider.instanceV2({ instanceType: new ec2.InstanceType("t4g.nano"), machineImage: ec2.MachineImage.latestAmazonLinux2023({ cpuType: ec2.AmazonLinuxCpuType.ARM_64 }), defaultAllowedTraffic: ec2.NatTrafficDirection.OUTBOUND_ONLY }),
+      natGatewayProvider: natInstance ?? ec2.NatProvider.gateway(),
       subnetConfiguration: [{ name: "public", subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 }, { name: "app", subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 24 }],
       gatewayEndpoints: { s3: { service: ec2.GatewayVpcEndpointAwsService.S3 } },
     });
+    // OUTBOUND_ONLY keeps the internet out; traffic from inside the VPC still has to be let in.
+    natInstance?.connections.allowFrom(ec2.Peer.ipv4(vpc.vpcCidrBlock), ec2.Port.allTraffic(), "From the hub's subnets");
 
     // ------------------------------------------------------------ data
     const fs = new efs.FileSystem(this, "Data", {
@@ -98,6 +101,7 @@ export class HubStack extends Stack {
       OIDC_ISSUER: c.oidc.issuer, OIDC_CLIENT_ID: c.oidc.clientId, OIDC_SCOPES: c.oidc.scopes ?? "openid profile email groups",
       OIDC_GROUPS_CLAIM: c.oidc.groupsClaim ?? "groups", VIEWER_GROUPS: (c.oidc.viewerGroups ?? []).join(","), ADMIN_GROUPS: (c.oidc.adminGroups ?? []).join(","),
       OIDC_SECRET_ARN: oidcSecret.secretArn, NODE_OPTIONS: "--enable-source-maps",
+      ...c.hubEnvironment,
     };
 
     // Long work (sweeps, the reachability check): up to 15 minutes, no web timeout.

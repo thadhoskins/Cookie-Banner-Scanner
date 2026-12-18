@@ -78,6 +78,7 @@ export class ScannerStack extends Stack {
         JOBS_QUEUE_URL: jobs.queueUrl, NOW_QUEUE_URL: now.queueUrl,
         REPORTS_QUEUE_URL: `https://sqs.${c.hubRegion}.amazonaws.com/${c.account}/${n.reportsQueue}`,
         HUB_BUCKET: n.hubBucket, HUB_REGION: c.hubRegion, IMAGE_VERSION: c.imageVersion ?? "dev", SCAN_CONCURRENCY: String(slots),
+        ...s.environment,
       },
     });
 
@@ -108,7 +109,7 @@ export class ScannerStack extends Stack {
       alarmDescription: `Scanner ${s.id}: jobs that crashed their task on every try`,
     }).addAlarmAction(new cwActions.SnsAction(topic));
     // A location mismatch makes the task exit with code 2; the log line is the signal.
-    const mismatch = new logs.MetricFilter(this, "MismatchFilter", { logGroup, metricNamespace: "CookieMonitor", metricName: `LocationMismatch-${s.id}`, filterPattern: logs.FilterPattern.literal("\"Location check:\" \"needs\""), metricValue: "1" });
+    const mismatch = new logs.MetricFilter(this, "MismatchFilter", { logGroup, metricNamespace: "CookieMonitor", metricName: `LocationMismatch-${s.id}`, filterPattern: logs.FilterPattern.literal("\"Location check FAILED\""), metricValue: "1" });
     new cloudwatch.Alarm(this, "MismatchAlarm", {
       metric: mismatch.metric({ period: Duration.minutes(5), statistic: "Sum" }), threshold: 1, evaluationPeriods: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD, treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
