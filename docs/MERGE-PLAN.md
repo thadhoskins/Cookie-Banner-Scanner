@@ -167,16 +167,45 @@ app:
 
 ### 3.6 Keeping the lists in step, and onboarding sites to OneTrust
 
-**OneTrust → site inventory, automatically.** Every OneTrust refresh (§3.3) adds the OneTrust
-websites that match no inventory site as new sites, through the existing importer (merge mode,
-so no duplicates):
-- source *OneTrust*, organization from OneTrust's `orgName`, the website id already matched;
+**OneTrust → site inventory, automatically.** Every OneTrust refresh (§3.3) pulls all OneTrust
+websites. A website that matches an inventory site is linked to it and nothing else changes. A
+website that matches none is added as a new site, through the existing importer (merge mode, so
+no duplicates):
+- counted as a company site, so scanned like the rest (same robots policy);
+- tagged **`new`**, with source *OneTrust*, organization from OneTrust's `orgName` and the
+  website id already matched;
 - listed in the import history like any import, and shown on Site inventory as *added from
-  OneTrust*;
-- picked up by *Scan the new sites* and the next sweep, like any new site.
+  OneTrust*.
 
 It never deletes: a website removed from OneTrust is flagged on its site, not removed. This is
 the "OneTrust API import" planned in DESIGN.md §4.2.
+
+**New sites are checked before they are scanned.** A `new` site gets no compliance scan until a
+reachability check has found it online. It is checked from the US, every other day:
+
+| Check | Result | Then |
+|---|---|---|
+| 1st, the day it is added | Online (Live, Redirected or Blocked) | Flagged **ready to scan**: picked up by the next sweep, or by *Scan the flagged sites* |
+| | Down | Checked again two days later |
+| 2nd, two days later | Online / Down | Flagged ready to scan / checked again two days later |
+| 3rd, two days after that | Online / Down | Flagged ready to scan / **dead**: third failure in a row, the current rule |
+
+- It uses the current health rules unchanged: three failures in a row (`DEAD_AFTER_FAILURES`)
+  mark a site dead, and an online result resets the count. If that setting changes, the number
+  of checks follows it.
+- Only confirmed results count. A plain-request answer that a browser hasn't confirmed is
+  confirmed by a scanner, as offline sites are today. A check that fails itself (an error, not
+  a site answer) doesn't count and is retried at the next run.
+- The `new` tag comes off after the site's first compliance scan, or when it is marked dead.
+  *Added from OneTrust* stays on the site.
+- A dead new site joins the dead list like any other, so the dead-list recheck
+  ([`IDEAS.md`](IDEAS.md) §1) can bring it back later.
+- **When it runs.** In AWS, a second daily EventBridge schedule next to the sweep runs a task
+  that checks the `new` sites whose last check is two or more days old. Each site keeps its own
+  every-other-day rhythm, whatever day it was added. In the local app, the same check runs
+  from the command line (`check --new-sites`, daily from Windows Task Scheduler). `scan --new` already means
+  something else (sites with no scan yet in that location), hence the different name.
+- Sites on Overview and in the Sites views: *New, being checked* and *New, ready to scan*.
 
 **Report: confirmed online, not in OneTrust.** A report (a Sites view, an Overview count and a
 CSV export) of sites that:
@@ -281,12 +310,12 @@ A left sidebar, grouped by module, replaces the row of tabs:
 
 - **Overview** becomes a *needs attention* page across both modules, each line a count that
   opens the filtered list: non-compliant sites, new issues since the last sweep, sites down or
-  newly dead, scripts that need publishing, unknown cookies to categorize, sites online but not in
-  OneTrust, sites being onboarded to OneTrust, websites without a monthly OneTrust scan.
+  newly dead, scripts that need publishing, unknown cookies to categorize, new sites being checked or
+  ready to scan, sites online but not in OneTrust, sites being onboarded to OneTrust, websites without a monthly OneTrust scan.
 - **Sites** is the one list of sites. Columns from both modules (status per location, health
   and failed scans, OneTrust script status, next OneTrust scan) with a column picker and saved
   views: *All*, *Non-compliant*, *Unreachable* (today's Unreachable tab, as a view),
-  *Needs publish*, *Online, not in OneTrust* (the report in §3.6), *Onboarding*.
+  *Needs publish*, *Online, not in OneTrust* (the report in §3.6), *Onboarding*, *New*.
 - **Admin › Site inventory** is today's *Site list*: import, the import preview, and list
   problems (rows with no usable address, which today sit on the Unreachable tab).
 - **Reachability** keeps the check (offline, dead, all, a list) and its results; the list of
@@ -361,7 +390,7 @@ Each step ends with every test suite green and the app releasable.
 | **1. Bring in, server side** | `git subtree add`; move the logic to `onetrust/`; Express routes; settings and secret; snapshot and jobs (§3.3); roles, read-only switch, audit; tests moved and added. No new screens yet: the API is tested on its own. | M | The 22 tests plus new API and job tests pass; refresh and a dry-run schedule work against OneTrust from local and from AWS |
 | **2. New shell** | Sidebar, Start menu, Activity panel, shared table / filters / selection bar; split `App.tsx` by module. The monitor's screens move into the shell with today's behaviour. | L | Every monitor screen works in the new frame; both end-to-end suites pass |
 | **3. OneTrust screens** | Rebuild the three screens in the shell on the snapshot, with review → apply as jobs. Then archive the old repository. | M | Parity with the old tool, checked side by side on the same OneTrust organization |
-| **4. Join** | Match sites to websites; OneTrust websites added to the inventory automatically; the *online, not in OneTrust* report; OneTrust columns and views on Sites; the site page's OneTrust tab; Overview *needs attention*; one cookie categorizer. | M | A site's page shows both modules; every OneTrust website is in the inventory; the report checks out against OneTrust |
+| **4. Join** | Match sites to websites; OneTrust websites added to the inventory automatically, tagged `new`, with the every-other-day checks; the *online, not in OneTrust* report; OneTrust columns and views on Sites; the site page's OneTrust tab; Overview *needs attention*; one cookie categorizer. | M | A site's page shows both modules; every OneTrust website is in the inventory; the report checks out against OneTrust |
 | **5. Onboarding** | Confirm the API calls (§3.6); the onboarding states and the scheduled job; *Onboard* on the report and the site page; script tag shown per site. Try it first on a test OneTrust organization. | M | A site goes from "not in OneTrust" to "script ready" from the app, with every step in the audit trail |
 | **6. Streamline the monitor** | Sites becomes the one list (Unreachable as a view, inventory under Admin); bulk actions; filters in the address; header cleanup. | M | No screen is reachable only one way; the old tab paths redirect |
 
@@ -391,8 +420,9 @@ becomes **1.0**.
 7. **Order:** new shell first (step 2) or OneTrust screens first in the current layout.
 8. **Matching:** whether one OneTrust website can cover several inventory sites (several hosts on
    one banner), and who corrects matches.
-9. **Imported websites:** whether every OneTrust website counts as company-owned (scanned like the
-   rest), or some are someone else's.
+9. ~~**Imported websites:**~~ **Decided:** all OneTrust websites are pulled. Those not already in the
+   inventory are added as company sites, tagged `new`, and checked every other day until online
+   (then flagged for a compliance scan) or dead after three failures (§3.6).
 10. **Onboarding defaults:** which OneTrust organization and scanner region new websites get, and
     which banner template and geolocation rules their first publish uses.
 11. **Publishing a new site:** publish only after someone has categorized its cookies
@@ -414,5 +444,5 @@ becomes **1.0**.
 | "Scan" means two things | Fixed vocabulary (§4.4) |
 | Onboarding adds websites that count against the OneTrust licence | Licence check in §7; onboarding needs a OneTrust admin and a review |
 | A new site's banner goes live with uncategorized cookies | Publish only after the cookie review (§7, item 11). The banner only reaches visitors once the owner installs the script |
-| An imported OneTrust website isn't really a company site | Imported sites are marked *from OneTrust*; §7, item 9 decides whether they are scanned |
+| A OneTrust website that is gone or parked floods the scans | New sites are only checked, not scanned, until confirmed online; three failures mark them dead (§3.6) |
 | Scope creep in the redesign | Each step has a "done when"; extras go to [`IDEAS.md`](IDEAS.md) |
