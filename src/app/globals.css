@@ -66,10 +66,6 @@ button { cursor: pointer; }
   padding: 28px 0 96px;
 }
 
-.scripts-controls {
-  grid-template-columns: 220px 1fr;
-}
-
 .reason {
   margin-top: 4px;
   font-size: 12px;
@@ -129,6 +125,10 @@ h1 {
   grid-template-columns: 220px 1fr 240px;
   gap: 16px;
   align-items: end;
+}
+
+.controls.scripts-controls {
+  grid-template-columns: 220px 1fr;
 }
 
 label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }

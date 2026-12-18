@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { needsScriptPublish, publishNeedsReason, type ScriptPublishRow } from "@/lib/scripts";
 
 type Status = { configured: boolean; host?: string; missing: string[]; error?: string };
@@ -31,12 +31,17 @@ export function ScriptPublish() {
   const [rows, setRows] = useState<ScriptPublishRow[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const loadSeq = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     void fetch("/api/status")
       .then((response) => response.json())
       .then((body: Status) => setStatus(body))
       .catch(() => setStatus({ configured: false, missing: [], error: "Could not read app status." }));
+    return () => {
+      abortRef.current?.abort();
+    };
   }, []);
 
   const visible = useMemo(() => {
@@ -53,17 +58,25 @@ export function ScriptPublish() {
   const needsCount = rows.filter((row) => needsScriptPublish(row)).length;
 
   async function loadScripts() {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++loadSeq.current;
     setBusy(true);
     setError("");
+    const requestedType = scriptType;
     try {
-      const response = await fetch(`/api/scripts?scriptType=${scriptType}`);
+      const response = await fetch(`/api/scripts?scriptType=${requestedType}`, { signal: controller.signal });
       const body = (await response.json()) as { scripts?: ScriptPublishRow[]; error?: string };
+      if (seq !== loadSeq.current) return;
       if (!response.ok || !body.scripts) throw new Error(body.error || "Could not load script publish status.");
       setRows(body.scripts);
     } catch (cause) {
+      if (seq !== loadSeq.current) return;
+      if (cause instanceof DOMException && cause.name === "AbortError") return;
       setError(cause instanceof Error ? cause.message : "Could not load script publish status.");
     } finally {
-      setBusy(false);
+      if (seq === loadSeq.current) setBusy(false);
     }
   }
 
@@ -104,9 +117,14 @@ export function ScriptPublish() {
             Script type
             <select
               value={scriptType}
+              disabled={busy}
               onChange={(event) => {
+                abortRef.current?.abort();
+                loadSeq.current += 1;
+                setBusy(false);
                 setScriptType(event.target.value as "production" | "test");
                 setRows([]);
+                setError("");
               }}
             >
               <option value="production">Production</option>
