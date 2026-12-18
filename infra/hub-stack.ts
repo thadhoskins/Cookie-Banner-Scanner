@@ -99,6 +99,7 @@ export class HubStack extends Stack {
     const logGroup = (id: string) => new logs.LogGroup(this, `${id}Logs`, { retention: logs.RetentionDays.THREE_MONTHS, removalPolicy: RemovalPolicy.DESTROY });
     const env: Record<string, string> = {
       SCANNER_MODE: "cloud", DATA_DIR: "/mnt/data", HUB_BUCKET: bucket.bucketName, PREAPPROVED_SCANNERS: preapproved, RESOURCE_PREFIX: n.prefix, ACCOUNT_ID: c.account, HOME_PASS: c.homePass ?? "us",
+      APP_BUILD: c.imageVersion ?? "dev",
       OIDC_ISSUER: c.oidc.issuer, OIDC_CLIENT_ID: c.oidc.clientId, ...(c.oidc.scopes ? { OIDC_SCOPES: c.oidc.scopes } : {}), // default: chosen by issuer (scanner/cloud/auth.ts)
       OIDC_GROUPS_CLAIM: c.oidc.groupsClaim ?? "groups", VIEWER_GROUPS: (c.oidc.viewerGroups ?? []).join(","), ADMIN_GROUPS: (c.oidc.adminGroups ?? []).join(","),
       OIDC_SECRET_ARN: oidcSecret.secretArn, NODE_OPTIONS: "--enable-source-maps",

@@ -7,8 +7,13 @@ import { SETTINGS } from "./scanner/config";
 import { loadLatest } from "./scanner/store";
 import { RULE_SET_VERSION } from "./scanner/config";
 import { app } from "./app";
+import { errorInfo, logger } from "./scanner/log";
 
 // 4300 by default (3000 is often taken). If the port is busy, the next free one is used.
+// Anything that escapes a handler is logged before Node reports it.
+process.on("unhandledRejection", (e) => logger.error("process.unhandled", `Unhandled promise rejection: ${(e as any)?.message ?? e}`, { err: errorInfo(e) }));
+process.on("uncaughtException", (e) => { logger.error("process.crash", `Uncaught exception: ${e.message}`, { err: errorInfo(e) }); console.error(e); process.exit(1); });
+
 const PORT = Number(process.env.PORT || 4300);
 const PORT_TRIES = 20;
 const HOST = process.env.HOST || "127.0.0.1";

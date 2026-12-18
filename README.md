@@ -420,6 +420,48 @@ that the default. The Privacy team decides which is used for reporting.
 When the rules change, stored scans are re-scored when the server starts (no rescanning).
 To do it yourself: `npm run rescore`. It prints which statuses changed.
 
+## Logs and troubleshooting
+
+Everything the scanner and the dashboard do is logged as structured events in
+`data/logs/<date>.jsonl` (one JSON object per line, kept 30 days). Each event has a level,
+an event name, the run, location and site it belongs to, how long it took and, for errors,
+the stack. Secrets are never logged, and IP addresses are masked.
+
+- **In the dashboard:** a run's log on the **Scans** page marks warnings and errors, and can
+  show only those. **Download diagnostics** (also on each past run) saves everything about
+  the run as one JSON file: its log, every event, each location check with what each service
+  said, failures counted by cause, and the versions and settings in use. It is safe to send
+  to whoever is helping you troubleshoot.
+- **From the command line:**
+
+  ```bash
+  npm run logs -- --level warn                  # problems in the last 24 hours
+  npm run logs -- --run <run id>                # one run, start to finish
+  npm run logs -- --site www.trimble.com --hours 168
+  npm run logs -- --event location              # every location check
+  npm run diagnostics                           # the latest run's diagnostics file
+  ```
+
+- **More detail:** set `LOG_LEVEL=debug` in `.env` to log every scan step with its time.
+  Leave it at `info` normally.
+
+What to look for:
+
+| Event | Tells you |
+|---|---|
+| `location.check` | What each geolocation service answered, its HTTP status, tries and time, and whether the IP changed |
+| `site.failed` | The step the site was in, a short cause (`Timeout`, `net::ERR_NAME_NOT_RESOLVED`, …), and the stack |
+| `site.done` | Status, findings, pages, page errors and the slowest steps |
+| `browser.crash` | The browser died (often memory). The next site starts a new one. |
+| `run.done` | Totals, and failures counted by cause |
+
+## Version
+
+The dashboard's footer shows the version, the build (git commit) and the rule set, for
+example `v0.4.0 · build 720a5b2 · rules 2026-12-r4`. Every log event and diagnostics file
+records them too. [`CHANGELOG.md`](CHANGELOG.md) lists what each version changed and how to
+release a new one.
+
 ## After pulling changes
 
 Restart the server after every `git pull`: press Ctrl+C in its window, then run `npm run dev`

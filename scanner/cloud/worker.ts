@@ -6,6 +6,8 @@ import path from "node:path";
 import { closeBrowser } from "../browser";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction, pass as passDef } from "../config";
 import { readCrawlCache, writeCrawlCache } from "../crawl";
+import { environmentSnapshot, locationFields, logSiteFailure, scanFields, stepTracker } from "../diagnostics";
+import { createLogger, errorInfo, textSink } from "../log";
 import { checkEgress, locationCheck, verifyEgress } from "../egress";
 import { quickCheck, quickCheckScan } from "../quickcheck";
 import { scanSite } from "../scan";
@@ -96,7 +98,12 @@ function filesUnder(dir: string): string[] {
 export interface WorkerHandle { done: Promise<WorkerResult>; interrupt: () => Promise<void>; stop: () => void }
 
 export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
-  const log = deps.log ?? ((l: string) => console.log(l));
+  // In AWS every event is one JSON line on stdout (CloudWatch Logs Insights can query the fields);
+  // tests pass a text logger. "Location check FAILED" stays in the message: the scanner stack's
+  // alarm filter looks for it.
+  const hostOf = (u: string) => { try { return new URL(u).hostname; } catch { return u; } };
+  const L = createLogger({ scanner: cfg.scannerId, passId: cfg.passId, task: cfg.task }, deps.log ? [textSink(deps.log)] : undefined);
+  const log = (line: string, event = "scanner.note") => L.info(event, line);
   const scan = deps.scan ?? engineScan;
   const image: ImageInfo = { version: cfg.imageVersion, ruleSetVersion: RULE_SET_VERSION, protocol: SUPPORTED_VERSIONS };
   const j = jurisdiction(passDef(cfg.passId).jurisdiction);
@@ -121,16 +128,18 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
   const status = (state: ScannerState, extra: Partial<Report> = {}) => send({
     v: PROTOCOL_VERSION, type: "scanner.status", scanner: cfg.scannerId, task: cfg.task, at: new Date().toISOString(), passId: cfg.passId,
     state, image, slots: cfg.slots, jobsDone, ...extra,
-  } as Report).catch((e) => log(`Could not report status ${state}: ${e?.message || e}`));
+  } as Report).catch((e) => L.warn("report.failed", `Could not report status ${state}: ${e?.message || e}`, { err: errorInfo(e) }));
 
   const locationOk = async (): Promise<boolean> => {
-    if (cfg.skipEgressCheck) { log("Location check skipped (SKIP_EGRESS_CHECK)"); return true; }
+    if (cfg.skipEgressCheck) { L.warn("location.check", "Location check skipped (SKIP_EGRESS_CHECK)", { data: { skipped: true } }); return true; }
+    const started = Date.now();
     const r = await locationCheck(j, verified, { lookup: deps.checkEgress ?? checkEgress, ip: deps.publicIp });
+    const fields = locationFields(r, verified);
     egress = r.egress;
     const v = r.verdict;
     if (v.ok) verified = egress;
     // "Location check FAILED" is what the scanner stack's alarm looks for (infra/scanner-stack.ts).
-    log(`Location check ${v.ok ? "passed" : "FAILED"}: ${v.reason}`);
+    (v.ok ? L.info : L.error)("location.check", `Location check ${v.ok ? "passed" : "FAILED"}: ${v.reason}`, { ms: Date.now() - started, data: { ...fields, afterJobs: jobsDone } });
     if (!v.ok) {
       stopping = "egress-mismatch";
       await status("egress-mismatch", { egress: { country: egress.country, region: egress.region, matches: false, reason: v.reason } } as any);
@@ -142,7 +151,7 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
     const hit = controlCache.get(runId);
     if (hit && Date.now() - hit.at < cfg.controlCacheSeconds * 1000) return hit.c;
     let c: RunControl | null = null;
-    try { const b = await deps.blobs.get(controlKey(runId)); c = b ? JSON.parse(b.toString("utf8")) : null; } catch (e: any) { log(`Could not read run control for ${runId}: ${e?.message || e}`); c = hit?.c ?? null; }
+    try { const b = await deps.blobs.get(controlKey(runId)); c = b ? JSON.parse(b.toString("utf8")) : null; } catch (e: any) { L.warn("control.failed", `Could not read run control for ${runId}: ${e?.message || e}`, { runId, err: errorInfo(e) }); c = hit?.c ?? null; }
     controlCache.set(runId, { at: Date.now(), c });
     return c;
   };
@@ -164,11 +173,11 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
   const refuse = async (m: QueueMessage, q: InQueue, err: Error, code: string) => {
     let ids: { jobId?: string; runId?: string; site?: { id?: string } } = {};
     try { ids = JSON.parse(m.body); } catch { /* not JSON */ }
-    log(`Refused message ${m.id}: ${err.message}`);
+    L.warn("job.refused", `Refused message ${m.id}: ${err.message}`, { runId: ids.runId, siteId: ids.site?.id, data: { code, messageId: m.id, receiveCount: m.receiveCount } });
     if (typeof ids.jobId === "string" && typeof ids.runId === "string" && typeof ids.site?.id === "string") {
       try { await finish(m, q, result({ jobId: ids.jobId, runId: ids.runId, siteId: ids.site.id }, m.receiveCount, "refused", { error: { code, message: err.message, retryable: false } })); return; } catch (e: any) {
         // The hub can't read it either (a bad id): drop it below.
-        log(`Could not report the refusal: ${e?.message || e}`);
+        L.error("report.failed", `Could not report the refusal: ${e?.message || e}`, { err: errorInfo(e) });
       }
     }
     await q.delete(m);
@@ -192,10 +201,13 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
     const onStep = (step: string) => {
       if (step === lastStep) return;
       lastStep = step;
+      t?.step(step);
       send({ v: PROTOCOL_VERSION, type: "job.update", scanner: cfg.scannerId, task: cfg.task, at: new Date().toISOString(), ...ids, attempt: m.receiveCount, step } as Report)
         .catch(() => undefined); // progress is best effort
     };
-    const beat = setInterval(() => { q.setVisibility(m, cfg.visibilitySeconds).catch((e) => log(`Could not extend ${job.jobId}: ${e?.message || e}`)); }, cfg.extendEverySeconds * 1000);
+    const JL = L.child({ runId: job.runId, siteId: job.site.id, host: hostOf(job.site.url) });
+    const t = stepTracker(JL);
+    const beat = setInterval(() => { q.setVisibility(m, cfg.visibilitySeconds).catch((e) => JL.warn("job.extend", `Could not extend ${job.jobId}: ${e?.message || e}`, { err: errorInfo(e) })); }, cfg.extendEverySeconds * 1000);
     const evidenceDir = path.join(SETTINGS.dataDir, "evidence", job.runId, job.site.id);
     try {
       onStep("started");
@@ -214,14 +226,17 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
         scan: { bucket: job.output.bucket, key, sha256: sha256(body), bytes: body.length, status: s.status, findings: s.findings.length },
         crawl: crawl ? { createdAt: crawl.createdAt, maxPages: crawl.maxPages, pages: crawl.pages } : undefined,
       }));
-      log(`${job.site.url} → ${outcome === "skipped" ? "skipped (quick check)" : s.status}`);
+      const f = scanFields(s);
+      JL.info("site.done", `${job.site.url} → ${outcome === "skipped" ? "skipped (quick check)" : s.status}`, { ms: t.elapsed(), data: { ...f, outcome, attempt: m.receiveCount, bytes: body.length, slowestSteps: t.slowest() } });
     } catch (e: any) {
       const message = String(e?.message || e).split("\n")[0];
+      const site = { id: job.site.id, url: job.site.url, host: hostOf(job.site.url) } as any;
+      logSiteFailure(JL, site, e, t, { attempt: m.receiveCount, maxAttempts: cfg.maxReceives, willRetry: m.receiveCount < cfg.maxReceives });
       if (m.receiveCount >= cfg.maxReceives) {
-        log(`${job.site.url} failed on the last try: ${message}`);
+        log(`${job.site.url} failed on the last try: ${message}`, "job.failed");
         await finish(m, q, result(ids, m.receiveCount, "failed", { startedAt, error: { code: "SCAN_ERROR", message, retryable: false } }));
       } else {
-        log(`${job.site.url} failed (try ${m.receiveCount} of ${cfg.maxReceives}), retrying later: ${message}`);
+        log(`${job.site.url} failed (try ${m.receiveCount} of ${cfg.maxReceives}), retrying later: ${message}`, "job.retry");
         onStep(`retrying after an error: ${message.slice(0, 120)}`);
         await q.setVisibility(m, cfg.retryAfterSeconds).catch(() => undefined);
       }
@@ -255,7 +270,7 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
       let r: "done" | "paused" = "done";
       try { r = await process1(got.m, got.q); } catch (e: any) {
         // A report or delete failed: leave the message to come back (the hub ignores a repeat).
-        log(`Job ${got.m.id} not finished: ${e?.message || e}`);
+        L.error("job.unfinished", `Job ${got.m.id} not finished: ${e?.message || e}`, { err: errorInfo(e), data: { messageId: got.m.id } });
       } finally {
         inFlight.delete(got.m.receiptHandle);
         busy--;
@@ -277,10 +292,10 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
     try {
       if (!(await locationOk())) return { jobsDone, exit: "egress-mismatch", outcomes };
       await status("ready", egress ? { egress: { country: egress.country, region: egress.region, matches: true, reason: verifyEgress(egress, j).reason } } as any : {});
-      log(`Scanner ${cfg.scannerId} (${cfg.passId}) ready with ${cfg.slots} slot(s).`);
+      L.info("scanner.ready", `Scanner ${cfg.scannerId} (${cfg.passId}) ready with ${cfg.slots} slot(s).`, { data: { environment: environmentSnapshot(), slots: cfg.slots } });
       await Promise.all(Array.from({ length: cfg.slots }, slot));
     } catch (e: any) {
-      log(`Scanner error: ${e?.message || e}`);
+      L.error("scanner.error", `Scanner error: ${e?.message || e}`, { err: errorInfo(e) });
       await status("error", { detail: String(e?.message || e) } as any);
       throw e;
     } finally {
@@ -288,7 +303,7 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
     }
     const exit: WorkerResult["exit"] = stopping ?? "idle";
     if (exit !== "interrupted" && exit !== "egress-mismatch") await status("stopped", { detail: exit === "idle" ? "Queues empty" : "Stopped" } as any);
-    log(`Scanner ${cfg.scannerId} exiting (${exit}) after ${jobsDone} job(s).`);
+    L.info("scanner.exit", `Scanner ${cfg.scannerId} exiting (${exit}) after ${jobsDone} job(s).`, { data: { exit, jobsDone, outcomes } });
     return { jobsDone, exit, outcomes };
   })();
 

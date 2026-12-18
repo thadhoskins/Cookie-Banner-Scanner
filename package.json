@@ -1,7 +1,7 @@
 {
   "name": "cookie-compliance-monitor",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "Scans Trimble websites for cookie-consent compliance across jurisdictions and shows the results in a dashboard.",
   "scripts": {
@@ -10,6 +10,8 @@
     "import": "tsx cli.ts import",
     "inventory": "tsx cli.ts inventory",
     "egress": "tsx cli.ts egress",
+    "logs": "tsx cli.ts logs",
+    "diagnostics": "tsx cli.ts diagnostics",
     "check": "tsx cli.ts check",
     "kb:update": "tsx scripts/update-kb.ts",
     "test": "node --import tsx --test tests/*.test.ts",

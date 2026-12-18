@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, CornerUpRight, Download, ExternalLink, Eye, Globe, HelpCircle,
   Play, RefreshCw, Square, Upload, WifiOff, XCircle,
@@ -18,7 +18,7 @@ interface Jurisdiction { id: string; name: string; regime: string; scenarios: st
 interface Pass { id: string; label: string; network: string; jurisdiction: string }
 interface HealthEvent { at: string; source: "scan" | "quick-check" | "recheck" | "manual"; outcome: "ok" | "fail" | "neutral"; jurisdiction?: string; runId?: string; tags: string[]; detail?: string }
 interface Health { siteId?: string; state: "active" | "failing" | "dead"; failures: number; firstFailureAt?: string; lastFailureAt?: string; lastOkAt?: string; deadSince?: string; deadBy?: "auto" | "manual"; deadReason?: string; restoredAt?: string; events?: HealthEvent[] }
-interface Meta { siteCount?: number; deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; quickCheck?: boolean; dead?: HealthRulesT }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean; cloud?: CloudMeta; user?: UserT }
+interface Meta { version?: { app: string; build: string | null }; siteCount?: number; deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; quickCheck?: boolean; dead?: HealthRulesT }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean; cloud?: CloudMeta; user?: UserT }
 interface FlatFinding { cookie?: { pattern: string; platform?: string }; siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string; confidence: Confidence; counted: boolean }
 interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string; confidence?: Confidence }
 interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; kbMatch?: string; kbHint?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
@@ -405,6 +405,11 @@ export default function App() {
           route[0] === "import" ? <ImportView meta={meta.data} /> :
           <Overview meta={meta.data} go={go} />}
       </main>
+      {meta.data?.version && (
+        <footer className="mx-auto max-w-7xl px-6 pb-6 pt-2 text-xs text-zinc-500" data-testid="version">
+          Cookie Compliance Monitor v{meta.data.version.app}{meta.data.version.build ? ` · build ${meta.data.version.build}` : ""} · rules {meta.data.ruleSetVersion}
+        </footer>
+      )}
     </div>
     </LocalScanProvider>
   );
@@ -1229,7 +1234,8 @@ function RunsView({ meta }: { meta: Meta }) {
     const t = setInterval(() => { active.reload(); runs.reload(); }, 2000);
     return () => clearInterval(t);
   }, [activeId]);
-  useEffect(() => { if (active.data && active.data.state !== "running") setTimeout(() => setActiveId(null), 2500); }, [active.data?.state]);
+  const watched = useRef<string | null>(null); // runs opened with "Log" stay open
+  useEffect(() => { if (active.data && active.data.state !== "running" && watched.current !== activeId) setTimeout(() => setActiveId(null), 2500); }, [active.data?.state]);
   const checkLoc = async () => { setChecking(true); try { setEgress(await api("/api/egress")); } catch (e: any) { setMsg(e.message); } setChecking(false); };
   const start = async () => {
     setMsg(null);
@@ -1270,7 +1276,7 @@ function RunsView({ meta }: { meta: Meta }) {
           <div className="mb-2 h-2 w-full rounded-full bg-zinc-100"><div className="h-2 rounded-full bg-zinc-800" style={{ width: `${(run.completed.length / Math.max(1, run.siteIds.length)) * 100}%` }} /></div>
           {run.pauseReason && <p className="mb-2 text-sm text-[#7a5200]">{run.pauseReason}</p>}
           {run.progress.map((p) => <div key={p.siteId} className="text-xs text-zinc-600">{p.siteId}: {p.step}</div>)}
-          <pre className="mt-2 max-h-72 overflow-auto rounded bg-zinc-900 p-2 text-[11px] text-zinc-100">{(run.log ?? []).slice(-200).join("\n")}</pre>
+          <RunLog run={run} />
         </Card>
       )}
       <Card title="Past runs">
@@ -1287,6 +1293,8 @@ function RunsView({ meta }: { meta: Meta }) {
                   <td className="px-2 text-right">
                     {(r.state === "paused" || (!meta.cloud && (r.state === "cancelled" || r.state === "failed"))) && !activeId && <button onClick={() => resume(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Resume</button>}
                     {r.state === "running" && r.id !== activeId && <button onClick={() => setActiveId(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Watch</button>}
+                    {r.state !== "running" && r.id !== activeId && <button onClick={() => { watched.current = r.id; setActiveId(r.id); }} className="ml-1 rounded border border-zinc-300 px-2 py-0.5 text-xs">Log</button>}
+                    <a href={`/api/runs/${encodeURIComponent(r.id)}/diagnostics`} download className="ml-1 rounded border border-zinc-300 px-2 py-0.5 text-xs" title="A JSON file with the run's full log, location checks, failures by cause and settings, for troubleshooting">Diagnostics</a>
                   </td>
                 </tr>
               ))}
@@ -1679,6 +1687,26 @@ function ImportView({ meta }: { meta: Meta }) {
         </table>
         {sites.bottomPager}</div>
       </Card>
+    </div>
+  );
+}
+
+/** A run's log: newest at the bottom, warnings and errors highlighted, with a filter and the diagnostics download. */
+function RunLog({ run }: { run: Run }) {
+  const [problems, setProblems] = useState(false);
+  const lines = (run.log ?? []).filter((l) => !problems || /\b(WARN|ERROR)\b/.test(l)).slice(-300);
+  const warn = (run.log ?? []).filter((l) => /\bWARN\b/.test(l)).length, err = (run.log ?? []).filter((l) => /\bERROR\b/.test(l)).length;
+  return (
+    <div className="mt-2">
+      <div className="mb-1 flex flex-wrap items-center gap-3 text-xs text-zinc-600">
+        <label className="inline-flex items-center gap-1"><input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} /> Warnings and errors only</label>
+        <span>{err} error(s), {warn} warning(s)</span>
+        <a href={`/api/runs/${encodeURIComponent(run.id)}/diagnostics`} download className="ml-auto underline">Download diagnostics</a>
+      </div>
+      <pre className="max-h-72 overflow-auto rounded bg-zinc-900 p-2 text-[11px] text-zinc-100">
+        {lines.map((l, i) => <div key={i} className={/\bERROR\b/.test(l) ? "text-red-300" : /\bWARN\b/.test(l) ? "text-amber-200" : ""}>{l}</div>)}
+        {!lines.length && <div className="text-zinc-400">{problems ? "No warnings or errors." : "No log yet."}</div>}
+      </pre>
     </div>
   );
 }

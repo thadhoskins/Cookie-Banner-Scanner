@@ -257,7 +257,7 @@ export interface EgressInfo {
   region?: string;
   regionCode?: string;
   city?: string;
-  sources: { name: string; ok: boolean; country?: string; region?: string; raw?: unknown; error?: string }[];
+  sources: { name: string; ok: boolean; country?: string; region?: string; raw?: unknown; error?: string; attempts?: number; ms?: number; status?: number }[];
   checkedAt: string;
   /** The public IP from the echo service (SETTINGS.ipEchoUrl), used to tell whether this location still holds. */
   echoIp?: string;

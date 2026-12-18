@@ -691,13 +691,79 @@ Jobs expire 72 hours after they are sent (`JOB_TTL_HOURS`). A run that sat pause
 |---|---|
 | The API and sign-in | CloudWatch Logs, the log group of `ccm-<env>-api` |
 | Scheduled sweeps, reachability, imports | the log group of `ccm-<env>-tasks` |
-| Reports applied or refused | the log group of `ccm-<env>-ingest`. One JSON line per report: `{"msg":"report", …}`; `"bad report dropped"`; `"report failed, will retry"`. |
-| A scanner's work | `/ccm-<env>/scanner/<id>` in the scanner's region: one stream per task, one line per site |
+| Reports applied or refused | the log group of `ccm-<env>-ingest`: one event per report, `ingest.<report type>` (warn when it wasn't applied), `ingest.bad` (dropped), `ingest.retry` |
+| A scanner's work | `/ccm-<env>/scanner/<id>` in the scanner's region: one stream per task |
+| A whole run | the Scans page → **Diagnostics** on the run: the run, its log on the hub and its failures, as one file |
 | Running scanner tasks | ECS → cluster `ccm-<env>-<id>` → Tasks |
 | Queues | SQS in each region: messages visible and in flight on `-jobs.fifo` and `-now.fifo`; the dead-letter queues |
 | Scanner status | the Scans page: last seen, egress location, tasks, jobs |
 
 Function logs are kept for 3 months, scanner logs for 1 month.
+
+**The log format.** Every log line, in every function and scanner, is one JSON event:
+
+```json
+{"t":"2026-12-18T10:41:07.512Z","level":"error","event":"site.failed","msg":"https://www.example.com/ failed during \"S1: reloading to check the choice is remembered\": page.goto: Timeout 45000ms exceeded.",
+ "scanner":"eu","passId":"eu","task":"…","runId":"…-eu","siteId":"www-example-com","host":"www.example.com","ms":61234,
+ "err":{"name":"TimeoutError","message":"…","stack":["at …"]},"data":{"cause":"Timeout","lastStep":"S1: …","attempt":2,"willRetry":true,"slowestSteps":[…]}}
+```
+
+- `level`: `debug`, `info`, `warn`, `error`. `LOG_LEVEL` sets the lowest level written (default `info`; `debug` adds every scan step with its time).
+- `event`: what happened. The useful ones:
+
+| Event | Level | Has |
+|---|---|---|
+| `location.check` | info; error (scanner) or warn (local) when it fails | `data.services`: each service's country, region, HTTP status, tries, time and error; `reused`, `ipChanged`, `reason` |
+| `site.start`, `site.done` | info | `ms`; `data`: status, findings, CMP, pages, each scenario's time, page errors, slowest steps |
+| `site.failed` | error | `err` with stack; `data.cause` (a short label such as `Timeout` or `net::ERR_NAME_NOT_RESOLVED`), `lastStep`, `attempt`, `willRetry` |
+| `site.step` | debug | each step and how long the previous one took |
+| `page.error` | warn | a page that didn't load in a scenario |
+| `browser.launch`, `browser.crash` | info, error | browser version; free memory at the crash |
+| `scanner.ready`, `scanner.exit` | info | versions and settings; outcomes by kind |
+| `job.refused`, `job.retry`, `job.failed`, `report.failed`, `control.failed` | warn, error | the job and the reason |
+| `ingest.*`, `dlq.*`, `api.error`, `api.exception`, `api.slow` | | hub side |
+
+- Ids: `runId`, `passId`, `siteId`, `host`, `scanner`, `task`. `ms`: how long it took.
+- Never logged: secrets (token, password, cookie and session fields are replaced with `[redacted]`), cookie values, and full IP addresses (the last part is masked: `203.0.113.x`).
+
+**CloudWatch Logs Insights queries.** Logs Insights reads the JSON fields. Pick the scanner's log group in its region (or the hub's function groups) and paste one of these:
+
+Everything for one run, in order:
+```
+fields @timestamp, level, event, siteId, msg
+| filter runId = "<run id>"
+| sort @timestamp asc
+| limit 1000
+```
+
+Failures by cause, last 7 days:
+```
+filter event = "site.failed"
+| stats count(*) as failures by data.cause, data.lastStep
+| sort failures desc
+```
+
+Every location check, with what each service said:
+```
+fields @timestamp, level, data.reason, data.reused, data.ipChanged, data.services.0.name, data.services.0.error, data.services.1.name, data.services.1.error
+| filter event = "location.check"
+| sort @timestamp desc
+```
+
+The slowest sites:
+```
+filter event = "site.done"
+| fields siteId, ms / 1000 as seconds, data.status, data.pageErrorCount
+| sort seconds desc
+| limit 25
+```
+
+Browser crashes and scanner errors:
+```
+fields @timestamp, event, msg, data.freeMemoryMb
+| filter event in ["browser.crash", "scanner.error", "job.unfinished"]
+| sort @timestamp desc
+```
 
 ### 12.2 Alarms
 
@@ -789,7 +855,7 @@ npm run cdk -- deploy --all -c env=dev --outputs-file cdk-outputs-dev.json
   - Running tasks finish with the old image; new tasks use the new one.
 - **Order:**
   - Hub–scanner messages carry a protocol version. The hub reads every version listed in `SUPPORTED_VERSIONS` in `scanner/cloud/protocol.ts`; today that is version 1 only. A change that needs a new version adds it there, and is deployed to the hub before the scanners.
-  - A message from an unsupported version is dropped and logged as "bad report dropped".
+  - A message from an unsupported version is dropped and logged as `ingest.bad` ("Bad report dropped").
   - See [SCANNERS.md §3.7](SCANNERS.md).
 
 Deploy at a quiet time, or pause running runs first. A deploy doesn't lose work: jobs wait in the queues.
@@ -1017,6 +1083,7 @@ You can add these through a scanner's `environment`:
 | `MAX_PAGES` | 10 | Pages per site when a scan was started without a page count. |
 | `SCANNER_MARKER_HEADER` | `true` | Send the header that identifies the scanner. |
 | `EGRESS_SERVICES` | built in | The geolocation services used for the location check, comma-separated. |
+| `LOG_LEVEL` | `info` | `debug` adds every scan step with its time; `warn` keeps only problems. |
 | `IP_ECHO_URL` | `https://checkip.amazonaws.com` | Public IP echo. While the IP is unchanged, a verified location is reused. Empty: off. |
 | `EGRESS_REUSE_MINUTES` | 60 | How long a verified location is reused while the IP is unchanged. |
 | `EGRESS_ATTEMPTS`, `EGRESS_RETRY_MS` | 3, 2000 | Tries per geolocation service, and the wait between them. |

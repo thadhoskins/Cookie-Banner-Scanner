@@ -7,6 +7,8 @@
 //   npm run check [-- --dead] [--site <id|host>] [--mark-dead <id|host> [--note "..."]] [--restore <id|host>] [--list]
 //   npx tsx cli.ts report [--jurisdiction EU]
 //   npm run rescore            (re-apply the current rules to stored scans; no rescanning)
+//   npm run logs -- [--run ID] [--site <id|host>] [--pass eu] [--level warn] [--event location] [--q text] [--hours 24] [--limit 200] [--json]
+//   npm run diagnostics -- [--run ID] [--out file.json]   (the latest run if no --run)
 import fs from "node:fs";
 import path from "node:path";
 
@@ -14,7 +16,7 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flag = (name: string) => argv.includes(`--${name}`);
 const opt = (name: string) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : undefined; };
-const VALUE_FLAGS = ["--not-owned", "--out", "--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction", "--site", "--mark-dead", "--restore", "--note"];
+const VALUE_FLAGS = ["--run", "--level", "--event", "--q", "--hours", "--limit", "--not-owned", "--out", "--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction", "--site", "--mark-dead", "--restore", "--note"];
 const positional = argv.slice(1).filter((a, i, arr) => !a.startsWith("--") && !VALUE_FLAGS.includes(arr[i - 1]));
 
 if (flag("headful")) process.env.HEADFUL = "true";
@@ -102,6 +104,34 @@ async function main() {
       const differ = r.changed.filter((c) => c.toConfirmed && c.toConfirmed !== c.to);
       console.log(`Different when counting confirmed findings only: ${differ.length}`);
       for (const c of differ) console.log(`  ${c.jurisdiction.padEnd(6)} ${c.siteUrl}  ${c.to} → ${c.toConfirmed}`);
+      return;
+    }
+    case "logs": {
+      const { readLogs, formatEvent } = await import("./scanner/log");
+      const site = opt("site");
+      const found = site ? sitesMod.loadSites().find((x) => x.id === site || x.host === site) : undefined;
+      const level = opt("level") as any;
+      const events = readLogs({
+        runId: opt("run"), siteId: found?.id ?? site, passId: opt("pass"), level, event: opt("event"), text: opt("q"),
+        since: new Date(Date.now() - Number(opt("hours") || 24) * 3600_000), limit: Number(opt("limit") || 200),
+      });
+      if (!events.length) console.log(`No log events match (logs are in ${path.join(SETTINGS.dataDir, "logs")}). Try --hours 168, or a lower --level.`);
+      for (const e of events) console.log(flag("json") ? JSON.stringify(e) : formatEvent(e));
+      return;
+    }
+    case "diagnostics": {
+      const { listRuns, loadRun } = await import("./scanner/store");
+      const { buildDiagnostics } = await import("./scanner/diagnostics");
+      const id = opt("run");
+      const run = id ? loadRun(id) : listRuns()[0];
+      if (!run) { console.error(id ? `Run ${id} not found` : "No runs yet"); process.exit(1); }
+      const out = opt("out") ?? path.join(SETTINGS.dataDir, `diagnostics-${run.id}.json`);
+      const d = buildDiagnostics(run);
+      fs.writeFileSync(out, JSON.stringify(d, null, 2));
+      console.log(`Run ${run.id} (${run.passId}, ${run.state}): ${d.summary.completed} done, ${d.summary.failed} failed, ${d.summary.warnings} warning(s), ${d.summary.errors} error(s).`);
+      for (const f of d.summary.failuresByCause) console.log(`  ${String(f.count).padStart(4)} × ${f.cause}`);
+      for (const c of d.locationChecks.filter((x: any) => !x.ok) as any[]) console.log(`  location check failed at ${c.t}: ${c.reason}`);
+      console.log(`Wrote ${out}. It has no secrets and masks IP addresses, so it can be shared for troubleshooting.`);
       return;
     }
     case "egress": {
@@ -204,7 +234,7 @@ async function main() {
       return;
     }
     default:
-      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <us|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
+      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <us|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU] | logs [--run ID] [--site id] [--level warn] [--event name] [--hours N] | diagnostics [--run ID] [--out file]");
   }
 }
 

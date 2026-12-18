@@ -49,11 +49,14 @@ export async function publicIp(): Promise<string | undefined> {
 
 /** One geolocation service, with retries for timeouts, rate limits and server errors. */
 async function lookup(svc: { name: string; url: string }) {
-  let last = "";
-  for (let attempt = 1; attempt <= SETTINGS.egressAttempts; attempt++) {
+  let last = "", status: number | undefined, attempt = 0;
+  const t0 = Date.now();
+  const done = () => ({ attempts: attempt, ms: Date.now() - t0, status });
+  for (attempt = 1; attempt <= SETTINGS.egressAttempts; attempt++) {
     if (attempt > 1) await sleep(SETTINGS.egressRetryMs * (attempt - 1));
     try {
       const res = await fetch(svc.url, { signal: AbortSignal.timeout(10_000), headers: { accept: "application/json, */*" } });
+      status = res.status;
       const text = await res.text();
       if (!res.ok) {
         let title = "";
@@ -66,18 +69,20 @@ async function lookup(svc: { name: string; url: string }) {
       const country = String(body.country || body.countryCode || body.country_code || "").toUpperCase() || undefined;
       const region = body.state || body.region || body.regionName || body.region_code || undefined;
       if (!country) { last = "no country in the answer"; break; }
-      return { name: svc.name, ok: true, country, region: regionCode(country, region) ?? region, raw: body, ip: body.ip || body.query, city: body.city };
+      return { name: svc.name, ok: true, country, region: regionCode(country, region) ?? region, raw: body, ip: body.ip || body.query, city: body.city, ...done() };
     } catch (e: any) {
-      last = e?.name === "TimeoutError" ? "timed out after 10 s" : String(e?.message || e);
+      status = undefined;
+      last = e?.name === "TimeoutError" ? "timed out after 10 s" : `${String(e?.message || e)}${e?.cause?.code ? ` (${e.cause.code})` : ""}`;
     }
   }
-  return { name: svc.name, ok: false, error: last + (SETTINGS.egressAttempts > 1 ? ` (${SETTINGS.egressAttempts} tries)` : "") };
+  attempt = Math.min(attempt, SETTINGS.egressAttempts);
+  return { name: svc.name, ok: false, error: last + (attempt > 1 ? ` (${attempt} tries)` : ""), ...done() };
 }
 
 /** Look up this machine's public location with each configured service. */
 export async function checkEgress(): Promise<EgressInfo> {
   const [echoIp, ...found] = await Promise.all([publicIp(), ...SETTINGS.egressServices.map(lookup)]);
-  const sources: EgressInfo["sources"] = found.map(({ ip: _ip, city: _city, ...s }) => s);
+  const sources: EgressInfo["sources"] = found.map(({ ip: _ip, city: _city, ...s }: any) => s);
   const first = found.find((s) => s.ok) as { country?: string; region?: string } | undefined;
   return {
     ip: found.map((s: any) => s.ip).find(Boolean),

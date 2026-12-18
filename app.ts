@@ -18,6 +18,9 @@ import { issueRows, issueSummary, paginate, queryCookies, querySiteList, querySi
 import { REACH_GROUPS, REACH_TAGS, buildUnreachable, describeChain, loadListProblems } from "./scanner/reachability";
 import { TEMPLATE_CSV, loadSites, sitesToCsv } from "./scanner/sites";
 import { evidencePath, listRuns, loadLatest, loadRun, loadScan, siteHistory } from "./scanner/store";
+import { buildDiagnostics } from "./scanner/diagnostics";
+import { APP_VERSION, buildId } from "./scanner/version";
+import { errorInfo, logger, readLogs, type Level } from "./scanner/log";
 import type { EgressInfo, SiteScan } from "./scanner/types";
 import type { Auth } from "./scanner/cloud/auth";
 import { cancelCheck, cloudMode, homePass, hubDeps, loadCheck, recheckScan, scannerList, startCheck, startScans } from "./scanner/cloud/hub";
@@ -26,6 +29,16 @@ import { cancelRun, resumeRun } from "./scanner/cloud/dispatcher";
 export const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "5mb" }));
+// Server errors (5xx) and slow API calls are logged with the route, the status and the time taken.
+app.use((req, res, next) => {
+  const t0 = Date.now();
+  res.on("finish", () => {
+    const ms = Date.now() - t0;
+    if (res.statusCode >= 500) logger.error("api.error", `${req.method} ${req.path} → ${res.statusCode}`, { ms, data: { status: res.statusCode, error: (res.locals as any).error } });
+    else if (ms > 10_000 && req.path.startsWith("/api/")) logger.warn("api.slow", `${req.method} ${req.path} took ${Math.round(ms / 1000)} s`, { ms, data: { status: res.statusCode } });
+  });
+  next();
+});
 app.use(express.text({ type: ["text/csv", "text/plain"], limit: "5mb" }));
 
 // Cloud mode: sign-in routes, then every API call and screenshot needs a session (auth.ts).
@@ -45,6 +58,7 @@ let active: PassHandle | null = null;
 app.get("/api/meta", async (req, res) => {
   const cloud = cloudMode() ? { scanners: await scannerList(), homePass: homePass() } : undefined;
   res.json({
+    version: { app: APP_VERSION, build: buildId() ?? null },
     jurisdictions: JURISDICTIONS, passes: PASSES, checks: CHECKS, cookieChecks: [...COOKIE_CHECKS], ruleSetVersion: RULE_SET_VERSION, kb: KB_STATS,
     settings: { maxPages: SETTINGS.maxPages, concurrency: SETTINGS.concurrency, browserChannel: SETTINGS.browserChannel, quickCheck: SETTINGS.quickCheck, dead: healthRules() },
     activeRun: cloud ? listRuns().find((r) => r.state === "running")?.id ?? null : active && active.run.state === "running" ? active.run.id : null,
@@ -310,6 +324,23 @@ app.get("/api/runs", (req, res) => {
   const runs = listRuns().map(({ log, ...r }) => ({ ...r, logTail: log.slice(-3) }));
   res.json(wantsPage(Q(req)) ? paginate(runs, Q(req), undefined, 25) : runs);
 });
+// Everything about one run for troubleshooting, as a file to download or send on.
+app.get("/api/runs/:id/diagnostics", (req, res) => {
+  const r = active?.run.id === req.params.id ? active.run : loadRun(req.params.id);
+  if (!r) return res.status(404).json({ error: "Not found" });
+  res.setHeader("Content-Disposition", `attachment; filename="diagnostics-${r.id.replace(/[^\w.-]/g, "_")}.json"`);
+  res.json(buildDiagnostics(r, { cloud: cloudMode() }));
+});
+
+// The structured log (local mode): newest last. ?run= &site= &pass= &level= &event= &q= &hours= &limit=
+app.get("/api/logs", (req, res) => {
+  if (cloudMode()) return res.json({ events: [], note: "In AWS the logs are in CloudWatch; docs/DEPLOYMENT.md §12.1 has queries." });
+  const q = req.query as Record<string, string | undefined>;
+  const level = ["debug", "info", "warn", "error"].includes(q.level ?? "") ? q.level as Level : undefined;
+  const hours = Number(q.hours || 24 * 7);
+  res.json({ events: readLogs({ runId: q.run, siteId: q.site, passId: q.pass, level, event: q.event, text: q.q, since: new Date(Date.now() - hours * 3600_000), limit: Math.min(5000, Number(q.limit || 500)) }) });
+});
+
 app.get("/api/runs/:id", (req, res) => {
   const r = active?.run.id === req.params.id ? active.run : loadRun(req.params.id);
   return r ? res.json(r) : res.status(404).json({ error: "Not found" });
@@ -423,4 +454,10 @@ app.use("/evidence", async (req, res, next) => {
 app.use("/evidence", express.static(evidencePath(), { fallthrough: false, index: false, dotfiles: "deny" }));
 
 app.use("/api", (_req, res) => res.status(404).json({ error: "Unknown API route" }));
+// Uncaught route errors: logged with the stack, answered without it.
+app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  logger.error("api.exception", `${req.method} ${req.path} failed: ${err?.message || err}`, { err: errorInfo(err) });
+  if (res.headersSent) return;
+  res.status(err?.status || 500).json({ error: err?.message || "Server error" });
+});
 

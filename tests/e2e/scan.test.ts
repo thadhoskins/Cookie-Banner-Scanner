@@ -248,6 +248,23 @@ test("a pass pauses when the location is wrong, then resumes", async () => {
   assert.equal(r2.state, "done", r2.log.join("\n"));
   assert.equal(r2.completed.length, 2);
   assert.ok(loadLatest().some((s) => s.runId === r.id && s.jurisdiction === "EU"));
+
+  // The structured log has the whole story: the failed and passed location checks with each
+  // service's answer, each site's start and result with timings, and the pause and the end.
+  const { readLogs } = await import("../../scanner/log");
+  const ev = readLogs({ runId: r.id });
+  const checks = ev.filter((e) => e.event === "location.check");
+  assert.equal(checks[0].level, "warn");
+  assert.deepEqual((checks[0].data!.services as any[]).map((x) => x.country), ["US", "US"]);
+  assert.ok((checks[0].data!.services as any[]).every((x) => typeof x.ms === "number" && x.attempts === 1));
+  assert.ok(checks.some((e) => e.level === "info" && e.data!.ok === true));
+  assert.ok(ev.some((e) => e.event === "run.pause" && e.data!.why === "location"));
+  assert.ok(ev.some((e) => e.event === "run.start") && ev.some((e) => e.event === "run.resume"));
+  const done = ev.filter((e) => e.event === "site.done");
+  assert.deepEqual(done.map((e) => e.siteId).sort(), [site("site-a").id, site("site-b").id].sort());
+  assert.ok(done.every((e) => typeof e.ms === "number" && Array.isArray(e.data!.scenarios)));
+  assert.ok(ev.some((e) => e.event === "run.done"));
+  assert.ok(r2.log.some((l) => /WARN Location check: .*needs one of/.test(l)), "the run's own log marks the warning");
 });
 
 test("dead sites: the quick check skips a site that refuses connections, it is marked dead, then a recheck brings it back", async () => {
