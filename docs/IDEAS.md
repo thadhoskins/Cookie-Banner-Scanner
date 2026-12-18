@@ -2,7 +2,8 @@
 
 Features to build later. Nothing here is scheduled. Each entry says what it is, what already
 exists to build on, and the questions to answer before starting. The larger planned phases are
-in [`DESIGN.md`](DESIGN.md) ("Phase 2+").
+in [`DESIGN.md`](DESIGN.md) ("Phase 2+"), and the plan to merge in the OneTrust tool is in
+[`MERGE-PLAN.md`](MERGE-PLAN.md).
 
 ## 1. Scheduled recheck of the dead list
 
@@ -26,11 +27,18 @@ so sites that come back online return to the scan list without anyone clicking a
 
 ## 2. Jira tickets for non-compliant sites
 
-**What.** When a scan finds a site non-compliant, open a Jira ticket for it automatically.
+**What.** Open Jira tickets automatically, of two kinds:
+- **Non-compliance:** a scan finds a site non-compliant.
+- **Onboarding:** a site has been added to OneTrust from the app and its scripts are published
+  (see [`MERGE-PLAN.md`](MERGE-PLAN.md) §3.6). The ticket carries a report of the site's OneTrust
+  setup (website, organization, scan schedule and last OneTrust scan, cookies found by
+  category, test and production script status) and the **production banner script** for the
+  owner to install, with where to put it.
 
+For both kinds:
 - **People:** the site's owner, plus others in marketing (for example a marketing group or
   named watchers).
-- **Content:** the findings, each with a link to it in the dashboard, plus links to:
+- **Content (non-compliance):** the findings, each with a link to it in the dashboard, plus links to:
   - the site's page in the dashboard;
   - the site's OneTrust instance (its domain or script in OneTrust);
   - the site itself.
@@ -55,6 +63,9 @@ so sites that come back online return to the scan list without anyone clicking a
   owner.
 - **OneTrust link:** the address format of the OneTrust console for a domain, and where it
   comes from (worked out from the scan, or a column in the site list).
+- **Onboarding tickets:** when to open one (when the script is ready, or as soon as onboarding
+  starts, updated as it goes), and when to close it (when a compliance scan finds the banner
+  on the live site).
 - **Dashboard links:** the dashboard's public address (the hub URL behind sign-in).
 - **Testing:** a test project in Jira, so tickets can be checked before they reach owners.
 
