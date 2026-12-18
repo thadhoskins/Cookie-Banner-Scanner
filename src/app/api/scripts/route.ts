@@ -1,8 +1,9 @@
 import { listWebsiteScripts, OneTrustError, readConfig } from "@/lib/onetrust";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
-export async function GET(request: Request) {
+export async function GET() {
   const config = readConfig();
   if (!config.ok) {
     return Response.json(
@@ -11,11 +12,8 @@ export async function GET(request: Request) {
     );
   }
 
-  const scriptType = new URL(request.url).searchParams.get("scriptType");
-  const type = scriptType === "test" ? "test" : "production";
-
   try {
-    const scripts = await listWebsiteScripts(config.value, fetch, type);
+    const scripts = await listWebsiteScripts(config.value, fetch);
     return Response.json({ scripts }, { headers: { "cache-control": "no-store" } });
   } catch (error) {
     const status = error instanceof OneTrustError ? error.status : 502;

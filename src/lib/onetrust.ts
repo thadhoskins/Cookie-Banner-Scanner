@@ -14,7 +14,14 @@ import {
   type PublishRequestItem,
   type PublishScriptType,
 } from "./publish";
-import { needsScriptPublish, parseInstant, parsePublishStatus, type ScriptPublishRow } from "./scripts";
+import {
+  emptyChannelDetails,
+  needsScriptPublish,
+  parseInstant,
+  parsePublishStatus,
+  type ScriptChannelDetails,
+  type ScriptPublishRow,
+} from "./scripts";
 import { buildSchedulePayload, type DomainRef, type ScheduleInput, type SchedulePayloadItem } from "./schedule";
 
 export type OneTrustConfig = {
@@ -564,10 +571,24 @@ async function loadCookieDeltaForPublish(
   }
 }
 
+function toChannelDetails(details: {
+  publishStatus: ReturnType<typeof parsePublishStatus>;
+  publishDate: string | null;
+  publishVersion: string | null;
+  publishBy: string | null;
+}): ScriptChannelDetails {
+  return {
+    publishStatus: details.publishStatus,
+    publishDate: details.publishDate,
+    publishVersion: details.publishVersion,
+    publishBy: details.publishBy,
+  };
+}
+
+/** Load test and production script details for every website (banner cookies need production). */
 export async function listWebsiteScripts(
   config: OneTrustConfig,
   fetchImpl: typeof fetch = fetch,
-  scriptType: "production" | "test" = "production",
 ): Promise<ScriptPublishRow[]> {
   const websites = await listWebsites(config, fetchImpl);
   const rows: ScriptPublishRow[] = new Array(websites.length);
@@ -576,35 +597,58 @@ export async function listWebsiteScripts(
     const settled = await Promise.all(
       slice.map(async (site, offset) => {
         const at = index + offset;
-        try {
-          const details = await getScriptDetails(config, site.domainId, fetchImpl, scriptType);
-          const delta = await loadCookieDeltaForPublish(config, site, details.publishDate, details.publishStatus, fetchImpl);
-          rows[at] = {
-            domainId: site.domainId,
-            domainName: site.domainName,
-            orgName: site.orgName,
-            lastScannedDate: site.lastScannedDate,
-            publishStatus: details.publishStatus,
-            publishDate: details.publishDate,
-            publishVersion: details.publishVersion,
-            publishBy: details.publishBy,
-            ...delta,
-            error: null,
-          };
-        } catch (cause) {
-          rows[at] = {
-            domainId: site.domainId,
-            domainName: site.domainName,
-            orgName: site.orgName,
-            lastScannedDate: site.lastScannedDate,
-            publishStatus: null,
-            publishDate: null,
-            publishVersion: null,
-            publishBy: null,
-            ...emptyDeltaFields(),
-            error: cause instanceof Error ? cause.message : "Could not load script details.",
-          };
+        const [testResult, productionResult] = await Promise.allSettled([
+          getScriptDetails(config, site.domainId, fetchImpl, "test"),
+          getScriptDetails(config, site.domainId, fetchImpl, "production"),
+        ]);
+
+        const test =
+          testResult.status === "fulfilled" ? toChannelDetails(testResult.value) : emptyChannelDetails();
+        const production =
+          productionResult.status === "fulfilled"
+            ? toChannelDetails(productionResult.value)
+            : emptyChannelDetails();
+
+        const channelErrors: string[] = [];
+        if (testResult.status === "rejected") {
+          channelErrors.push(
+            `Test: ${testResult.reason instanceof Error ? testResult.reason.message : "Could not load test script details."}`,
+          );
         }
+        if (productionResult.status === "rejected") {
+          channelErrors.push(
+            `Production: ${productionResult.reason instanceof Error ? productionResult.reason.message : "Could not load production script details."}`,
+          );
+        }
+
+        let delta = emptyDeltaFields();
+        if (productionResult.status === "fulfilled") {
+          try {
+            delta = await loadCookieDeltaForPublish(
+              config,
+              site,
+              production.publishDate,
+              production.publishStatus,
+              fetchImpl,
+            );
+          } catch (cause) {
+            delta = {
+              ...emptyDeltaFields(),
+              deltaError: cause instanceof Error ? cause.message : "Could not load scan delta.",
+            };
+          }
+        }
+
+        rows[at] = {
+          domainId: site.domainId,
+          domainName: site.domainName,
+          orgName: site.orgName,
+          lastScannedDate: site.lastScannedDate,
+          test,
+          production,
+          ...delta,
+          error: channelErrors.length > 0 ? channelErrors.join(" ") : null,
+        };
       }),
     );
     void settled;

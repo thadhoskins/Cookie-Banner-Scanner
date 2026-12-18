@@ -1,7 +1,13 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { needsScriptPublish, publishNeedsReason, type ScriptPublishRow } from "@/lib/scripts";
+import {
+  combinedPublishStatus,
+  needsScriptPublish,
+  publishNeedsReason,
+  type ScriptChannelDetails,
+  type ScriptPublishRow,
+} from "@/lib/scripts";
 import type { PublishOutcome, PublishRequestItem } from "@/lib/publish";
 
 type Status = { configured: boolean; host?: string; missing: string[]; error?: string };
@@ -29,6 +35,22 @@ function formatWhen(value: string | null | undefined): string {
   const date = new Date(value.endsWith("Z") || value.includes("+") ? value : `${value}Z`);
   if (Number.isNaN(date.getTime())) return value;
   return `${CHICAGO.format(date)} CT`;
+}
+
+function channelSummary(channel: ScriptChannelDetails): { status: string; when: string; version: string | null } {
+  return {
+    status: channel.publishStatus ?? "—",
+    when: formatWhen(channel.publishDate),
+    version: channel.publishVersion,
+  };
+}
+
+function statusFlagClass(label: string): string {
+  const lower = label.toLowerCase();
+  if (lower.includes("publishing") || lower.includes("waiting")) return "needs";
+  if (lower.includes("failed") || lower.includes("draft") || lower.includes("unknown")) return "needs";
+  if (lower === "both published") return "just";
+  return "muted";
 }
 
 export function ScriptPublish() {
@@ -89,9 +111,8 @@ export function ScriptPublish() {
     setBusy("load");
     setError("");
     clearReviewState();
-    const requestedType = scriptType;
     try {
-      const response = await fetch(`/api/scripts?scriptType=${requestedType}`, { signal: controller.signal });
+      const response = await fetch("/api/scripts", { signal: controller.signal });
       const body = (await response.json()) as { scripts?: ScriptPublishRow[]; error?: string };
       if (seq !== loadSeq.current) return;
       if (!response.ok || !body.scripts) throw new Error(body.error || "Could not load script publish status.");
@@ -149,22 +170,33 @@ export function ScriptPublish() {
       if (!response.ok) throw new Error(body.error || "Could not publish scripts.");
       setOutcomes(body.outcomes);
       setReview(body.requests);
-      const succeeded = new Set(
-        body.outcomes.filter((item) => item.success).map((item) => item.domainId.toLowerCase()),
-      );
-      if (succeeded.size > 0) {
+      const now = new Date().toISOString().slice(0, 19);
+      const succeeded = body.outcomes.filter((item) => item.success);
+      if (succeeded.length > 0) {
+        const byId = new Map(succeeded.map((item) => [item.domainId.toLowerCase(), item]));
         setRows((current) =>
           current.map((row) => {
-            if (!succeeded.has(row.domainId.toLowerCase())) return row;
-            return {
-              ...row,
-              publishStatus: "PUBLISHED",
-              publishDate: new Date().toISOString().slice(0, 19),
-              addedCookieCount: 0,
-              removedCookieCount: 0,
-              deltaError: null,
-              error: null,
-            };
+            const outcome = byId.get(row.domainId.toLowerCase());
+            if (!outcome) return row;
+            // OneTrust often leaves status as PUBLISHING until the CDN job finishes.
+            const markPublishing = (channel: ScriptChannelDetails): ScriptChannelDetails => ({
+              ...channel,
+              publishStatus: "PUBLISHING",
+              publishDate: now,
+            });
+            let next = { ...row, error: null, deltaError: null };
+            if (outcome.scriptType === "test" || (outcome.scriptType === "production" && publishTestFirst)) {
+              next = { ...next, test: markPublishing(row.test) };
+            }
+            if (outcome.scriptType === "production") {
+              next = {
+                ...next,
+                production: markPublishing(row.production),
+                addedCookieCount: 0,
+                removedCookieCount: 0,
+              };
+            }
+            return next;
           }),
         );
       }
@@ -205,9 +237,9 @@ export function ScriptPublish() {
         <div>
           <h1>Script publish</h1>
           <p className="lede">
-            New cookies found by a scan do not appear in the banner until the website script is published. Review sites
-            that need a publish, then publish test or production scripts through OneTrust (same confirm step as scan
-            scheduling).
+            New cookies found by a scan do not appear in the banner until the production script is published. Status shows
+            both test and production (including in-progress publishes). Choose which script type to publish, then review
+            and confirm like scan scheduling.
           </p>
         </div>
         <div className={status?.configured ? "pill ready" : "pill"}>
@@ -233,18 +265,12 @@ export function ScriptPublish() {
       <section className="panel">
         <div className="controls scripts-controls">
           <label>
-            Script type
+            Publish target
             <select
               value={scriptType}
               disabled={busy != null}
               onChange={(event) => {
-                abortRef.current?.abort();
-                loadSeq.current += 1;
-                setBusy(null);
                 setScriptType(event.target.value as "production" | "test");
-                setRows([]);
-                setSelected(new Set());
-                setError("");
                 clearReviewState();
               }}
             >
@@ -277,8 +303,8 @@ export function ScriptPublish() {
       {error ? <p className="banner error">{error}</p> : null}
       {outcomes ? (
         <p className={failed > 0 ? "banner error" : "banner ok"}>
-          Published {succeeded} of {outcomes.length} website{outcomes.length === 1 ? "" : "s"}
-          {failed > 0 ? `. ${failed} failed.` : "."}
+          Started publish for {succeeded} of {outcomes.length} website{outcomes.length === 1 ? "" : "s"}
+          {failed > 0 ? `. ${failed} failed.` : ". Reload to refresh when OneTrust finishes."}
         </p>
       ) : null}
 
@@ -365,7 +391,7 @@ export function ScriptPublish() {
               </dl>
               <p className="subtle">
                 OneTrust will reuse each site’s last publish settings (languages, autoblock, etc.). Confirm only after
-                reviewing the selection.
+                reviewing the selection. Publish jobs can stay in “publishing” until the CDN finishes.
               </p>
             </section>
           ) : null}
@@ -376,9 +402,10 @@ export function ScriptPublish() {
                 <tr>
                   <th></th>
                   <th>Website</th>
-                  <th>Flags</th>
-                  <th>Publish status</th>
-                  <th>Last published</th>
+                  <th>Status</th>
+                  <th>Status time</th>
+                  <th>Test</th>
+                  <th>Production</th>
                   <th>Added</th>
                   <th>Removed</th>
                   <th>Last scan</th>
@@ -387,8 +414,10 @@ export function ScriptPublish() {
               </thead>
               <tbody>
                 {visible.map((row) => {
-                  const needs = needsScriptPublish(row);
                   const reason = publishNeedsReason(row);
+                  const combined = combinedPublishStatus(row);
+                  const test = channelSummary(row.test);
+                  const production = channelSummary(row.production);
                   const outcome = outcomes?.find((item) => item.domainId.toLowerCase() === row.domainId.toLowerCase());
                   return (
                     <tr key={row.domainId} className={selected.has(row.domainId) ? "selected" : undefined}>
@@ -402,20 +431,24 @@ export function ScriptPublish() {
                         />
                       </td>
                       <td data-label="Website">{row.domainName}</td>
-                      <td data-label="Flags">
-                        <span className="flags">
-                          {needs ? <span className="flag needs">Needs publish</span> : <span className="flag muted">OK</span>}
-                          {outcome ? (
-                            <span className={outcome.success ? "flag just" : "flag needs"}>
-                              {outcome.success ? "Published" : "Failed"}
-                            </span>
-                          ) : null}
-                        </span>
+                      <td data-label="Status">
+                        <span className={`flag ${statusFlagClass(combined.label)}`}>{combined.label}</span>
+                        {outcome ? (
+                          <div className="subtle">
+                            Last action: {outcome.success ? `started ${outcome.scriptType}` : "failed"}
+                          </div>
+                        ) : null}
                       </td>
-                      <td data-label="Publish status">{row.publishStatus ?? "—"}</td>
-                      <td data-label="Last published">
-                        {formatWhen(row.publishDate)}
-                        {row.publishVersion ? <div className="reason" style={{ color: "var(--muted)" }}>{row.publishVersion}</div> : null}
+                      <td data-label="Status time">{formatWhen(combined.statusAt)}</td>
+                      <td data-label="Test">
+                        <div>{test.status}</div>
+                        <div className="subtle">{test.when}</div>
+                        {test.version ? <div className="subtle">{test.version}</div> : null}
+                      </td>
+                      <td data-label="Production">
+                        <div>{production.status}</div>
+                        <div className="subtle">{production.when}</div>
+                        {production.version ? <div className="subtle">{production.version}</div> : null}
                       </td>
                       <td data-label="Added">{row.addedCookieCount == null ? "—" : row.addedCookieCount}</td>
                       <td data-label="Removed">{row.removedCookieCount == null ? "—" : row.removedCookieCount}</td>
