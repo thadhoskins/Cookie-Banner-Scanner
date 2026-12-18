@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import { needsMonthlySchedule } from "@/lib/schedule";
 
 type Status = { configured: boolean; host?: string; missing: string[]; error?: string };
 
@@ -10,6 +11,8 @@ type Website = {
   status: string;
   lastScannedDate: string | null;
   scheduledDateOfNextScan: string | null;
+  intervalType?: string | null;
+  timeInterval?: number | null;
   orgName: string;
 };
 
@@ -23,6 +26,8 @@ type ScheduleItem = {
 type Outcome = { domainId: string; domainName: string; success: boolean; message: string; nextScanDate?: string };
 
 type ScheduleResponse = { dryRun: boolean; requests: ScheduleItem[]; outcomes: Outcome[]; error?: string };
+
+type ListFilter = "all" | "needs" | "justSetUp";
 
 const CHICAGO = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/Chicago",
@@ -46,8 +51,10 @@ export function Scheduler() {
   const [stagger, setStagger] = useState(true);
   const [email, setEmail] = useState("");
   const [query, setQuery] = useState("");
+  const [listFilter, setListFilter] = useState<ListFilter>("all");
   const [websites, setWebsites] = useState<Website[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [justSetUp, setJustSetUp] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState<"websites" | "review" | "apply" | null>(null);
   const [error, setError] = useState("");
   const [review, setReview] = useState<ScheduleItem[] | null>(null);
@@ -62,11 +69,17 @@ export function Scheduler() {
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    if (!needle) return websites;
-    return websites.filter((site) => site.domainName.toLowerCase().includes(needle) || site.orgName.toLowerCase().includes(needle));
-  }, [query, websites]);
+    return websites.filter((site) => {
+      if (listFilter === "needs" && !needsMonthlySchedule(site)) return false;
+      if (listFilter === "justSetUp" && !justSetUp.has(site.domainId)) return false;
+      if (!needle) return true;
+      return site.domainName.toLowerCase().includes(needle) || site.orgName.toLowerCase().includes(needle);
+    });
+  }, [query, websites, listFilter, justSetUp]);
 
-  const selectedSites = websites.filter((site) => selected.has(site.domainId));
+  const selectedSites = visible.filter((site) => selected.has(site.domainId));
+  const needsCount = websites.filter((site) => needsMonthlySchedule(site)).length;
+  const justSetUpCount = websites.filter((site) => justSetUp.has(site.domainId)).length;
 
   async function loadWebsites() {
     setBusy("websites");
@@ -130,12 +143,29 @@ export function Scheduler() {
       if (!response.ok) throw new Error(body.error || "Could not schedule scans.");
       setOutcomes(body.outcomes);
       setReview(body.requests);
+      const succeeded = body.outcomes.filter((item) => item.success);
+      if (succeeded.length > 0) {
+        setJustSetUp((current) => {
+          const next = new Set(current);
+          for (const item of succeeded) next.add(item.domainId);
+          return next;
+        });
+      }
       setWebsites((current) =>
         current.map((site) => {
-          const outcome = body.outcomes.find((item) => item.domainId === site.domainId && item.success && item.nextScanDate);
-          if (!outcome?.nextScanDate) return site;
-          const dated = outcome.nextScanDate.endsWith("Z") ? outcome.nextScanDate : `${outcome.nextScanDate}Z`;
-          return { ...site, scheduledDateOfNextScan: dated };
+          const outcome = body.outcomes.find((item) => item.domainId === site.domainId && item.success);
+          if (!outcome) return site;
+          const nextScan = outcome.nextScanDate
+            ? outcome.nextScanDate.endsWith("Z")
+              ? outcome.nextScanDate
+              : `${outcome.nextScanDate}Z`
+            : site.scheduledDateOfNextScan;
+          return {
+            ...site,
+            scheduledDateOfNextScan: nextScan,
+            intervalType: "MONTH",
+            timeInterval: 1,
+          };
         }),
       );
     } catch (cause) {
@@ -152,6 +182,12 @@ export function Scheduler() {
       else next.add(id);
       return next;
     });
+    setReview(null);
+    setOutcomes(null);
+  }
+
+  function selectVisibleOnly() {
+    setSelected(new Set(visible.map((site) => site.domainId)));
     setReview(null);
     setOutcomes(null);
   }
@@ -219,7 +255,7 @@ export function Scheduler() {
                 setReview(null);
               }}
             />
-            Spread the first scan across the month
+            Spread first scans evenly over 7 days
           </label>
           <label>
             Notification email
@@ -246,6 +282,7 @@ export function Scheduler() {
       {outcomes ? (
         <p className={failed > 0 ? "banner error" : "banner ok"}>
           Scheduled {succeeded} of {outcomes.length} websites{failed > 0 ? `. ${failed} failed.` : "."}
+          {succeeded > 0 ? " Newly scheduled sites are flagged Just set up for this session." : ""}
         </p>
       ) : null}
 
@@ -254,35 +291,55 @@ export function Scheduler() {
           <p className="summary">
             <span>{websites.length} websites</span>
             <span>{alreadyScheduled === 1 ? "1 already has a next scan" : `${alreadyScheduled} already have a next scan`}</span>
+            <span>{needsCount} need a monthly schedule</span>
+            <span>{justSetUpCount} just set up</span>
             <span>{selectedSites.length} selected</span>
+          </p>
+          <div className="filters">
+            <label>
+              Show
+              <select
+                value={listFilter}
+                onChange={(event) => {
+                  setListFilter(event.target.value as ListFilter);
+                  setReview(null);
+                  setOutcomes(null);
+                }}
+              >
+                <option value="all">All websites</option>
+                <option value="needs">Need a schedule (or not monthly × 1)</option>
+                <option value="justSetUp">Just set up this session</option>
+              </select>
+            </label>
+            <label>
+              Filter
+              <input type="search" value={query} placeholder="Website or organization" onChange={(event) => setQuery(event.target.value)} />
+            </label>
             <label className="check">
               <input
                 type="checkbox"
                 aria-label="Select visible websites"
                 checked={visible.length > 0 && visible.every((site) => selected.has(site.domainId))}
                 onChange={(event) => {
-                  setSelected((current) => {
-                    const next = new Set(current);
-                    for (const site of visible) {
-                      if (event.target.checked) next.add(site.domainId);
-                      else next.delete(site.domainId);
-                    }
-                    return next;
-                  });
-                  setReview(null);
-                  setOutcomes(null);
+                  if (event.target.checked) selectVisibleOnly();
+                  else {
+                    setSelected((current) => {
+                      const next = new Set(current);
+                      for (const site of visible) next.delete(site.domainId);
+                      return next;
+                    });
+                    setReview(null);
+                    setOutcomes(null);
+                  }
                 }}
               />
-              Select visible
+              Select visible ({visible.length})
             </label>
-          </p>
-          <label>
-            Filter
-            <input type="search" value={query} placeholder="Website or organization" onChange={(event) => setQuery(event.target.value)} />
-          </label>
+          </div>
           <div className="dock">
             <span>
               {selectedSites.length} selected for one scan per month
+              {stagger ? ", first runs spread evenly over the next 7 days" : ""}
               {review == null ? ". Review the schedule before it is written to OneTrust." : ""}
             </span>
             <div className="actions">
@@ -304,20 +361,21 @@ export function Scheduler() {
                       aria-label="Select visible websites"
                       checked={visible.length > 0 && visible.every((site) => selected.has(site.domainId))}
                       onChange={(event) => {
-                        setSelected((current) => {
-                          const next = new Set(current);
-                          for (const site of visible) {
-                            if (event.target.checked) next.add(site.domainId);
-                            else next.delete(site.domainId);
-                          }
-                          return next;
-                        });
-                        setReview(null);
-                        setOutcomes(null);
+                        if (event.target.checked) selectVisibleOnly();
+                        else {
+                          setSelected((current) => {
+                            const next = new Set(current);
+                            for (const site of visible) next.delete(site.domainId);
+                            return next;
+                          });
+                          setReview(null);
+                          setOutcomes(null);
+                        }
                       }}
                     />
                   </th>
                   <th>Website</th>
+                  <th>Flags</th>
                   <th>Status</th>
                   <th>Last scan</th>
                   <th>Next scan</th>
@@ -325,23 +383,34 @@ export function Scheduler() {
                 </tr>
               </thead>
               <tbody>
-                {visible.map((site) => (
-                  <tr key={site.domainId} className={selected.has(site.domainId) ? "selected" : undefined}>
-                    <td data-label="">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${site.domainName}`}
-                        checked={selected.has(site.domainId)}
-                        onChange={() => toggle(site.domainId)}
-                      />
-                    </td>
-                    <td data-label="Website">{site.domainName}</td>
-                    <td data-label="Status">{site.status || "—"}</td>
-                    <td data-label="Last scan">{formatWhen(site.lastScannedDate)}</td>
-                    <td data-label="Next scan">{formatWhen(site.scheduledDateOfNextScan)}</td>
-                    <td data-label="Organization">{site.orgName || "—"}</td>
-                  </tr>
-                ))}
+                {visible.map((site) => {
+                  const just = justSetUp.has(site.domainId);
+                  const needs = needsMonthlySchedule(site);
+                  return (
+                    <tr key={site.domainId} className={selected.has(site.domainId) ? "selected" : undefined}>
+                      <td data-label="">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${site.domainName}`}
+                          checked={selected.has(site.domainId)}
+                          onChange={() => toggle(site.domainId)}
+                        />
+                      </td>
+                      <td data-label="Website">{site.domainName}</td>
+                      <td data-label="Flags">
+                        <span className="flags">
+                          {just ? <span className="flag just">Just set up</span> : null}
+                          {needs ? <span className="flag needs">Needs schedule</span> : null}
+                          {!just && !needs ? <span className="flag muted">OK</span> : null}
+                        </span>
+                      </td>
+                      <td data-label="Status">{site.status || "—"}</td>
+                      <td data-label="Last scan">{formatWhen(site.lastScannedDate)}</td>
+                      <td data-label="Next scan">{formatWhen(site.scheduledDateOfNextScan)}</td>
+                      <td data-label="Organization">{site.orgName || "—"}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -357,7 +426,11 @@ export function Scheduler() {
             <dt>Scanner</dt>
             <dd>{region === "eastus" ? "East US" : "North Europe"}</dd>
             <dt>First runs</dt>
-            <dd>{stagger ? "Spread over the next 28 days at 09:00 UTC" : "OneTrust chooses the next run"}</dd>
+            <dd>
+              {stagger
+                ? `Spread evenly over the next 7 days at 09:00 UTC (${selectedSites.length} selected)`
+                : "OneTrust chooses the next run"}
+            </dd>
           </dl>
           <p>Scheduling replaces any existing scan schedule on the selected websites. The script tag on each site stays as it is.</p>
           {outcomes ? (
@@ -372,7 +445,10 @@ export function Scheduler() {
               <tbody>
                 {outcomes.map((item) => (
                   <tr key={item.domainId}>
-                    <td>{item.domainName}</td>
+                    <td>
+                      {item.domainName}
+                      {item.success ? <span className="flag just inline">Just set up</span> : null}
+                    </td>
                     <td>{item.success ? "Scheduled" : item.message}</td>
                     <td>{formatWhen(item.nextScanDate)}</td>
                   </tr>

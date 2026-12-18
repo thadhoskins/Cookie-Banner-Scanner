@@ -2,28 +2,49 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseOneTrustHost } from "./hosts";
 import { clearTokenCache, listWebsites, scheduleWebsites, type OneTrustConfig } from "./onetrust";
-import { buildSchedulePayload, parseScheduleBody, staggeredScanDate } from "./schedule";
+import { buildSchedulePayload, needsMonthlySchedule, parseScheduleBody, staggeredScanDate, STAGGER_DAYS } from "./schedule";
 
 const NOW = new Date("2026-12-18T16:00:00.000Z");
 const DOMAIN = "f2229953-b4b5-4042-8cb9-b78038cc4c46";
 
 describe("schedule payload", () => {
-  it("sets one scan per month and spreads the first run across 28 days", () => {
-    const payload = buildSchedulePayload(
-      [
-        { domainId: DOMAIN, domainName: "example.com" },
-        { domainId: "11111111-1111-4111-8111-111111111111", domainName: "shop.example.com" },
-      ],
-      { geoLocation: "eastus", stagger: true, emailRecipient: "", now: NOW },
-    );
+  it("sets one scan per month and spreads the first run evenly across 7 days", () => {
+    const domains = [
+      { domainId: DOMAIN, domainName: "example.com" },
+      { domainId: "11111111-1111-4111-8111-111111111111", domainName: "shop.example.com" },
+      { domainId: "22222222-2222-4222-8222-222222222222", domainName: "blog.example.com" },
+      { domainId: "33333333-3333-4333-8333-333333333333", domainName: "help.example.com" },
+      { domainId: "44444444-4444-4444-8444-444444444444", domainName: "docs.example.com" },
+      { domainId: "55555555-5555-4555-8555-555555555555", domainName: "api.example.com" },
+      { domainId: "66666666-6666-4666-8666-666666666666", domainName: "cdn.example.com" },
+    ];
+    const payload = buildSchedulePayload(domains, { geoLocation: "eastus", stagger: true, emailRecipient: "", now: NOW });
     assert.equal(payload[0]?.intervalType, "MONTH");
     assert.equal(payload[0]?.timeInterval, 1);
     assert.equal(payload[0]?.geoLocation, "eastus");
     assert.equal(payload[0]?.nextScanDate, "2026-12-19T09:00:00");
-    assert.equal(payload[1]?.nextScanDate, "2026-12-20T09:00:00");
-    assert.equal("nextScanDate" in (payload[0] ?? {}), true);
-    const dates = new Set(Array.from({ length: 40 }, (_, index) => staggeredScanDate(index, NOW)));
-    assert.equal(dates.size, 28);
+    assert.equal(payload[6]?.nextScanDate, "2026-12-25T09:00:00");
+    const dates = new Set(payload.map((item) => item.nextScanDate));
+    assert.equal(dates.size, STAGGER_DAYS);
+    const many = Array.from({ length: 184 }, (_, index) => staggeredScanDate(index, 184, NOW));
+    assert.equal(new Set(many).size, STAGGER_DAYS);
+    const counts = new Map<string, number>();
+    for (const date of many) counts.set(date, (counts.get(date) ?? 0) + 1);
+    const sizes = [...counts.values()];
+    assert.ok(Math.max(...sizes) - Math.min(...sizes) <= 1);
+  });
+
+  it("flags sites that still need a monthly schedule", () => {
+    assert.equal(needsMonthlySchedule({ scheduledDateOfNextScan: null }), true);
+    assert.equal(needsMonthlySchedule({ scheduledDateOfNextScan: "2026-12-20T09:00:00Z" }), false);
+    assert.equal(
+      needsMonthlySchedule({ scheduledDateOfNextScan: "2026-12-20T09:00:00Z", intervalType: "MONTH", timeInterval: 1 }),
+      false,
+    );
+    assert.equal(
+      needsMonthlySchedule({ scheduledDateOfNextScan: "2026-12-20T09:00:00Z", intervalType: "MONTH", timeInterval: 3 }),
+      true,
+    );
   });
 
   it("omits the first-run date when staggering is off", () => {
