@@ -39,7 +39,7 @@ Commands are written for PowerShell on Windows. They work the same in bash unles
 ## 1. What gets deployed
 
 ```
-                         Company IdP (TID or Okta)
+                         Okta (company sign-in)
                                    ▲  sign-in (OIDC)
  Browser ──HTTPS──► CloudFront ────┤
                     │   /          └─► S3: dashboard files
@@ -57,7 +57,7 @@ Commands are written for PowerShell on Windows. They work the same in bash unles
  │ SQS FIFO jobs + now queues ──► ECS Fargate tasks ────┼─────────┘
  │   (from the hub)               (Chromium, Spot)      │
  │ dead-letter queue ──► Lambda "dlq-forwarder"         │
- │ SSM parameter: the scanner's resource list           │
+ │ registers itself with the hub on every deploy ───────┼──► reports queue
  └──────────────────────────────────────────────────────┘
 ```
 
@@ -93,11 +93,16 @@ Commands are written for PowerShell on Windows. They work the same in bash unles
 | IAM roles | `ccm-<env>-<id>-scanner-task`, `-scanner-exec` | The task role: read its own queues, send reports, write its own results. |
 | VPC | 2 AZs, public subnets only | No NAT and no inbound rules. Tasks get a public IP, so their traffic leaves from the region. |
 | Lambda | dlq-forwarder (role `ccm-<env>-<id>-dlq-forwarder`) | Reports dead-lettered jobs to the hub as failed. |
-| SSM parameter | `/ccm-<env>/scanners/<id>` | Queue URLs, cluster, subnets and security group, read by the hub. |
+| Registration (custom resource) | `Registration` | On every deploy, sends the hub a `scanner.register` message with the scanner's location, region, queue URLs, cluster, task definition, subnets and security group. On destroy, sends `scanner.deregister`. It runs as a small Lambda with the dlq-forwarder role. See §7.6. |
 | Log group | `/ccm-<env>/scanner/<id>` | Scanner logs, kept for 1 month. |
 | Alarms and SNS | `ccm-<env>-<id>-alerts` | Dead-lettered jobs; failed location check. |
 
-**Names are fixed in advance**, built from `env`, the account id and the scanner id. So the hub and scanner stacks need no cross-stack references, and you can deploy, update or remove a scanner without touching the hub. Deploy the hub first.
+**Names are fixed in advance**, built from `env`, the account id and the scanner id. So the hub and scanner stacks need no cross-stack references:
+- a scanner finds the hub from those names: its reports queue is `https://sqs.<hubRegion>.amazonaws.com/<account>/ccm-<env>-scan-reports`;
+- the hub's permissions cover any resource named `ccm-<env>-*` in the account, in any region, so a new scanner needs no hub deploy;
+- the hub learns each scanner's queues and cluster from its registration message (§7.6).
+
+Deploy the hub first.
 
 **Data stays in two places:**
 - the EFS volume holds the JSON files the dashboard reads; the layout is the same as `data/` locally;
@@ -115,8 +120,8 @@ Nothing is stored in the scanner regions except queued jobs, for up to 4 days.
 |---|---|---|
 | An AWS account for the monitor (one per environment is best: `dev`, `prod`) | Cloud team | Everything |
 | Access to that account with enough rights to bootstrap CDK and create IAM roles. An IAM Identity Center permission set with AdministratorAccess is simplest for the first deploy. | Cloud team | §4, §7 |
-| An OIDC application in the company IdP (Trimble Identity or Okta), with group claims | IdP team | §7.3 |
-| Two IdP groups: viewers and admins (names are up to you) | IdP team or Privacy team | §3 |
+| An Okta app integration (OIDC web application) with a groups claim | Okta administrators | §7.3 |
+| Two Okta groups: viewers and admins (names are up to you) | Okta administrators or Privacy team | §3 |
 | An email address or distribution list for alarms and budget alerts | Privacy or operations | §3 |
 | Optional: a DNS name and a certificate for it | DNS team | §8 |
 
@@ -172,9 +177,8 @@ Then edit `dev.json`:
   "hubRegion": "us-east-1",
   "domain": null,
   "oidc": {
-    "issuer": "https://idp.example.com/oauth2/default",
+    "issuer": "https://example.okta.com",
     "clientId": "replace-with-client-id",
-    "scopes": "openid profile email groups",
     "groupsClaim": "groups",
     "viewerGroups": ["cookie-monitor-viewers", "cookie-monitor-admins"],
     "adminGroups": ["cookie-monitor-admins"]
@@ -201,7 +205,7 @@ Then edit `dev.json`:
 | `hubRegion` | yes | The hub's region. Use `us-east-1`. |
 | `domain` | no | `null`, or `{ "name": "monitor.example.com", "certificateArn": "arn:aws:acm:us-east-1:…" }`. Without it, the dashboard is served at its CloudFront address. See §8. |
 | `oidc` | yes | Sign-in settings; see the next table. |
-| `scanners` | yes | One entry per location; see "Each scanner" below. |
+| `scanners` | yes | One entry per location; see "Each scanner" below. The scanner stacks are built from this list, and the hub approves these scanners automatically when they register (§7.6). |
 | `homePass` | no | The location used for "Scan this site", rechecks of dead sites and other one-site scans. Default `us`. It needs a scanner. |
 | `schedule` | no | The full sweep: an [EventBridge Scheduler expression](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) and an IANA time zone. `null` for no schedule. The default runs Mondays at 03:17 Central time, within a 30-minute flexible window. |
 | `nat` | no | `instance` (default): a t4g.nano NAT instance, about $7 a month including its public IP, but a single instance that you look after. `gateway`: a managed NAT gateway, about $36 a month plus data, with nothing to maintain. |
@@ -215,9 +219,9 @@ Then edit `dev.json`:
 
 | Field | Meaning |
 |---|---|
-| `issuer` | The IdP's issuer URL, without `/.well-known/openid-configuration`. For Okta it is usually `https://<org>.okta.com/oauth2/default` or a custom authorization server; for TID, use the value the TID team gives you. |
-| `clientId` | The client id of the application registered in §7.3. |
-| `scopes` | Scopes requested at sign-in. Default `openid profile email groups`. Some IdPs put groups in the ID token without a `groups` scope; remove the scope if the IdP rejects it. |
+| `issuer` | The Okta authorization server, without `/.well-known/openid-configuration`. Use the **org authorization server**, `https://<your-org>.okta.com` (recommended; §7.3). For a custom authorization server it is `https://<your-org>.okta.com/oauth2/<server-id>`, for example `…/oauth2/default`. Any other OIDC provider works too. |
+| `clientId` | The client id of the app integration created in §7.3. |
+| `scopes` | Leave it out. The default depends on `issuer`: `openid profile email groups` for the org server, and `openid profile email` for a custom server (`/oauth2/…`), because a custom server refuses the `groups` scope unless someone has created it. Set it only if your Okta administrators tell you to. |
 | `groupsClaim` | The ID-token claim that lists the user's groups. Default `groups`. |
 | `viewerGroups` | Members of these groups can sign in and read everything. If the list is empty, any signed-in user may read. |
 | `adminGroups` | Members can also start, pause, resume and cancel scans, import site lists and run checks. Admins are viewers too. If the list is empty, nobody is an admin. |
@@ -402,27 +406,59 @@ Confirm the alert subscription from the email AWS sends to `alertEmail`.
 
 At this point the dashboard answers, but sign-in does not work yet.
 
-### 7.3 Register the application with the IdP
+### 7.3 Create the Okta app integration
 
-Ask the IdP team for an OIDC application with:
+An Okta administrator does this in the Okta Admin Console. You need the dashboard address, `<Url>`, from §7.2 (or the custom domain from §8).
+
+**1. Create the groups**, if they don't exist yet. Directory → Groups → Add group:
+- `cookie-monitor-viewers`: can sign in and read everything;
+- `cookie-monitor-admins`: can also start scans, import site lists and approve scanners.
+
+The names are up to you, but they must match `viewerGroups` and `adminGroups` in the settings file. A common prefix such as `cookie-monitor-` keeps the groups claim small (step 4).
+
+**2. Create the app integration.** Applications → Applications → Create App Integration:
+- Sign-in method: **OIDC – OpenID Connect**;
+- Application type: **Web Application**.
+
+**3. Fill in the general settings:**
 
 | Setting | Value |
 |---|---|
-| Application type | Web application (confidential client, with a client secret) |
-| Grant type | Authorization code. The monitor always sends PKCE (S256). |
-| Sign-in redirect URI | `<Url>/auth/callback`, for example `https://d1234abcd.cloudfront.net/auth/callback` |
-| Sign-out redirect URI | `<Url>/` |
-| Client authentication | Client secret, sent as HTTP Basic (`client_secret_basic`) |
-| Scopes | `openid profile email`, plus `groups` if the IdP needs it for group claims |
-| ID token claims | `sub`, `name` (or `preferred_username`), `email`, and the user's groups in the claim named by `groupsClaim` |
-| Assignments | The viewer and admin groups |
+| App integration name | `Cookie Compliance Monitor (dev)` |
+| Grant type | **Authorization Code** only. Leave Refresh Token, Implicit and the others off. |
+| Sign-in redirect URIs | `<Url>/auth/callback`, for example `https://d1234abcd.cloudfront.net/auth/callback` |
+| Sign-out redirect URIs | `<Url>/` |
+| Initiate login URI (optional) | `<Url>/auth/login`. With "Login initiated by: Either Okta or App", the app gets a tile on users' Okta dashboards. |
+| Controlled access / Assignments | "Limit access to selected groups": the viewer and admin groups |
 
-**Okta:**
-- Create an "OIDC – Web Application" app integration.
-- On the authorization server you use as `issuer`, add a `groups` claim to the ID token, with a filter that matches the monitor's groups (for example "starts with `cookie-monitor-`").
-- Assign the groups to the app.
+Save. Then, on the app's **General** tab, under Client Credentials:
+- Client authentication: **Client secret**. The monitor sends it as HTTP Basic (`client_secret_basic`), which Okta accepts by default.
+- Turn on **Require Proof Key for Code Exchange (PKCE) as additional verification**. The monitor always sends PKCE (S256).
 
-**Trimble Identity (TID):** ask the TID team for the issuer URL, and for how group or role membership is put in the ID token. Set `groupsClaim` to that claim's name.
+**4. Put the user's groups in the ID token.** How depends on the authorization server you use as `issuer`:
+
+- **Org authorization server** (`issuer` is `https://<your-org>.okta.com`; recommended, and needs no API Access Management licence):
+  - on the app's **Sign On** tab, OpenID Connect ID Token → Edit;
+  - Groups claim type: **Filter**;
+  - Groups claim filter: `groups`, **Starts with**, `cookie-monitor-`;
+  - the monitor asks for the `groups` scope, which this server needs to send the claim.
+- **Custom authorization server** (`issuer` is `https://<your-org>.okta.com/oauth2/<server-id>`):
+  - Security → API → Authorization Servers → your server → Claims → Add Claim;
+  - Name `groups`, Include in token type **ID Token, Always**, Value type **Groups**, Filter **Starts with** `cookie-monitor-`, Include in **Any scope**;
+  - Access Policies: a policy that is assigned to this app, with a rule that allows the Authorization Code grant;
+  - the monitor doesn't ask for the `groups` scope here, because a custom server refuses scopes it doesn't define (`invalid_scope`).
+
+In either case, the claim's name must match `groupsClaim` (default `groups`).
+
+**5. Check the claim.** For a custom server, its **Token Preview** tab shows the ID token for a chosen user and this app; `groups` should list that user's monitor groups. For the org server, sign in once the setup is finished (§7.4); if you see "not in a group", see §18.
+
+**How the monitor uses Okta:**
+- Sign-in is the OIDC authorization code flow with PKCE. The monitor reads Okta's settings from `<issuer>/.well-known/openid-configuration` and checks the ID token's signature, issuer, audience and nonce.
+- Name, email and groups come from the ID token. If one of them is missing, the monitor asks Okta's userinfo endpoint once, with the access token from the same sign-in. Values in the ID token win.
+- Sign-out ends the monitor's session and then the Okta session, at Okta's sign-out endpoint, with the `id_token_hint` that Okta requires. For that, the monitor keeps the ID token in a second cookie, `ccm_idt`, that only `/auth/` pages receive (§14).
+- Okta sessions and MFA are Okta's business: the monitor asks for nothing beyond a successful sign-in.
+
+**Another OIDC provider** works the same way: register a confidential web client with the redirect URIs above, put groups in an ID-token claim, and set `issuer`, `clientId` and `groupsClaim`. If the provider needs other scopes, set `scopes`.
 
 You get back a **client id** and a **client secret**.
 
@@ -459,13 +495,62 @@ npm run cdk -- deploy "Ccm-dev-Scanner-*" -c env=dev --concurrency 3
 - Each scanner stack takes 3–5 minutes, plus the image build or push the first time (§6.1).
 - Confirm each scanner's alert subscription email.
 - You can also deploy one scanner at a time, for example `npm run cdk -- deploy Ccm-dev-Scanner-eu -c env=dev`.
-- The hub already knows every scanner in the settings file. A scanner that isn't deployed yet shows "Not run yet" on the Scans page. Scans for it fail to start, with an error that names its missing SSM parameter.
+- At the end of each deploy, the scanner registers itself with the hub (§7.6). Scanners in the settings file are approved automatically, and appear on the Scans page within a minute or so, as "Not run yet" until a task has run.
 
 **Deploy order** is always the hub first, then the scanners:
-- The hub's permissions name the scanners' queues and roles in advance, so it can be deployed first.
+- A scanner's deploy sends its registration to the hub's reports queue. If the hub isn't deployed, that step fails with "The specified queue does not exist", and CloudFormation rolls the scanner stack back.
 - Scanners send reports to the hub's queue and write to its bucket, so those must exist before a scanner starts work.
 
-**Later deploys of everything:** `npm run cdk -- deploy --all -c env=dev`. CDK deploys the stacks in parallel when it can; they don't depend on each other at deploy time.
+**Later deploys of everything:** `npm run cdk -- deploy --all -c env=dev`. CDK deploys the stacks in parallel. That is fine once the hub exists; for the very first deploy, deploy the hub on its own first (§7.2).
+
+### 7.6 Scanner registration
+
+**How a scanner finds the hub.** A scanner never needs the dashboard's web address. All its traffic to the hub goes through the hub's reports queue, an SQS queue whose address is built from fixed names:
+
+```
+https://sqs.<hubRegion>.amazonaws.com/<account>/ccm-<env>-scan-reports
+```
+
+The scanner stack computes that address from the settings file, so it is in the task's settings (`REPORTS_QUEUE_URL`) and in the registration message. Messages are signed with the sender's AWS credentials, so there is no public endpoint and no shared password.
+
+**What the scanner sends.** Every deploy of a scanner stack sends a `scanner.register` message ([SCANNERS.md §4.3](SCANNERS.md)):
+- its id, location (`passId`) and region;
+- its task limits: `maxTasks`, `slots` and jobs per task;
+- its resources: the jobs and now queue URLs, the ECS cluster, the task definition family, the public subnets and the security group, and whether to use Spot;
+- the stack name and the image version.
+
+Destroying the stack sends `scanner.deregister`.
+
+**What the hub checks** before it records a registration (`scanner/cloud/registry.ts`):
+- the message was sent by the scanner's own roles (`ccm-<env>-<id>-scanner-task` or `ccm-<env>-<id>-dlq-forwarder`), as SQS reports the sender;
+- the location is one the hub knows (`us`, `california`, `eu`);
+- every resource has the name the deployment gives it: queues `ccm-<env>-<id>-jobs.fifo` and `-now.fifo` in this account and in the scanner's region; cluster `ccm-<env>-<id>`; task definition `ccm-<env>-scanner-<id>`;
+- subnet and security group ids look right, and the task limits are in range (at most 50 tasks and 16 slots).
+
+A refused registration is logged by the ingest function, with "Registration of scanner … refused" and the reasons. The hub's IAM permissions are limited to `ccm-<env>-*` names in the same way, so a registration can't point the hub at anything else.
+
+**States:**
+
+| State | Meaning | The hub sends it work |
+|---|---|---|
+| `approved` | In the settings file (approved when it registers), or approved by an admin | Yes |
+| `pending` | Registered but not approved yet; or its location or region changed since it was approved | No |
+| `disabled` | Disabled by an admin, or replaced by another scanner for the same location | No |
+| `removed` | Its stack was destroyed | No. Hidden from the dashboard; `GET /api/scanners?all=1` lists it. |
+
+Rules:
+- **One approved scanner per location.** Approving a scanner disables the location's current one ("Replaced by scanner …").
+- A scanner in the settings file is approved on its first registration, unless another scanner already holds its location.
+- Registering again (every deploy) updates the record and keeps its state. A change of location or region sends it back to `pending`.
+- A removed scanner that registers again starts as `pending`.
+
+**Approving a scanner.** On the Scans page, the Scanners panel lists every registered scanner with its state. A notice counts the scanners waiting for approval. Admins see **Approve** on pending and disabled scanners and **Disable** on approved ones; both ask for confirmation, and the record shows who decided and when. Only approved scanners are offered as scan locations.
+
+**Re-registering.** A deploy re-registers the scanner whenever its registration changes, which includes the image version, so normally every deploy from a new commit does. To force it, for example after restoring the hub's data, deploy with a new value of `register`:
+
+```powershell
+npm run cdk -- deploy Ccm-dev-Scanner-eu -c env=dev -c register=2026-12-18
+```
 
 ---
 
@@ -544,19 +629,20 @@ Work through these checks after the first deploy, and after any change to the in
 3. **Roles work.**
    - A user in a viewer group can't start scans: the buttons are disabled with "Only admins can start scans".
    - A user in neither group is refused with a message to ask the Privacy team.
-4. **The scanners are known.** The Scans page lists the three scanners. Each shows "Not run yet" until its first task runs.
-5. **One-site scan.** On a site's page, click **Scan this site**. Within about a minute, a task starts in the `homePass` scanner's cluster; check the ECS console → cluster `ccm-dev-us` → Tasks.
+4. **The scanners registered.** The Scans page lists the three scanners as "Approved", with "registered … ago". Each shows "Not run yet" until its first task runs. If one is missing, see §18 ("A deployed scanner doesn't appear").
+5. **Sign-out works.** Sign out. You end up on Okta's sign-in page, because the Okta session ended too. Sign in again.
+6. **One-site scan.** On a site's page, click **Scan this site**. Within about a minute, a task starts in the `homePass` scanner's cluster; check the ECS console → cluster `ccm-dev-us` → Tasks.
    - The task's log in `/ccm-dev/scanner/us` shows:
      - `Location check passed: Location … matches US`;
      - a line per site;
      - `Scanner us exiting (idle) after 1 job(s).` about a minute after the queue empties.
    - The scan appears on the site's page, with screenshots.
-6. **Every location.**
+7. **Every location.**
    1. On the Scans page, start a scan of one or two sites from all three locations.
    2. Each scanner shows a green "Location <country>-<region>" line.
    3. The run finishes with results per location.
-7. **Alarms.** In CloudWatch → Alarms, the `Ccm-dev-*` alarms are "OK" or "Insufficient data", not "In alarm".
-8. **Schedule.** In EventBridge → Scheduler → Schedules, `ccm-dev-sweep` is enabled with the expected next run.
+8. **Alarms.** In CloudWatch → Alarms, the `Ccm-dev-*` alarms are "OK" or "Insufficient data", not "In alarm".
+9. **Schedule.** In EventBridge → Scheduler → Schedules, `ccm-dev-sweep` is enabled with the expected next run.
 
 ---
 
@@ -717,9 +803,14 @@ Deploy at a quiet time, or pause running runs first. A deploy doesn't lose work:
 
 ### 13.3 Adding, moving or removing a scanner
 
-- **Add:** add an entry to `scanners`, then deploy the hub (so it knows the new scanner), then the new scanner stack.
-- **Move a location to another region:** don't change `region` on an existing scanner. Add a new scanner with a new `id` and the same `passId`, after removing the old entry, because a location can have only one scanner. Deploy the hub and the new scanner, then destroy the old scanner stack.
-- **Remove:** finish or cancel its runs. Remove the entry from `scanners`, deploy the hub, then run `npm run cdk -- destroy Ccm-dev-Scanner-<id> -c env=dev`. Destroy the scanner stack before you delete the settings entry, or keep a copy of the settings file to destroy it with later.
+The hub doesn't need a deploy for any of these: scanners register themselves (§7.6).
+
+- **Add:** add an entry to `scanners` and deploy the new scanner stack, `npm run cdk -- deploy Ccm-dev-Scanner-<id> -c env=dev`.
+  - It registers at the end of the deploy and is approved, because it is in the settings file.
+  - The hub's pre-approved list comes from the settings file at the hub's last deploy. If you haven't deployed the hub since adding the entry, the scanner shows as pending: approve it on the Scans page, or deploy the hub and then the scanner again.
+- **Move a location to another region:** don't change `region` on an existing scanner. Add a new scanner with a new `id` and the same `passId`, and deploy it. It registers as pending, because the location already has a scanner. Approve it on the Scans page: that disables the old one ("Replaced by scanner …"). Then remove the old entry and destroy its stack.
+- **Remove:** finish or cancel its runs. Run `npm run cdk -- destroy Ccm-dev-Scanner-<id> -c env=dev`. The destroy deregisters it (state `removed`). Then remove the entry from `scanners`. Destroy the stack before you delete the settings entry, or keep a copy of the settings file to destroy it with later.
+- **Pause a scanner without removing it:** Disable it on the Scans page. Approve it again to resume.
 
 ### 13.4 Rotating secrets
 
@@ -736,6 +827,7 @@ Deploy at a quiet time, or pause running runs first. A deploy doesn't lose work:
 - **Sign-in:**
   - The hub uses the OIDC authorization code flow with PKCE and verifies the ID token against the IdP's keys, issuer, audience and nonce.
   - The session is an HMAC-signed cookie, `ccm_session`: HttpOnly, Secure, SameSite=Lax, 8 hours (`SESSION_HOURS`).
+  - A second cookie, `ccm_idt`, holds the Okta ID token, for the `id_token_hint` that Okta's sign-out needs. It is HttpOnly, Secure, SameSite=Lax and sent only to `/auth/` pages, so API requests never carry it. It is left out if the token is too large for a cookie; sign-out then ends only the monitor's session.
   - Every `/api` and `/evidence` request needs a session.
   - Requests that change data need the admin role, and an `Origin` that matches the dashboard's address.
   - In cloud mode, the API refuses to run without sign-in configured.
@@ -744,7 +836,8 @@ Deploy at a quiet time, or pause running runs first. A deploy doesn't lose work:
   - A scanner's task role can read only its own queues and send to the hub's reports queue.
   - In the hub bucket, it can write only under `results/*-<its location>/` and `evidence/*-<its location>/`, and read `control/runs/`.
   - Ingest refuses reports for a scanner unless SQS shows they were sent by that scanner's roles.
-  - The hub can start tasks only from the scanner task definitions, and can pass only the scanner roles.
+  - The hub sends work only to approved scanners (§7.6), and checks that a registration names only resources the deployment created.
+  - The hub's own permissions are limited by name to `ccm-<env>-*` in its account: it can send only to scanner job queues, start tasks only from the scanner task definitions, and pass only the scanner roles.
 - **Network:**
   - Scanner tasks have no inbound rules.
   - The hub functions sit in private subnets; their only inbound path is through API Gateway and Lambda.
@@ -799,7 +892,7 @@ They assume 500 sites, three locations, a weekly full sweep, 10 pages per site a
 | EFS | ~$1–3 | A few GB of JSON, growing slowly. Infrequent Access after 30 days. |
 | S3: results and screenshots | ~$1–2, rising about $1 a year | Roughly 1–2 GB per sweep across locations |
 | Fargate (scanners) | ~$5–15 | Roughly 6–10 task-hours per location per sweep. At about $0.03/hour on Spot arm64 ($0.08 on-demand), that is about $0.20–$0.80 per location per sweep. Public IPv4 addresses add $0.005 per task-hour. |
-| SQS, SSM, Scheduler | < $1 | |
+| SQS, Scheduler | < $1 | |
 | Secrets Manager | $0.40 | |
 | CloudWatch logs and alarms | ~$2–4 | 11 alarms (5 hub, 2 per scanner) at $0.10 each, plus log ingestion |
 | **Total** | **roughly $20–40** | About $10 of it is the idle floor (NAT, secret, alarms) |
@@ -822,7 +915,7 @@ Ad hoc one-site scans cost cents.
    npm run cdk -- destroy "Ccm-dev-Scanner-*" -c env=dev
    npm run cdk -- destroy Ccm-dev-Hub -c env=dev
    ```
-   These delete everything except the retained data: the EFS file system, the hub bucket and the EFS backups.
+   These delete everything except the retained data: the EFS file system, the hub bucket and the EFS backups. Each scanner deregisters as it goes; if the hub is already gone, that step is skipped.
 3. Keep a copy first, if you want one: `npm run cloud -- pull-data --env dev` (before step 2).
 4. To delete the data as well, once the Privacy team agrees:
    - Empty and delete the bucket:
@@ -837,7 +930,7 @@ Ad hoc one-site scans cost cents.
      aws secretsmanager delete-secret --secret-id ccm-dev/oidc --region us-east-1
      ```
    - If you used §6.2, delete the ECR repositories.
-5. Remove the IdP application, and the DNS records if you added any.
+5. Remove the Okta app integration (and the groups, if nothing else uses them), and the DNS records if you added any.
 6. Optional: delete the CDK bootstrap stacks (`CDKToolkit`) in each region, if nothing else in the account uses them.
 
 ---
@@ -857,14 +950,21 @@ Ad hoc one-site scans cost cents.
 | The dashboard says "Sign-in is not configured" (503) | The api function can't read the OIDC settings | Check the api function's log for the error (secret not readable, or a missing value) |
 | The IdP says "redirect_uri mismatch" | The redirect registered at the IdP isn't `<Url>/auth/callback` exactly | §7.3. Use the address in the browser, including any custom domain. |
 | The IdP shows an error about the client, or sign-in fails with "did not return an ID token (invalid_client)" | Client id or secret is wrong | Check `oidc.clientId`, deploy the hub, then run `npm run cloud -- secret` again |
-| "Your account is signed in but is not in a group…" | Not in `viewerGroups`, or groups are not in the ID token | Check `groupsClaim` and the IdP's claim setup. To see the claim's contents, decode an ID token from the IdP's token preview. |
+| Okta shows "invalid_scope" ("One or more scopes are not configured for the authorization server") | `scopes` asks for `groups` on a custom authorization server | Remove `scopes` from the settings (the default leaves `groups` out for `/oauth2/…` issuers), deploy the hub. §7.3 step 4. |
+| Okta shows "Policy evaluation failed for this request" or "access_denied" | A custom authorization server has no access policy for this app | §7.3 step 4: add a policy assigned to the app, with a rule for the Authorization Code grant |
+| Okta says "User is not assigned to the client application" | The user is in neither group, or the groups aren't assigned to the app | Assign the groups to the app (§7.3 step 3), and add the user to a group |
+| "Your account is signed in but is not in a group…" | Not in `viewerGroups`, or groups are not in the ID token | Check the groups claim (§7.3 step 4) and that its filter matches the group names. `groupsClaim` must match the claim's name. For a custom server, the Token Preview tab shows the claim. |
 | A signed-in user has no admin buttons | Not in `adminGroups`, or `adminGroups` is empty | §3 |
 | "Request from another site refused" (403) on changes | The dashboard was opened through another address than `PUBLIC_URL` | Use the configured address (§8) |
-| Sign-out shows an IdP error page | Some IdPs want an `id_token_hint` for sign-out | The monitor's session has already ended. Close the tab, or sign out at the IdP. |
+| Sign-out shows an Okta error page | `<Url>/` isn't a sign-out redirect URI of the app, or the `ccm_idt` cookie was missing (a very large ID token, or a session from before an upgrade) | Add the sign-out redirect URI (§7.3). The monitor's session has already ended either way; close the tab, or sign out at Okta. |
+| A scanner stack deploy fails at `Registration` with "The specified queue does not exist" | The hub isn't deployed, or `env`, `account` or `hubRegion` differ from the hub's | Deploy the hub first (§7.2), with the same settings file |
+| A deployed scanner doesn't appear on the Scans page | Its registration was refused | The ingest function's log: search for "Registration of scanner". It lists each problem. "unexpected sender" means the message didn't come from the scanner's roles (§7.6). Fix, then deploy the scanner with `-c register=<new value>` |
+| A scanner shows "Waiting for approval" | It isn't in the settings file the hub was last deployed with, or another scanner holds its location, or its location or region changed | An admin approves it on the Scans page (§7.6) |
+| The location isn't offered when starting a scan | Its scanner isn't approved | Approve it on the Scans page |
 | A scan never starts; the run says "Could not start scanner tasks: …" | Fargate quota, a scanner stack not deployed, or no Spot and on-demand capacity | Check the tasks or api log for the ECS error, and §4.2 |
 | Tasks start but stop at once | The image can't be pulled, or a setting is missing | ECS → the stopped task → "Stopped reason" and the log stream. Exit code 64: a required setting is missing. |
 | Tasks exit with code 2 and the runs pause | Location check failed | §12.4 |
-| A scanner shows "Not run yet" after scanning | No task has run yet, or its reports are refused | The ingest log: "bad report dropped" with a sender error means the task role name doesn't match the settings (an `id` changed). Deploy the hub. |
+| A scanner shows "Not run yet" after scanning | No task has run yet, or its reports are refused | The ingest log: "unexpected sender" means the report didn't come from the role named `ccm-<env>-<id>-scanner-task` (the role was renamed or replaced by hand). Deploy the scanner stack again. |
 | Results arrive late, or the dashboard lags behind the scanner log | Ingest is throttled | `ReportsBacklog` alarm; the Lambda concurrency quota (§4.2) |
 | The dashboard is slow on first load after a quiet period | Lambda cold start in a VPC (1–3 s) | Expected. It is fast after the first request. |
 | `npm run cloud -- push-data` times out | A very large data folder | Run it again with `--keep-existing`, or `--skip-evidence` and copy screenshots with `aws s3 sync data/evidence s3://ccm-dev-hub-<account>/evidence` |
@@ -878,10 +978,14 @@ Ad hoc one-site scans cost cents.
 
 These are set by the hub stack:
 - `SCANNER_MODE=cloud`, `DATA_DIR=/mnt/data`;
-- `HUB_BUCKET`, `SCANNERS` (each scanner's id, location, region, task limits and SSM parameter name);
+- `HUB_BUCKET`;
+- `PREAPPROVED_SCANNERS`: the settings file's scanners (id, location, region), approved when they register (§7.6);
+- `RESOURCE_PREFIX` (`ccm-<env>`) and `ACCOUNT_ID`: what a registration's resource names and accounts must match, and how ingest finds each scanner's role names;
 - `HOME_PASS`, `PUBLIC_URL`;
-- `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_SCOPES`, `OIDC_GROUPS_CLAIM`, `VIEWER_GROUPS`, `ADMIN_GROUPS`, `OIDC_SECRET_ARN`;
-- `TASKS_FUNCTION_NAME` (api only), `SCANNER_ROLES` (ingest only).
+- `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_GROUPS_CLAIM`, `VIEWER_GROUPS`, `ADMIN_GROUPS`, `OIDC_SECRET_ARN`; `OIDC_SCOPES` only if `oidc.scopes` is set;
+- `TASKS_FUNCTION_NAME` (api only).
+
+The scanners themselves (queues, cluster, subnets) are not settings: they come from the registry on the EFS volume, `scanners/registry/<id>.json`.
 
 You can add or override these through `hubEnvironment`:
 

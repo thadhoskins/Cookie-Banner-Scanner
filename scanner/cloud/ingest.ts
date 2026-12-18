@@ -1,5 +1,6 @@
 // Hub: apply scanner reports. job.update → run progress; job.result → stored scan, site health,
-// crawl list, run counters; scanner.status → scanner state (and pause on a location mismatch).
+// crawl list, run counters; scanner.status → scanner state (and pause on a location mismatch);
+// scanner.register and scanner.deregister → the scanner registry (registry.ts).
 // Each report is applied once: a second result for the same job is ignored.
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +11,7 @@ import { withLock } from "../lock";
 import { loadRun, saveRun, saveScan } from "../store";
 import type { RunInfo, SiteScan } from "../types";
 import { pauseRun, type HubDeps } from "./dispatcher";
+import { applyDeregistration, applyRegistration } from "./registry";
 import { parseReport, sha256, type JobResult, type JobUpdate, type Report, type ScannerStatus } from "./protocol";
 
 export interface IngestOutcome { applied: boolean; note: string }
@@ -33,6 +35,8 @@ export async function applyReportText(deps: HubDeps, text: string, senderId?: st
 export async function applyReport(deps: HubDeps, r: Report): Promise<IngestOutcome> {
   if (r.type === "job.update") return applyUpdate(r);
   if (r.type === "job.result") return applyResult(deps, r);
+  if (r.type === "scanner.register") return applyRegistration(r);
+  if (r.type === "scanner.deregister") return applyDeregistration(r);
   return applyStatus(deps, r);
 }
 

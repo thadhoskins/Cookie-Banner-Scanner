@@ -50,7 +50,7 @@ export interface DeployConfig {
 
 /** Set by the stacks themselves; an `environment` entry may not replace them. */
 export const RESERVED_ENV = new Set([
-  "SCANNER_MODE", "DATA_DIR", "HUB_BUCKET", "HUB_REGION", "SCANNERS", "HOME_PASS", "PUBLIC_URL", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_SCOPES",
+  "SCANNER_MODE", "DATA_DIR", "HUB_BUCKET", "HUB_REGION", "SCANNERS", "PREAPPROVED_SCANNERS", "RESOURCE_PREFIX", "ACCOUNT_ID", "HOME_PASS", "PUBLIC_URL", "OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_SCOPES",
   "OIDC_GROUPS_CLAIM", "VIEWER_GROUPS", "ADMIN_GROUPS", "OIDC_SECRET_ARN", "OIDC_CLIENT_SECRET", "SESSION_SECRET", "TASKS_FUNCTION_NAME", "SCANNER_ROLES",
   "ALLOW_NO_AUTH", "SCANNER_ID", "SCANNER_PASS", "SCANNER_SLOTS", "SCANNER_MAX_RECEIVES", "JOBS_QUEUE_URL", "NOW_QUEUE_URL", "REPORTS_QUEUE_URL",
   "IMAGE_VERSION", "SCAN_CONCURRENCY", "NODE_OPTIONS", "SKIP_EGRESS_CHECK",
@@ -112,6 +112,5 @@ export const names = (c: Pick<DeployConfig, "env" | "account">) => {
     taskRole: (id: string) => `${p}-${id}-scanner-task`,
     execRole: (id: string) => `${p}-${id}-scanner-exec`,
     dlqRole: (id: string) => `${p}-${id}-dlq-forwarder`,
-    parameter: (id: string) => `/${p}/scanners/${id}`,
   };
 };

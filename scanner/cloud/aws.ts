@@ -5,8 +5,8 @@ import { GetRoleCommand, IAMClient } from "@aws-sdk/client-iam";
 import { GetObjectCommand, NoSuchKey, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { ChangeMessageVisibilityCommand, DeleteMessageCommand, ReceiveMessageCommand, SQSClient, SendMessageBatchCommand } from "@aws-sdk/client-sqs";
-import { GetParameterCommand, SSMClient } from "@aws-sdk/client-ssm";
-import type { HubDeps, ScannerChannels, ScannerConfig, TaskStarter } from "./dispatcher";
+import type { HubDeps, ScannerChannels, TaskStarter } from "./dispatcher";
+import { approvedScanners } from "./registry";
 import type { SenderCheck } from "./ingest";
 import type { Blobs, InQueue, OutMessage, OutQueue, QueueMessage } from "./transport";
 
@@ -19,7 +19,6 @@ function client<T>(kind: string, region: string, make: () => T): T {
 const sqs = (region: string) => client("sqs", region, () => new SQSClient({ region }));
 const s3 = (region: string) => client("s3", region, () => new S3Client({ region }));
 const ecs = (region: string) => client("ecs", region, () => new ECSClient({ region }));
-const ssm = (region: string) => client("ssm", region, () => new SSMClient({ region }));
 
 /** https://sqs.eu-central-1.amazonaws.com/123456789012/name → eu-central-1 */
 export function queueRegion(url: string): string {
@@ -77,7 +76,7 @@ export class S3Blobs implements Blobs {
   async link(key: string, seconds: number) { return getSignedUrl(this.c, new GetObjectCommand({ Bucket: this.bucket, Key: key }), { expiresIn: seconds }); }
 }
 
-/** What a scanner stack publishes in SSM Parameter Store, in its own region, for the hub. */
+/** The resources a scanner stack reports in its registration (registry.ts), for the hub. */
 export interface ScannerResources {
   jobsQueueUrl: string;
   nowQueueUrl: string;
@@ -124,53 +123,33 @@ export class EcsTasks implements TaskStarter {
 
 // ---------------------------------------------------------------- hub wiring
 
-export interface HubScannerEnv extends ScannerConfig { parameter: string }
-
-/** SCANNERS: JSON list of { id, passId, region, label, maxTasks, jobsPerTask, parameter }. */
-export function scannersFromEnv(env = process.env): HubScannerEnv[] {
-  const raw = env.SCANNERS;
-  if (!raw) return [];
-  const list = JSON.parse(raw) as Partial<HubScannerEnv>[];
-  return list.map((s) => {
-    if (!s.id || !s.passId || !s.region || !s.parameter) throw new Error(`SCANNERS entry needs id, passId, region and parameter: ${JSON.stringify(s)}`);
-    return { id: s.id, passId: s.passId, region: s.region, label: s.label, maxTasks: s.maxTasks ?? 10, jobsPerTask: s.jobsPerTask ?? 30, parameter: s.parameter };
-  });
-}
-
-const resourceCache = new Map<string, { at: number; r: ScannerResources }>();
-async function scannerResources(s: HubScannerEnv): Promise<ScannerResources> {
-  const hit = resourceCache.get(s.id);
-  if (hit && Date.now() - hit.at < 10 * 60_000) return hit.r;
-  const out = await ssm(s.region).send(new GetParameterCommand({ Name: s.parameter }));
-  const r = JSON.parse(out.Parameter?.Value ?? "{}") as ScannerResources;
-  resourceCache.set(s.id, { at: Date.now(), r });
-  return r;
-}
-
-/** A queue or task starter whose resources are looked up (once, then cached) on first use. */
-class LazyChannels implements ScannerChannels {
-  constructor(private s: HubScannerEnv) {}
-  private async q(which: "jobsQueueUrl" | "nowQueueUrl") { return new SqsQueue((await scannerResources(this.s))[which]); }
-  jobs: OutQueue = { send: async (m) => (await this.q("jobsQueueUrl")).send(m) };
-  now: OutQueue = { send: async (m) => (await this.q("nowQueueUrl")).send(m) };
-  tasks: TaskStarter = {
-    start: async (n, reason) => new EcsTasks(this.s.region, await scannerResources(this.s)).start(n, reason),
-    running: async () => new EcsTasks(this.s.region, await scannerResources(this.s)).running(),
-  };
-}
-
 let hub: HubDeps | null = null;
-/** The hub's dependencies in the cloud: HUB_BUCKET, AWS_REGION and SCANNERS. */
+/**
+ * The hub's dependencies in the cloud: HUB_BUCKET and AWS_REGION. The scanners are the approved
+ * entries of the registry (registry.ts), read again on every use, so a scanner approved in the
+ * dashboard is used at once, without a deploy.
+ */
 export function hubDepsFromEnv(env = process.env): HubDeps {
   if (hub) return hub;
   const bucket = env.HUB_BUCKET;
   if (!bucket) throw new Error("HUB_BUCKET is not set");
   const region = env.AWS_REGION || "us-east-1";
-  const scanners = scannersFromEnv(env);
-  const channels = new Map(scanners.map((s) => [s.id, new LazyChannels(s)]));
+  const resourcesOf = (id: string) => {
+    const r = approvedScanners().find((x) => x.id === id);
+    if (!r) throw Object.assign(new Error(`Scanner ${id} is not approved`), { status: 400 });
+    return r;
+  };
   hub = {
-    scanners, bucket, blobs: new S3Blobs(bucket, region),
-    channels: (id) => { const c = channels.get(id); if (!c) throw new Error(`Unknown scanner ${id}`); return c; },
+    get scanners() { return approvedScanners(); },
+    bucket, blobs: new S3Blobs(bucket, region),
+    channels: (id): ScannerChannels => ({
+      jobs: { send: async (m) => new SqsQueue(resourcesOf(id).resources.jobsQueueUrl).send(m) },
+      now: { send: async (m) => new SqsQueue(resourcesOf(id).resources.nowQueueUrl).send(m) },
+      tasks: {
+        start: async (n, reason) => { const r = resourcesOf(id); return new EcsTasks(r.region, r.resources).start(n, reason); },
+        running: async () => { const r = resourcesOf(id); return new EcsTasks(r.region, r.resources).running(); },
+      },
+    }),
     jobTtlHours: Number(env.JOB_TTL_HOURS || 72),
     log: (l) => console.log(l),
   };
@@ -178,30 +157,33 @@ export function hubDepsFromEnv(env = process.env): HubDeps {
 }
 
 /**
- * SCANNER_ROLES: JSON { scannerId: [role names] }: the scanner task role and its dead-letter
- * forwarder. Reports for a scanner must come from one of its roles (SQS SenderId = role id).
+ * Who may report for a scanner: its task role and its dead-letter forwarder role (SQS records
+ * the sender's role id). The role names follow the deployment's fixed pattern,
+ * <RESOURCE_PREFIX>-<scanner id>-scanner-task and -dlq-forwarder, so a scanner that registers
+ * later is checked the same way. SCANNER_ROLES (JSON { scannerId: [role names] }) overrides it.
  */
 export async function senderCheckFromEnv(env = process.env): Promise<SenderCheck | undefined> {
-  if (!env.SCANNER_ROLES) return undefined;
-  const map = JSON.parse(env.SCANNER_ROLES) as Record<string, string[]>;
+  const map = env.SCANNER_ROLES ? JSON.parse(env.SCANNER_ROLES) as Record<string, string[]> : undefined;
+  const prefix = env.RESOURCE_PREFIX;
+  if (!map && !prefix) return undefined;
+  const rolesFor = (id: string) => map ? map[id] ?? [] : /^[a-z][a-z0-9]{1,11}$/.test(id) ? [`${prefix}-${id}-scanner-task`, `${prefix}-${id}-dlq-forwarder`] : [];
   const iam = new IAMClient({ region: env.AWS_REGION || "us-east-1" });
   const ids = new Map<string, { set: Set<string>; at: number }>();
   const resolve = async (scanner: string) => {
     const set = new Set<string>();
-    for (const RoleName of map[scanner] ?? []) {
-      try { const r = await iam.send(new GetRoleCommand({ RoleName })); if (r.Role?.RoleId) set.add(r.Role.RoleId); } catch (e: any) { console.warn(`Role ${RoleName} not found yet: ${e?.message || e}`); }
+    for (const RoleName of rolesFor(scanner)) {
+      try { const r = await iam.send(new GetRoleCommand({ RoleName })); if (r.Role?.RoleId) set.add(r.Role.RoleId); } catch (e: any) { console.warn(`Role ${RoleName} not found: ${e?.message || e}`); }
     }
     ids.set(scanner, { set, at: Date.now() });
     return set;
   };
-  for (const scanner of Object.keys(map)) await resolve(scanner);
-  // SenderId for a role session is "<RoleId>:<session name>". A scanner deployed (or its roles
-  // replaced) after this function started is looked up again, at most every 5 minutes.
+  // SenderId for a role session is "<RoleId>:<session name>". Roles are looked up on first use,
+  // and again at most every 5 minutes when a sender doesn't match (a role replaced by a deploy).
   return async (scannerId, senderId) => {
-    if (!senderId || !(scannerId in map)) return false;
+    if (!senderId || !rolesFor(scannerId).length) return false;
     const roleId = senderId.split(":")[0];
     let hit = ids.get(scannerId);
-    if (!hit?.set.has(roleId) && (!hit || Date.now() - hit.at > 5 * 60_000)) hit = { set: await resolve(scannerId), at: Date.now() };
+    if (!hit || (!hit.set.has(roleId) && Date.now() - hit.at > 5 * 60_000)) hit = { set: await resolve(scannerId), at: Date.now() };
     return hit.set.has(roleId);
   };
 }

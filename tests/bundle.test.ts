@@ -11,7 +11,6 @@ import { mockClient } from "aws-sdk-client-mock";
 const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccm-bundle-hub-"));
 Object.assign(process.env, {
   DATA_DIR: hubDir, SCANNER_MODE: "cloud", ALLOW_NO_AUTH: "1", HUB_BUCKET: "hub", AWS_REGION: "us-east-1",
-  SCANNERS: JSON.stringify([{ id: "us", passId: "us", region: "us-east-1", parameter: "/ccm-test/scanners/us" }]),
 });
 const { packData, unpackData, bundled } = await import("../scanner/cloud/bundle");
 const { handler } = await import("../scanner/cloud/lambda-api");

@@ -67,7 +67,33 @@ export interface ScannerStatus extends ReportBase {
   image: ImageInfo; slots: number; jobsDone: number;
 }
 
-export type Report = JobUpdate | JobResult | ScannerStatus;
+/** What the hub needs to send a scanner jobs and start its tasks. */
+export interface ScannerResourcesMsg {
+  jobsQueueUrl: string; nowQueueUrl: string;
+  cluster: string; taskDefinition: string;
+  subnets: string[]; securityGroups: string[];
+  /** Fargate Spot first, on-demand Fargate when Spot has no capacity. */
+  spot: boolean;
+}
+
+/**
+ * Sent by a scanner stack when it is deployed or updated (a CloudFormation custom resource in
+ * infra/scanner-stack.ts), as the scanner's dead-letter forwarder role. `at` is optional: the
+ * template can't make a timestamp; the hub uses the time it receives the message.
+ */
+export interface ScannerRegister extends Omit<ReportBase, "at"> {
+  type: "scanner.register";
+  at?: string;
+  passId: string; region: string; label?: string;
+  maxTasks: number; jobsPerTask: number; slots: number;
+  resources: ScannerResourcesMsg;
+  stack?: string; imageVersion?: string;
+}
+
+/** Sent when a scanner stack is deleted. */
+export interface ScannerDeregister extends Omit<ReportBase, "at"> { type: "scanner.deregister"; at?: string; stack?: string }
+
+export type Report = JobUpdate | JobResult | ScannerStatus | ScannerRegister | ScannerDeregister;
 
 /** What scanners read to learn whether a run is still wanted: control/runs/<runId>.json in the hub bucket. */
 export interface RunControl { runId: string; state: "running" | "paused" | "cancelled"; updatedAt: string; reason?: string }
@@ -122,8 +148,13 @@ export function parseJob(text: string): ScanJob {
 
 export function parseReport(text: string): Report {
   const o = base(text);
-  need(o, { scanner: "string", at: "string" }, "report");
-  if (o.type === "job.update") { need(o, { jobId: "string", runId: "string", siteId: "string", attempt: "number", step: "string" }, "job.update"); }
+  const registration = o.type === "scanner.register" || o.type === "scanner.deregister";
+  need(o, registration ? { scanner: "string" } : { scanner: "string", at: "string" }, "report");
+  if (o.type === "scanner.register") {
+    need(o, { passId: "string", region: "string", maxTasks: "number", jobsPerTask: "number", slots: "number", resources: "object" }, "scanner.register");
+    need(o.resources, { jobsQueueUrl: "string", nowQueueUrl: "string", cluster: "string", taskDefinition: "string", subnets: "array", securityGroups: "array", spot: "boolean" }, "scanner.register.resources");
+  } else if (o.type === "scanner.deregister") { /* the scanner id is enough */ }
+  else if (o.type === "job.update") { need(o, { jobId: "string", runId: "string", siteId: "string", attempt: "number", step: "string" }, "job.update"); }
   else if (o.type === "job.result") {
     need(o, { jobId: "string", runId: "string", siteId: "string", attempt: "number", outcome: "string", image: "object", finishedAt: "string" }, "job.result");
     if (!["scanned", "skipped", "failed", "cancelled", "expired", "refused"].includes(o.outcome)) throw new ProtocolError(`job.result: unknown outcome ${o.outcome}`);

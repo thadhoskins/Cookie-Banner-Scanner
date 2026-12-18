@@ -1,9 +1,12 @@
-// Sign-in for the cloud hub: OpenID Connect (TID or Okta), authorization code flow with PKCE,
+// Sign-in for the cloud hub: OpenID Connect with Okta (any OIDC provider works), authorization code flow with PKCE,
 // done by the API itself, so the session is an HttpOnly cookie that also covers CSV downloads
 // and screenshots. Roles come from the IdP's group claim:
 //   viewer: may read everything (any signed-in user, unless VIEWER_GROUPS limits it)
 //   admin:  may change things (start scans, import sites, mark sites dead): ADMIN_GROUPS
-// Settings (docs/DEPLOYMENT.md §6): PUBLIC_URL, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_SECRET_ARN
+// Okta specifics are handled here: the default scopes depend on the kind of authorization server,
+// groups and profile claims missing from the ID token are read from the userinfo endpoint, and
+// sign-out sends id_token_hint (Okta's logout endpoint wants it).
+// Settings (docs/DEPLOYMENT.md §7): PUBLIC_URL, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_SECRET_ARN
 // (a Secrets Manager secret {"clientSecret": "...", "sessionSecret": "..."}), OIDC_SCOPES,
 // OIDC_GROUPS_CLAIM, VIEWER_GROUPS, ADMIN_GROUPS, SESSION_HOURS.
 import { createHash, randomBytes } from "node:crypto";
@@ -25,6 +28,21 @@ export interface AuthConfig {
 }
 
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+
+/**
+ * Okta has two kinds of authorization server:
+ *  - the org server (issuer https://<org>.okta.com): it has a built-in "groups" scope, and returns
+ *    the groups claim set up on the app when that scope is asked for;
+ *  - custom servers (issuer https://<org>.okta.com/oauth2/<id>, e.g. /oauth2/default): they have no
+ *    "groups" scope unless someone creates one (asking for it fails with invalid_scope); the
+ *    groups claim is added to the server and included in the ID token.
+ * Other providers: the org-server form, which most of them accept.
+ */
+export function defaultScopes(issuer: string): string {
+  let p = "";
+  try { p = new URL(issuer).pathname.replace(/\/$/, ""); } catch { /* checked elsewhere */ }
+  return /\/oauth2\/[^/]+$/.test(p) ? "openid profile email" : "openid profile email groups";
+}
 
 /** Reads the settings; the two secrets come from Secrets Manager (or, for tests, OIDC_CLIENT_SECRET and SESSION_SECRET). */
 /** The client secret as it is now in Secrets Manager (for createAuth's reloadClientSecret). */
@@ -48,15 +66,17 @@ export async function authConfigFromEnv(env = process.env): Promise<AuthConfig> 
   if (sessionSecret.length < 32) throw new Error("The session secret must be at least 32 characters (sessionSecret in the OIDC secret)");
   return {
     publicUrl: env.PUBLIC_URL!.replace(/\/$/, ""), issuer: env.OIDC_ISSUER!.replace(/\/$/, ""), clientId: env.OIDC_CLIENT_ID!, clientSecret, sessionSecret,
-    scopes: env.OIDC_SCOPES || "openid profile email groups", groupsClaim: env.OIDC_GROUPS_CLAIM || "groups",
+    scopes: env.OIDC_SCOPES || defaultScopes(env.OIDC_ISSUER!), groupsClaim: env.OIDC_GROUPS_CLAIM || "groups",
     viewerGroups: list(env.VIEWER_GROUPS), adminGroups: list(env.ADMIN_GROUPS), sessionHours: Number(env.SESSION_HOURS || 8),
   };
 }
 
-interface Discovery { authorization_endpoint: string; token_endpoint: string; jwks_uri: string; end_session_endpoint?: string; issuer: string }
+interface Discovery { authorization_endpoint: string; token_endpoint: string; jwks_uri: string; end_session_endpoint?: string; userinfo_endpoint?: string; issuer: string }
 
 const SESSION = "ccm_session";
 const LOGIN = "ccm_login";
+/** The ID token, kept only for sign-out (id_token_hint). Path /auth: never sent to the API. */
+const ID_TOKEN = "ccm_idt";
 
 function cookies(req: express.Request): Record<string, string> {
   const out: Record<string, string> = {};
@@ -141,7 +161,7 @@ export async function createAuth(cfg: AuthConfig, deps: { fetch?: typeof fetch; 
           method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${Buffer.from(`${encodeURIComponent(cfg.clientId)}:${encodeURIComponent(cfg.clientSecret)}`).toString("base64")}` },
           body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: login.verifier }).toString(),
         });
-        return { r, tokens: await r.json().catch(() => ({})) as { id_token?: string; error?: string } };
+        return { r, tokens: await r.json().catch(() => ({})) as { id_token?: string; access_token?: string; error?: string } };
       };
       let { r: tr, tokens } = await exchange();
       // invalid_client: the secret is wrong or was rotated. The code is not used up by a rejected client.
@@ -149,13 +169,25 @@ export async function createAuth(cfg: AuthConfig, deps: { fetch?: typeof fetch; 
       if (!tr.ok || !tokens.id_token) return res.status(502).send(`The sign-in service did not return an ID token (${tokens.error ?? tr.status}).`);
       const { payload } = await jwtVerify(tokens.id_token, jwks!, { issuer: d.issuer, audience: cfg.clientId });
       if (payload.nonce !== login.nonce) return res.status(400).send("Sign-in nonce does not match.");
-      const groupsRaw = payload[cfg.groupsClaim];
+      const claims: Record<string, unknown> = { ...payload };
+      // Okta leaves groups (and sometimes name and email) out of the ID token unless the claim is
+      // set up for it; the userinfo endpoint has them. Only for the same user, and only to fill gaps.
+      if ((claims[cfg.groupsClaim] === undefined || claims.name === undefined || claims.email === undefined) && tokens.access_token && d.userinfo_endpoint) {
+        const ur = await f(d.userinfo_endpoint, { headers: { authorization: `Bearer ${tokens.access_token}` } });
+        if (ur.ok) {
+          const info = await ur.json().catch(() => ({})) as Record<string, unknown>;
+          if (info.sub === payload.sub) for (const [k, v] of Object.entries(info)) if (claims[k] === undefined) claims[k] = v;
+        } else console.warn(`userinfo returned HTTP ${ur.status}; signing in with the ID token's claims only`);
+      }
+      const groupsRaw = claims[cfg.groupsClaim];
       const groups = Array.isArray(groupsRaw) ? groupsRaw.map(String) : typeof groupsRaw === "string" ? [groupsRaw] : [];
       const roles = rolesFor(groups, cfg);
       if (!roles.includes("viewer")) return res.status(403).send("Your account is signed in but is not in a group that may use the Cookie Compliance Monitor. Ask the Privacy team for access.");
-      const user: User = { sub: String(payload.sub), name: String(payload.name ?? payload.preferred_username ?? payload.email ?? payload.sub), email: payload.email ? String(payload.email) : undefined, roles };
+      const user: User = { sub: String(payload.sub), name: String(claims.name ?? claims.preferred_username ?? claims.email ?? payload.sub), email: claims.email ? String(claims.email) : undefined, roles };
       const session = await new SignJWT({ ...user }).setProtectedHeader({ alg: "HS256" }).setSubject(user.sub).setIssuedAt().setExpirationTime(`${cfg.sessionHours}h`).sign(key);
-      res.setHeader("Set-Cookie", [cookie(SESSION, session, cfg.sessionHours * 3600), cookie(LOGIN, "", 0, "/auth")]);
+      const set = [cookie(SESSION, session, cfg.sessionHours * 3600), cookie(LOGIN, "", 0, "/auth")];
+      if (tokens.id_token.length <= 3800) set.push(cookie(ID_TOKEN, tokens.id_token, cfg.sessionHours * 3600, "/auth"));
+      res.setHeader("Set-Cookie", set);
       res.redirect(302, safeNext(login.next));
     } catch (e: any) {
       console.error("Sign-in failed", e);
@@ -163,11 +195,13 @@ export async function createAuth(cfg: AuthConfig, deps: { fetch?: typeof fetch; 
     }
   });
 
-  routes.get("/auth/logout", async (_req, res) => {
-    res.setHeader("Set-Cookie", cookie(SESSION, "", 0));
+  routes.get("/auth/logout", async (req, res) => {
+    const idToken = cookies(req)[ID_TOKEN];
+    res.setHeader("Set-Cookie", [cookie(SESSION, "", 0), cookie(ID_TOKEN, "", 0, "/auth")]);
     const d = await discovery().catch(() => null);
     if (d?.end_session_endpoint) {
       const u = new URL(d.end_session_endpoint);
+      if (idToken) u.searchParams.set("id_token_hint", idToken);
       u.searchParams.set("client_id", cfg.clientId);
       u.searchParams.set("post_logout_redirect_uri", `${cfg.publicUrl}/`);
       return res.redirect(302, u.toString());

@@ -4,9 +4,8 @@
   "hubRegion": "us-east-1",
   "domain": null,
   "oidc": {
-    "issuer": "https://idp.example.com/oauth2/default",
+    "issuer": "https://example.okta.com",
     "clientId": "replace-with-client-id",
-    "scopes": "openid profile email groups",
     "groupsClaim": "groups",
     "viewerGroups": ["cookie-monitor-viewers", "cookie-monitor-admins"],
     "adminGroups": ["cookie-monitor-admins"]

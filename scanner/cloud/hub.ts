@@ -13,6 +13,7 @@ import { loadLatest } from "../store";
 import type { RunInfo, Site } from "../types";
 import { startCloudRuns, type HubDeps } from "./dispatcher";
 import { loadScannerRecords } from "./ingest";
+import { loadRegistry, type RegistrationState } from "./registry";
 
 export const cloudMode = () => process.env.SCANNER_MODE === "cloud";
 
@@ -28,13 +29,33 @@ export async function hubDeps(): Promise<HubDeps> {
 /** The location used for rechecks and the reachability check: the hub's own scanner. */
 export const homePass = () => process.env.HOME_PASS || "us";
 
-export async function scannerList() {
+/**
+ * Every scanner the hub knows: registered ones in any state but removed (registry.ts), plus any
+ * the hub was given directly (tests), which count as approved. Removed ones are listed only
+ * with `all`.
+ */
+export async function scannerList(opts: { all?: boolean } = {}) {
   const d = await hubDeps();
   const recs = loadScannerRecords();
-  return d.scanners.map((s) => {
+  const reg = loadRegistry();
+  const rows = [
+    ...Object.values(reg).filter((r) => opts.all || r.state !== "removed"),
+    ...d.scanners.filter((s) => !reg[s.id]).map((s) => ({ ...s, state: "approved" as const })),
+  ];
+  return rows.map((s: any) => {
     const p = PASSES.find((x) => x.id === s.passId);
-    return { id: s.id, passId: s.passId, jurisdiction: p?.jurisdiction, label: s.label ?? p?.label.replace(/^\d+\.\s*/, "") ?? s.passId, region: s.region, maxTasks: s.maxTasks, status: recs[s.id] ?? null };
-  });
+    return {
+      id: s.id, passId: s.passId, jurisdiction: p?.jurisdiction, label: s.label ?? p?.label.replace(/^\d+\.\s*/, "") ?? s.passId, region: s.region, maxTasks: s.maxTasks,
+      state: s.state as RegistrationState, note: s.note, registeredAt: s.registeredAt, decidedBy: s.decidedBy, decidedAt: s.decidedAt, imageVersion: s.imageVersion,
+      status: recs[s.id] ?? null,
+    };
+  }).sort((a, b) => rank(a.state) - rank(b.state) || passOrder(a.passId) - passOrder(b.passId) || a.id.localeCompare(b.id));
+}
+const STATE_ORDER = ["approved", "pending", "disabled", "removed"];
+const rank = (s: string) => STATE_ORDER.indexOf(s);
+function passOrder(id: string) {
+  const i = PASSES.findIndex((p) => p.id === id);
+  return i < 0 ? PASSES.length : i;
 }
 
 /** Sites in this location with no scan yet (dead and not-owned sites left out). */

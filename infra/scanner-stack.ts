@@ -1,7 +1,8 @@
 // One scanner, in the AWS region whose location it scans from: SQS FIFO job queues (sweep and
 // priority) with a dead-letter queue, an ECS cluster with a Fargate task definition (Spot,
 // arm64), a VPC with public subnets only and no inbound access, a dead-letter forwarder, an
-// alarm, and the SSM parameter the hub reads to reach it. docs/SCANNERS.md §4.
+// alarm, and its registration with the hub: on deploy it sends scanner.register to the hub's
+// reports queue, on delete scanner.deregister. docs/SCANNERS.md §4.3.
 import path from "node:path";
 import { CfnOutput, Duration, RemovalPolicy, Stack, Tags, type StackProps } from "aws-cdk-lib";
 import * as cloudwatch from "aws-cdk-lib/aws-cloudwatch";
@@ -16,7 +17,7 @@ import * as logs from "aws-cdk-lib/aws-logs";
 import * as sns from "aws-cdk-lib/aws-sns";
 import * as subs from "aws-cdk-lib/aws-sns-subscriptions";
 import * as sqs from "aws-cdk-lib/aws-sqs";
-import * as ssm from "aws-cdk-lib/aws-ssm";
+import * as cr from "aws-cdk-lib/custom-resources";
 import type { Construct } from "constructs";
 import { names, type DeployConfig, type ScannerSpec } from "./config";
 
@@ -94,12 +95,32 @@ export class ScannerStack extends Stack {
     });
     fwd.addEventSource(new sources.SqsEventSource(dlq, { batchSize: 10, reportBatchItemFailures: true }));
 
-    // What the hub needs to reach this scanner (read by scanner/cloud/aws.ts).
-    const resources = {
-      jobsQueueUrl: jobs.queueUrl, nowQueueUrl: now.queueUrl, cluster: cluster.clusterName, taskDefinition: n.taskFamily(s.id),
-      subnets: vpc.publicSubnets.map((x) => x.subnetId), securityGroups: [sg.securityGroupId], spot: s.spot ?? true,
-    };
-    new ssm.StringParameter(this, "Resources", { parameterName: n.parameter(s.id), stringValue: Stack.of(this).toJsonString(resources), description: `Scanner ${s.id} resources for the hub` });
+    // Registration. The scanner's only address for the hub is its reports queue, whose URL follows
+    // from the environment name, account and hub region (fixed names, infra/config.ts). The message
+    // goes as the dead-letter forwarder's role, which the hub checks (scanner/cloud/registry.ts).
+    // It is sent again whenever its content changes: a new image version, resources or settings.
+    // `-c register=<anything new>` forces it (e.g. after restoring the hub's data).
+    const reportsUrl = `https://sqs.${c.hubRegion}.amazonaws.com/${c.account}/${n.reportsQueue}`;
+    const registration = Stack.of(this).toJsonString({
+      v: 1, type: "scanner.register", scanner: s.id, passId: s.passId, region: s.region,
+      maxTasks: s.maxTasks ?? 4, jobsPerTask: 10 * slots, slots,
+      resources: {
+        jobsQueueUrl: jobs.queueUrl, nowQueueUrl: now.queueUrl, cluster: n.cluster(s.id), taskDefinition: n.taskFamily(s.id),
+        subnets: vpc.publicSubnets.map((x) => x.subnetId), securityGroups: [sg.securityGroupId], spot: s.spot ?? true,
+      },
+      stack: this.stackName, imageVersion: c.imageVersion ?? "dev", nonce: this.node.tryGetContext("register") ?? null,
+    });
+    const send = (body: string, ignoreErrors = false): cr.AwsSdkCall => ({
+      service: "SQS", action: "sendMessage", region: c.hubRegion, parameters: { QueueUrl: reportsUrl, MessageBody: body },
+      physicalResourceId: cr.PhysicalResourceId.of(`ccm-scanner-${s.id}`), ...(ignoreErrors ? { ignoreErrorCodesMatching: ".*" } : {}),
+    });
+    const register = new cr.AwsCustomResource(this, "Registration", {
+      onCreate: send(registration), onUpdate: send(registration),
+      // The hub may already be gone when a scanner is deleted; that must not block the delete.
+      onDelete: send(JSON.stringify({ v: 1, type: "scanner.deregister", scanner: s.id, stack: this.stackName }), true),
+      role: fwdRole, installLatestAwsSdk: false, timeout: Duration.minutes(2),
+    });
+    register.node.addDependency(task, jobs, now, fwdRole);
 
     const topic = new sns.Topic(this, "Alerts", { topicName: `${n.prefix}-${s.id}-alerts` });
     if (c.alertEmail) topic.addSubscription(new subs.EmailSubscription(c.alertEmail));

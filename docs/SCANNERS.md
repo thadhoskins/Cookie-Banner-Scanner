@@ -1,6 +1,6 @@
 # AWS deployment with distributed scanners
 
-Status: **built (v0.3)**, waiting for the AWS account.
+Status: **built (v0.4)**, waiting for the AWS account. v0.4 adds scanner self-registration (§4.3) and Okta sign-in.
 
 This document extends the main design (`DESIGN.md` §3 and §3b), and replaces its sweep flow (§3.4) and probe flow (§3b, "How a probe works").
 - [DEPLOYMENT.md](DEPLOYMENT.md) is the step-by-step guide to deploying and running it.
@@ -28,7 +28,7 @@ The local tool becomes an AWS application with one **hub** and several **scanner
 ## 2. Layout
 
 ```
-                         Company users (TID / Okta)
+                         Company users (Okta)
                                     │ OIDC sign-in
 ┌──────────────────────────── Hub: us-east-1 ─────────────────────────────────┐
 │ CloudFront ─▶ S3 (dashboard files)                                          │
@@ -74,7 +74,7 @@ The local tool becomes an AWS application with one **hub** and several **scanner
 | Hub → scanner | **SQS FIFO** `ccm-<env>-<id>-now.fifo` | Ad hoc jobs ("Scan this site", a chosen subset, rechecks). Scanners read it before the sweep queue, so a one-site scan doesn't wait behind a 500-site sweep. |
 | Hub → scanner | **ecs:RunTask** in the scanner's region | Starts tasks when jobs are queued: `ceil(jobs / 30)`, minus tasks already running, up to `maxTasks`. Fargate Spot first, on-demand when Spot has no capacity. |
 | Hub → scanner | **S3** `control/runs/<runId>.json` in the hub bucket | Run state: running, paused or cancelled. Scanners read it before each job, cached for 30 seconds. |
-| Scanner → hub | **SQS standard** `ccm-<env>-scan-reports` in the hub | Job progress, job results and scanner status (§3.4). The ingest function reads it. |
+| Scanner → hub | **SQS standard** `ccm-<env>-scan-reports` in the hub | Registration (§4.3), job progress, job results and scanner status (§3.4). The ingest function reads it. Its address is built from fixed names, so a scanner knows it without being told. |
 | Scanner → hub | **S3** hub bucket | The full `SiteScan` JSON under `results/`, and screenshots under `evidence/`, written before the result is reported. |
 
 **Why queues and not direct calls.**
@@ -115,7 +115,7 @@ Site owners' names, organization and notes stay in the hub: they don't change ho
 
 ### 3.4 Reports (scanner → hub)
 
-There are three message types on `scan-reports`. Each carries `v`, `scanner`, the ECS task id and a timestamp.
+There are three message types on `scan-reports` for scanning, and two for registration (§4.3). Each carries `v` and `scanner`; the scanning ones also carry the ECS task id and a timestamp.
 
 ```ts
 /** Progress, at most once per step (quick check, crawl, S0…S3, upload). */
@@ -140,6 +140,15 @@ interface ScannerStatus {
   egress?: { country?; region?; matches: boolean; reason: string };
   image; slots: number; jobsDone: number; detail?: string;
 }
+
+/** Sent by the scanner stack on every deploy, and on destroy (§4.3). */
+interface ScannerRegister {
+  v: 1; type: "scanner.register"; passId; region; label?;
+  maxTasks: number; jobsPerTask: number; slots: number;
+  resources: { jobsQueueUrl; nowQueueUrl; cluster; taskDefinition; subnets: string[]; securityGroups: string[]; spot: boolean };
+  stack?; imageVersion?; at?;
+}
+interface ScannerDeregister { v: 1; type: "scanner.deregister"; stack?; at? }
 ```
 
 What each outcome means:
@@ -208,6 +217,7 @@ Details that matter:
 - **File:** the scan JSON's SHA-256 must match the report.
 - **Once only:** each run's results are applied under a lock on the shared volume (`scanner/lock.ts`). A second `job.result` for a job that already has one is ignored. `job.update` messages can arrive late or out of order on a standard queue; updates for a finished job are dropped.
 - **Run end:** when every job has a result, or is skipped, expired or held, the run is done.
+- **Registration:** see §4.3.
 - **Bad messages:** a report that doesn't parse, or that comes from the wrong sender, is logged and dropped. A report that fails for another reason is retried, and goes to `scan-reports-dlq` after 5 tries (alarm).
 
 ### 3.7 Versions
@@ -253,7 +263,7 @@ Each scanner is one CDK stack, `ScannerStack` (`infra/scanner-stack.ts`), deploy
 | Image | `scanner.Dockerfile`: the bundled worker on the Playwright image, run as the image's non-root user. CDK builds it and pushes it to each region, or a prebuilt image is named in the settings. |
 | Logs | `/ccm-<env>/scanner/<id>`, kept 1 month. A metric filter on `Location check FAILED` drives an alarm. |
 | Dead letters | A small function that reports dead-lettered jobs to the hub as `failed`. |
-| Resource list | SSM parameter `/ccm-<env>/scanners/<id>`: queue URLs, cluster, task definition, subnets, security group and Spot flag. The hub reads it. |
+| Registration | A CloudFormation custom resource that sends `scanner.register` to the hub on every deploy, and `scanner.deregister` on destroy. It runs with the dead-letter forwarder's role. |
 | Task role | Receive, delete and change visibility on its own queues. Send to the hub's `scan-reports`. Put objects under its own location's prefixes in the hub bucket; read `control/runs/`. **No access to the hub's data, and no secrets.** |
 
 The task gets its settings from environment variables set by the stack: the scanner id and pass, queue URLs, the hub's reports queue, bucket and region, the number of browser slots, and the image version. Nothing else needs to be configured on the scanner.
@@ -269,13 +279,52 @@ The task gets its settings from environment variables set by the stack: the scan
 Adding a location (for example the UK or Canada) takes:
 - a jurisdiction entry in `scanner/config.ts`;
 - a scanner entry in the settings file;
-- deploying the hub and the new scanner stack.
+- deploying the hub (it needs the new jurisdiction's code) and the new scanner stack.
 
-### 4.3 Knowing the scanners
+A new scanner for an existing location needs only its stack: it registers itself, and an admin approves it (§4.3).
 
-- **The settings file is the registry.** The hub is deployed with the list of scanners (`SCANNERS`): id, location, region, task limit and SSM parameter name.
-- **Each scanner stack publishes its resources** in its SSM parameter. The hub reads it on first use and caches it for 10 minutes.
-- **Status:** the hub stores each scanner's last status (state, location check, image, when last seen) from its `scanner.status` reports. The Scans page shows it.
+### 4.3 Registration: how the hub learns about scanners
+
+Scanners register themselves. The hub keeps a registry, and sends work only to approved scanners.
+
+**The scanner's address for the hub** is the hub's reports queue:
+
+```
+https://sqs.<hubRegion>.amazonaws.com/<account>/ccm-<env>-scan-reports
+```
+
+It is built from the environment name, the account and the hub region, which the scanner stack takes from the same settings file as the hub. So a scanner needs no hub web address, API key or endpoint. SQS authenticates every message with the sender's IAM role, and the queue accepts messages only from the account.
+
+**Flow:**
+
+```
+cdk deploy Ccm-<env>-Scanner-<id>
+  └─ creates queues, cluster, task definition, roles, network
+  └─ Registration custom resource ──scanner.register──► scan-reports ──► ingest
+                                                                          ├─ sender is the scanner's role?
+                                                                          ├─ resource names, account, region right?
+                                                                          └─ registry: scanners/registry/<id>.json
+                                                                                ├─ in the settings file → approved
+                                                                                └─ otherwise → pending (an admin approves)
+```
+
+**Checks** (`scanner/cloud/registry.ts`). A registration is refused, and the reasons logged, unless:
+- SQS shows it was sent by `ccm-<env>-<id>-scanner-task` or `ccm-<env>-<id>-dlq-forwarder` (the same sender check as every report, §3.6);
+- the location is one the hub knows;
+- both queues are in the scanner's region and the hub's account, and named `ccm-<env>-<id>-jobs.fifo` and `-now.fifo`;
+- the cluster is `ccm-<env>-<id>` and the task definition `ccm-<env>-scanner-<id>`;
+- subnet and security group ids are well formed, and task limits are in range.
+
+The hub's IAM permissions match: it can send only to queues named `ccm-<env>-*-jobs.fifo` and `-now.fifo`, start tasks only from `ccm-<env>-scanner-*` task definitions, and pass only `ccm-<env>-*-scanner-task` and `-scanner-exec` roles, in any region of its account. A registration can't point the hub at anything else.
+
+**States:** `pending` → `approved` ⇄ `disabled`; `removed` after `scanner.deregister`.
+- One approved scanner per location. Approving another disables the current one ("Replaced by scanner …").
+- Scanners in the settings file (`PREAPPROVED_SCANNERS`, set at the hub's deploy) are approved on their first registration, unless the location already has an approved scanner.
+- Every deploy registers again. That updates the resources, limits and image version, and keeps the state. A change of location or region sends the scanner back to `pending`.
+- A removed scanner that registers again starts as `pending`.
+- Admins approve and disable scanners on the Scans page (`POST /api/scanners/<id>/approve` or `/disable`). The record keeps who decided and when.
+
+**Status:** the hub stores each scanner's last status (state, location check, image, when last seen) from its `scanner.status` reports. The Scans page shows it beside the registration state.
 
 Texas is not part of the plan. It was in the local trial only because the trial machine is in Texas; it is now the US baseline (`us`).
 
@@ -296,12 +345,13 @@ Texas is not part of the plan. It was in the local trial only because the trial 
 - No inbound network access to any scanner. All traffic is outbound TLS.
 - No long-lived keys. Scanners use their ECS task role, and the hub's functions their execution roles.
 - **IAM boundaries:**
-  - The hub can send only to the scanners' queues, start only the scanners' task definitions, and pass only the scanners' roles.
+  - The hub can send only to scanner job queues, start only scanner task definitions, and pass only scanner roles, all limited by the `ccm-<env>-` name prefix (§4.3).
+  - The hub sends work only to approved scanners, and accepts a registration only from the scanner's own roles and with the expected resource names.
   - Each scanner can write only under its own location's prefixes.
   - Ingest accepts reports only from the sending scanner's roles.
 - Queues and buckets are encrypted; the bucket is private (Block Public Access); TLS is required.
 - Scanner IP addresses come from AWS and change with each task. Only the country and region from the location check are stored.
-- **Dashboard sign-in** is OIDC (TID or Okta), with viewer and admin roles from IdP groups. See DEPLOYMENT.md §14.
+- **Dashboard sign-in** is Okta, over OIDC with PKCE, with viewer and admin roles from Okta groups. Any OIDC provider works. See DEPLOYMENT.md §7.3 and §14.
 - Everything already decided in the design stays in force:
   - no CAPTCHA solving;
   - the ignore-robots rule only for company-owned sites;
@@ -333,7 +383,8 @@ The protocol itself adds less than $1: SQS messages, cross-region S3 writes, and
 
 | Area | Files |
 |---|---|
-| Protocol and transport | `scanner/cloud/protocol.ts`, `transport.ts` (in-memory), `aws.ts` (SQS, S3, ECS, SSM) |
+| Protocol and transport | `scanner/cloud/protocol.ts`, `transport.ts` (in-memory), `aws.ts` (SQS, S3, ECS) |
+| Scanner registry | `scanner/cloud/registry.ts` |
 | Hub | `scanner/cloud/dispatcher.ts` (jobs and tasks), `ingest.ts` (reports), `hub.ts` (cloud mode for the API), `auth.ts` (sign-in) |
 | Functions | `scanner/cloud/lambda-api.ts` (api and tasks), `lambdas.ts` (ingest and the dead-letter forwarder) |
 | Scanner | `scanner/cloud/worker.ts`, `scanner-main.ts`, `scanner.Dockerfile` |
@@ -364,6 +415,6 @@ The protocol itself adds less than $1: SQS messages, cross-region S3 writes, and
 | A job carries a snapshot of the jurisdiction | A job names the jurisdiction; the image holds its definition | One source of truth; the image and rule set versions are checked anyway |
 | One run covering several locations | One run per location, grouped by `batchId` | Separate progress, pause and permissions per scanner |
 | Paused jobs stay on the queue | Paused jobs are dropped and sent again on resume | Waiting jobs would use up their 3 tries and be dead-lettered |
-| A scanner registry in the database | The settings file, plus SSM parameters | Fixed names; no registration step |
+| A scanner registry in the database | Scanners register themselves on deploy, through the reports queue; the registry is JSON on EFS; settings-file scanners are approved automatically, others by an admin | No hub deploy to add or move a scanner; no SSM parameters to read. (v0.3 used the settings file plus SSM parameters.) |
 | Scanner ids `us-east`, `us-ca` | `us`, `ca`, `eu` | Short resource names |
 | The API behind the Lambda Web Adapter | serverless-http | No container image for the API; small zip bundles |

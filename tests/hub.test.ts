@@ -175,6 +175,33 @@ test("reachability check runs in the background and records health", async () =>
   assert.equal(h.events.at(-1).source, "quick-check");
 });
 
+test("a self-registered scanner shows as pending; viewers can't approve it; an admin can", async () => {
+  const env = { RESOURCE_PREFIX: "ccm-dev", ACCOUNT_ID: "123456789012" };
+  const { applyRegistration } = await import("../scanner/cloud/registry");
+  const r = await applyRegistration({
+    v: 1, type: "scanner.register", scanner: "ca", passId: "california", region: "us-west-1", maxTasks: 2, jobsPerTask: 30, slots: 3,
+    resources: {
+      jobsQueueUrl: "https://sqs.us-west-1.amazonaws.com/123456789012/ccm-dev-ca-jobs.fifo", nowQueueUrl: "https://sqs.us-west-1.amazonaws.com/123456789012/ccm-dev-ca-now.fifo",
+      cluster: "ccm-dev-ca", taskDefinition: "ccm-dev-scanner-ca", subnets: ["subnet-0a1b2c3d4e5f60718"], securityGroups: ["sg-0a1b2c3d4e5f60718"], spot: true,
+    },
+  } as any, env as any);
+  assert.equal(r.state, "pending", r.note);
+  const viewer = await signIn(["privacy-viewers"]);
+  const list = await (await call("/api/scanners", viewer)).json();
+  assert.equal(list.find((x: any) => x.id === "ca")?.state, "pending");
+  assert.equal((await call("/api/scanners/ca/approve", viewer, { method: "POST" })).status, 403);
+  const admin = await signIn(["privacy-admins"]);
+  assert.equal((await call("/api/scanners/ca/approve", admin, { method: "POST", headers: { origin: "https://elsewhere.test" } })).status, 403);
+  const ok = await call("/api/scanners/ca/approve", admin, { method: "POST" });
+  assert.equal(ok.status, 200, await ok.clone().text());
+  const body = await ok.json();
+  assert.equal(body.scanner.state, "approved");
+  assert.equal(body.scanner.decidedBy, "user@example.com");
+  assert.equal((await call("/api/scanners/nobody/approve", admin, { method: "POST" })).status, 404);
+  const off = await (await call("/api/scanners/ca/disable", admin, { method: "POST" })).json();
+  assert.equal(off.scanner.state, "disabled");
+});
+
 test("the Lambda handler: scheduled sweeps and web requests", async () => {
   process.env.ALLOW_NO_AUTH = "1";
   const before = q.eu.jobs.size;
@@ -186,5 +213,5 @@ test("the Lambda handler: scheduled sweeps and web requests", async () => {
   const res = await handler({ version: "2.0", routeKey: "$default", rawPath: "/api/meta", rawQueryString: "", headers: { host: "x" },
     requestContext: { http: { method: "GET", path: "/api/meta", sourceIp: "127.0.0.1" }, stage: "$default" }, isBase64Encoded: false }, {});
   assert.equal(res.statusCode, 200);
-  assert.equal(JSON.parse(res.body).cloud.scanners.length, 2);
+  assert.deepEqual(JSON.parse(res.body).cloud.scanners.map((x: any) => `${x.id}:${x.state}`), ["us:approved", "eu:approved", "ca:disabled"]);
 });

@@ -445,7 +445,7 @@ Apache-2.0), plus Privacy-owned overrides in `kb/overrides.json`. The tracker li
 ## Deploy to AWS
 
 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) is the complete guide: account preparation, the
-settings file, sign-in with TID or Okta, the scanner image, deploy order, smoke test,
+settings file, sign-in with Okta, scanner registration and approval, the scanner image, deploy order, smoke test,
 operations, updates, costs, teardown and troubleshooting. In short:
 
 ```bash

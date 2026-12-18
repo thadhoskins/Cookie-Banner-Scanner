@@ -375,9 +375,20 @@ app.post("/api/runs/:id/cancel", (req, res) => {
 // Where this machine's traffic appears to come from. Cached briefly so the dashboard can poll it.
 // LOCAL MODE ONLY: goes away when regional scanners run each jurisdiction (§3b of the design).
 let egressCache: { at: number; body: unknown } | null = null;
-app.get("/api/scanners", async (_req, res) => {
+app.get("/api/scanners", async (req, res) => {
   if (!cloudMode()) return res.json([]);
-  res.json(await scannerList());
+  res.json(await scannerList({ all: req.query.all === "1" }));
+});
+
+// Scanners register themselves when their stack is deployed (registry.ts); an admin approves them.
+app.post("/api/scanners/:id/:action(approve|disable)", async (req, res) => {
+  if (!cloudMode()) return res.status(404).json({ error: "Scanners are registered only in the cloud deployment" });
+  try {
+    const by = userOf(req)?.email ?? userOf(req)?.name ?? "admin";
+    const { approveScanner, disableScanner } = await import("./scanner/cloud/registry");
+    const r = req.params.action === "approve" ? await approveScanner(req.params.id, by) : await disableScanner(req.params.id, by);
+    res.json({ scanner: r, scanners: await scannerList() });
+  } catch (e: any) { res.status(e.status || 500).json({ error: e.message }); }
 });
 
 app.get("/api/egress", async (req, res) => {

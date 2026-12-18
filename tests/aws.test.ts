@@ -72,10 +72,7 @@ test("ECS: Spot first, on-demand Fargate for what Spot can't place", async () =>
   await assert.rejects(t.start(1, "x"), /RESOURCE:ENI/);
 });
 
-test("SCANNERS from the environment, and the sender check", async () => {
-  const list = A.scannersFromEnv({ SCANNERS: JSON.stringify([{ id: "eu", passId: "eu", region: "eu-central-1", parameter: "/p/eu" }]) });
-  assert.equal(list[0].maxTasks, 10);
-  assert.throws(() => A.scannersFromEnv({ SCANNERS: JSON.stringify([{ id: "x" }]) }), /needs id/);
+test("the sender check: explicit roles, or the deployment's role names for any scanner", async () => {
   iam.reset();
   iam.on(GetRoleCommand, { RoleName: "eu-task" }).resolves({ Role: { RoleId: "AROAEU", RoleName: "eu-task", Arn: "a", Path: "/", CreateDate: new Date() } });
   iam.on(GetRoleCommand, { RoleName: "eu-dlq" }).rejects(new Error("NoSuchEntity"));
@@ -84,6 +81,17 @@ test("SCANNERS from the environment, and the sender check", async () => {
   assert.equal(await check("eu", "AROAUS:1234"), false);
   assert.equal(await check("us", "AROAEU:1234"), false);
   assert.equal(await check("eu", undefined), false);
+
+  // By name pattern: a scanner registered after the hub was deployed is checked the same way.
+  iam.reset();
+  iam.on(GetRoleCommand, { RoleName: "ccm-dev-uk-scanner-task" }).resolves({ Role: { RoleId: "AROAUKTASK", RoleName: "x", Arn: "a", Path: "/", CreateDate: new Date() } });
+  iam.on(GetRoleCommand, { RoleName: "ccm-dev-uk-dlq-forwarder" }).resolves({ Role: { RoleId: "AROAUKFWD", RoleName: "x", Arn: "a", Path: "/", CreateDate: new Date() } });
+  const byName = (await A.senderCheckFromEnv({ RESOURCE_PREFIX: "ccm-dev" }))!;
+  assert.equal(await byName("uk", "AROAUKFWD:registration"), true);
+  assert.equal(await byName("uk", "AROAUKTASK:task"), true);
+  assert.equal(await byName("uk", "AROAEU:task"), false);
+  assert.equal(await byName("../x", "AROAUKTASK:task"), false, "only scanner-shaped ids");
+  assert.deepEqual(iam.commandCalls(GetRoleCommand).map((c) => c.args[0].input.RoleName).sort(), ["ccm-dev-uk-dlq-forwarder", "ccm-dev-uk-scanner-task"], "looked up once, then cached");
 });
 
 test("dead letters become failed results at the hub", async () => {

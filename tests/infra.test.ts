@@ -73,15 +73,17 @@ test("hub stack", () => {
   t.hasResourceProperties("AWS::Lambda::EventSourceMapping", { ScalingConfig: { MaximumConcurrency: 2 }, FunctionResponseTypes: ["ReportBatchItemFailures"] });
   t.hasResourceProperties("AWS::Lambda::Function", {
     Handler: "api.handler", Timeout: 29, Architectures: ["arm64"],
-    Environment: { Variables: Match.objectLike({ SCANNER_MODE: "cloud", DATA_DIR: "/mnt/data", HOME_PASS: "us", SCANNERS: Match.stringLikeRegexp("/ccm-dev/scanners/eu") }) },
+    Environment: { Variables: Match.objectLike({ SCANNER_MODE: "cloud", DATA_DIR: "/mnt/data", HOME_PASS: "us", RESOURCE_PREFIX: "ccm-dev", ACCOUNT_ID: "123456789012",
+      PREAPPROVED_SCANNERS: JSON.stringify([{ id: "us", passId: "us", region: "us-east-1" }, { id: "ca", passId: "california", region: "us-west-1" }, { id: "eu", passId: "eu", region: "eu-central-1" }]) }) },
     FileSystemConfigs: Match.anyValue(),
   });
-  t.hasResourceProperties("AWS::Lambda::Function", { Handler: "lambdas.ingest", Environment: { Variables: Match.objectLike({ SCANNER_ROLES: Match.stringLikeRegexp("ccm-dev-eu-scanner-task") }) } });
   const policies = JSON.stringify(t.findResources("AWS::IAM::Policy"));
-  assert.match(policies, /arn:aws:ecs:eu-central-1:123456789012:task-definition\/ccm-dev-scanner-eu:\*/);
-  assert.match(policies, /arn:aws:sqs:us-west-1:123456789012:ccm-dev-ca-now\.fifo/);
-  assert.match(policies, /iam:PassRole/);
-  assert.match(policies, /arn:aws:ssm:eu-central-1:123456789012:parameter\/ccm-dev\/scanners\/eu/);
+  // Any scanner of this deployment, in any region, by its fixed names: a new scanner needs no hub deploy.
+  assert.match(policies, /arn:aws:ecs:\*:123456789012:task-definition\/ccm-dev-scanner-\*:\*/);
+  assert.match(policies, /arn:aws:sqs:\*:123456789012:ccm-dev-\*-now\.fifo/);
+  assert.match(policies, /arn:aws:iam::123456789012:role\/ccm-dev-\*-scanner-task/);
+  assert.match(policies, /arn:aws:iam::123456789012:role\/ccm-dev-\*-dlq-forwarder/);
+  assert.doesNotMatch(policies, /ssm:GetParameter|arn:aws:sqs:\*:123456789012:\*"|role\/\*"/, "no wider than the name pattern");
   const cf = JSON.stringify(t.findResources("AWS::CloudFront::Distribution"));
   for (const p of ["/api/*", "/auth/*", "/evidence/*"]) assert.ok(cf.includes(`"PathPattern":"${p}"`), p);
   t.hasResourceProperties("AWS::Scheduler::Schedule", { ScheduleExpression: "cron(17 3 ? * MON *)", ScheduleExpressionTimezone: "America/Chicago" });
@@ -108,7 +110,7 @@ test("hub stack with a custom domain, a NAT gateway and extra settings", () => {
   t.hasResourceProperties("AWS::CloudFront::Distribution", { DistributionConfig: Match.objectLike({ Aliases: ["monitor.example.com"] }) });
 });
 
-test("scanner stack", () => {
+test("scanner stack", async () => {
   const app = new App();
   const s = { ...config.scanners.find((x) => x.id === "eu")!, environment: { NAV_TIMEOUT_MS: "60000" } };
   const t = Template.fromStack(new ScannerStack(app, "ScannerEu", { env: { account: config.account, region: s.region }, config, scanner: s, root }));
@@ -127,7 +129,26 @@ test("scanner stack", () => {
   assert.match(policies, /ccm-dev-hub-123456789012\/results\/\*-eu\/\*/);
   assert.match(policies, /arn:aws:sqs:us-east-1:123456789012:ccm-dev-scan-reports/);
   assert.doesNotMatch(policies, /dynamodb|"s3:\*"|"sqs:\*"/, "least privilege");
-  t.hasResourceProperties("AWS::SSM::Parameter", { Name: "/ccm-dev/scanners/eu" });
+  t.resourceCountIs("AWS::SSM::Parameter", 0);
+  // Registration: sent to the hub's reports queue on deploy, as the forwarder role; deregistration on delete.
+  const reg = Object.values<any>(t.findResources("Custom::AWS"));
+  assert.equal(reg.length, 1);
+  // The SDK call is a CloudFormation Fn::Join (queue URLs and subnet ids are filled in at deploy).
+  const joined = (v: any) => typeof v === "string" ? v : v["Fn::Join"][1].map((x: any) => typeof x === "string" ? x : "TOKEN").join("");
+  const call = (k: string) => JSON.parse(joined(reg[0].Properties[k]));
+  const create = call("Create"), msg = JSON.parse(create.parameters.MessageBody);
+  assert.deepEqual([create.service, create.action, create.region, create.parameters.QueueUrl], ["SQS", "sendMessage", "us-east-1", "https://sqs.us-east-1.amazonaws.com/123456789012/ccm-dev-scan-reports"]);
+  assert.deepEqual([msg.type, msg.scanner, msg.passId, msg.region, msg.maxTasks, msg.jobsPerTask, msg.slots, msg.imageVersion], ["scanner.register", "eu", "eu", "eu-central-1", 4, 30, 3, "test"]);
+  assert.deepEqual([msg.resources.cluster, msg.resources.taskDefinition, msg.resources.spot, msg.resources.subnets.length], ["ccm-dev-eu", "ccm-dev-scanner-eu", true, 2]);
+  assert.deepEqual(call("Update").parameters.MessageBody, create.parameters.MessageBody);
+  const del = call("Delete");
+  assert.deepEqual([JSON.parse(del.parameters.MessageBody).type, del.ignoreErrorCodesMatching], ["scanner.deregister", ".*"]);
+  // The hub would refuse a registration that doesn't parse: check it with the hub's own parser.
+  const { parseReport } = await import("../scanner/cloud/protocol");
+  assert.equal(parseReport(create.parameters.MessageBody.replaceAll("TOKEN", "x")).type, "scanner.register");
+  const fns = t.findResources("AWS::Lambda::Function");
+  const provider = Object.values<any>(fns).find((f) => f.Properties.Handler === "index.handler");
+  assert.ok(JSON.stringify(provider.Properties.Role).includes("DlqRole"), "sent as the forwarder role, which the hub accepts");
   t.hasResourceProperties("AWS::ECS::ClusterCapacityProviderAssociations", { CapacityProviders: Match.arrayWith(["FARGATE_SPOT"]) });
   t.hasResourceProperties("AWS::Lambda::Function", { Handler: "lambdas.deadLetters" });
   t.hasResourceProperties("AWS::Logs::MetricFilter", { FilterPattern: "\"Location check FAILED\"" });

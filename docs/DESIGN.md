@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.19)
+# Cookie Compliance Monitor — Design (Draft v0.20)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.19):**
+**Decisions so far (v0.20):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -31,7 +31,7 @@ should be confirmed or overridden.
 | Crawl scope | **Strict:** same hostname only (§5.1a). |
 | Model findings | **Count immediately.** A model-found banner problem flags the site by default. Only the **Privacy team can remove** it (§6.6). |
 | Rules owner | **Privacy team** owns checks, severities and jurisdictions (§6.3). |
-| Sign-in | **TID (Trimble Identity) or Okta**, via standard OIDC (§9). |
+| Sign-in | **Okta** (v0.20; the company uses Okta), via standard OIDC with PKCE (§9). Setup: [`DEPLOYMENT.md`](DEPLOYMENT.md) §7.3. |
 | Workflow (Phase 1) | **Dashboard only.** The Privacy team works from the dashboard and sends site owners what they need themselves, using exports (§8). There's **no owner workflow, no risk exceptions, and no notifications** in Phase 1. Owner routing comes in a later phase (§6.5a). |
 | Issue decisions (Phase 1) | Issues are `open` until a rescan shows them fixed. **No accept-risk.** **Only the Privacy team can remove** a finding (false positive). |
 | Owners | The current list has **owner names, not emails**, and some rows have none. Names are stored and filterable. Routing waits for a later phase. |
@@ -1382,9 +1382,13 @@ extra:
 
 ## 9. Operations, security, retention
 
-- **Sign-in:** OIDC against **TID (Trimble Identity) or Okta**. Which one
-  isn't decided, and both speak standard OIDC, so the app uses a generic OIDC
-  configuration (issuer, client ID). The SPA signs in with Authorization
+- **Sign-in:** OIDC against **Okta** (decided in v0.20). The app uses a
+  generic OIDC configuration (issuer, client ID), with Okta's specifics
+  handled: the scopes Okta's org and custom authorization servers accept, a
+  userinfo fallback for missing claims, and sign-out with `id_token_hint`.
+  *As built (v0.19–v0.20), the hub is a confidential client: the API function
+  runs the code flow with PKCE and a client secret, and keeps a signed session
+  cookie, instead of the SPA and JWT authorizer described next.* The SPA signs in with Authorization
   Code + PKCE (a public client, so no secret). API Gateway's JWT authorizer
   validates every API call. The API reads the verified identity and group
   claims.
@@ -1477,6 +1481,18 @@ Built in v0.19: the **AWS deployment**.
 
 Hub storage moved from DynamoDB to EFS (§3.3). The local `US-TX` reference is now the US
 baseline, with a one-time data migration.
+
+Changed in v0.20:
+- **Sign-in is Okta.** The hub chooses scopes by authorization server (the org server gets
+  the `groups` scope, a custom server doesn't), falls back to Okta's userinfo endpoint for
+  missing name, email or groups, and signs out of Okta with `id_token_hint`.
+- **Scanners register themselves.** Each scanner stack sends a `scanner.register` message
+  to the hub's reports queue on every deploy, and `scanner.deregister` on destroy. The hub
+  checks the sender and the resource names, then records the scanner as approved (if it is
+  in the settings file) or pending. Admins approve and disable scanners on the Scans page,
+  and the hub sends work only to approved scanners. The SSM parameters are gone, and the
+  hub's IAM permissions are scoped by name prefix, so adding or moving a scanner needs no
+  hub deploy ([`SCANNERS.md`](SCANNERS.md) §4.3).
 
 Built in milestones:
 
@@ -1576,7 +1592,7 @@ features (until a vendor is approved).
 | Proxies | Not for now; unscannable sites are flagged to admins |
 | Model banner findings | Flag automatically; only the Privacy team can remove |
 | Rules owner | Privacy team |
-| Sign-in | TID or Okta |
+| Sign-in | Okta (v0.20) |
 | Workflow / notifications | Phase 1: dashboard only; the Privacy team sends owners what they need. Owner workflow in a later phase |
 | Risk exceptions | None in Phase 1 |
 | Who can remove findings? | Only the Privacy team |
@@ -1618,7 +1634,7 @@ features (until a vendor is approved).
     the scanner decisions are listed in [`SCANNERS.md`](SCANNERS.md) §10. Does
     Trimble mandate CDK or Terraform? (The design assumes CDK, in TypeScript.)
     Must EU evidence stay in the EU (§3.5)?
-7. **TID or Okta?** And can the IdP send group claims for roles?
+7. *(Answered in v0.20: **Okta**. Roles come from an Okta groups claim; DEPLOYMENT.md §7.3.)*
 
 *Unknown for now (defaults in place)*
 

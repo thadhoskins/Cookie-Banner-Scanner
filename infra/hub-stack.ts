@@ -89,7 +89,8 @@ export class HubStack extends Stack {
     // The functions may already reach anything outbound; the EFS egress rule CDK adds is redundant.
     Annotations.of(sg).acknowledgeWarning("@aws-cdk/aws-ec2:ipv4IgnoreEgressRule");
     const publicUrl = c.domain ? `https://${c.domain.name}` : undefined;
-    const scannersEnv = JSON.stringify(c.scanners.map((s) => ({ id: s.id, passId: s.passId, region: s.region, maxTasks: s.maxTasks ?? 4, jobsPerTask: 30 * (s.slots ?? 3) / 3, parameter: n.parameter(s.id) })));
+    // Scanners in this settings file are approved as soon as they register (scanner/cloud/registry.ts).
+    const preapproved = JSON.stringify(c.scanners.map((s) => ({ id: s.id, passId: s.passId, region: s.region })));
     const common: Partial<lambda.FunctionProps> = {
       runtime: lambda.Runtime.NODEJS_22_X, architecture: lambda.Architecture.ARM_64, code,
       vpc, vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }, securityGroups: [sg],
@@ -97,8 +98,8 @@ export class HubStack extends Stack {
     };
     const logGroup = (id: string) => new logs.LogGroup(this, `${id}Logs`, { retention: logs.RetentionDays.THREE_MONTHS, removalPolicy: RemovalPolicy.DESTROY });
     const env: Record<string, string> = {
-      SCANNER_MODE: "cloud", DATA_DIR: "/mnt/data", HUB_BUCKET: bucket.bucketName, SCANNERS: scannersEnv, HOME_PASS: c.homePass ?? "us",
-      OIDC_ISSUER: c.oidc.issuer, OIDC_CLIENT_ID: c.oidc.clientId, OIDC_SCOPES: c.oidc.scopes ?? "openid profile email groups",
+      SCANNER_MODE: "cloud", DATA_DIR: "/mnt/data", HUB_BUCKET: bucket.bucketName, PREAPPROVED_SCANNERS: preapproved, RESOURCE_PREFIX: n.prefix, ACCOUNT_ID: c.account, HOME_PASS: c.homePass ?? "us",
+      OIDC_ISSUER: c.oidc.issuer, OIDC_CLIENT_ID: c.oidc.clientId, ...(c.oidc.scopes ? { OIDC_SCOPES: c.oidc.scopes } : {}), // default: chosen by issuer (scanner/cloud/auth.ts)
       OIDC_GROUPS_CLAIM: c.oidc.groupsClaim ?? "groups", VIEWER_GROUPS: (c.oidc.viewerGroups ?? []).join(","), ADMIN_GROUPS: (c.oidc.adminGroups ?? []).join(","),
       OIDC_SECRET_ARN: oidcSecret.secretArn, NODE_OPTIONS: "--enable-source-maps",
       ...c.hubEnvironment,
@@ -109,7 +110,7 @@ export class HubStack extends Stack {
     const apiFn = new lambda.Function(this, "Api", { ...common, functionName: n.apiFunction, handler: "api.handler", memorySize: 1769, timeout: Duration.seconds(29), logGroup: logGroup("Api"), environment: { ...env, TASKS_FUNCTION_NAME: tasksFn.functionName }, description: "Dashboard API" } as lambda.FunctionProps);
     const ingestFn = new lambda.Function(this, "Ingest", {
       ...common, functionName: n.ingestFunction, handler: "lambdas.ingest", memorySize: 1024, timeout: Duration.minutes(1), logGroup: logGroup("Ingest"), description: "Applies scanner reports",
-      environment: { ...env, SCANNER_ROLES: JSON.stringify(Object.fromEntries(c.scanners.map((s) => [s.id, [n.taskRole(s.id), n.dlqRole(s.id)]]))) },
+      environment: env,
     } as lambda.FunctionProps);
     // Two at a time at most: writes are locked per run and for site health (scanner/lock.ts).
     ingestFn.addEventSource(new sources.SqsEventSource(reports, { batchSize: 10, maxBatchingWindow: Duration.seconds(5), reportBatchItemFailures: true, maxConcurrency: 2 }));
@@ -120,18 +121,18 @@ export class HubStack extends Stack {
       oidcSecret.grantRead(fn);
       fs.grant(fn, "elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite");
     }
-    // Dispatch: send jobs to each scanner's queues, start its tasks, read its resource list.
-    const dispatch = new iam.PolicyStatement({
-      actions: ["sqs:SendMessage", "sqs:GetQueueAttributes"],
-      resources: c.scanners.flatMap((s) => [n.jobsQueue(s.id), n.nowQueue(s.id)].map((q) => `arn:aws:sqs:${s.region}:${c.account}:${q}`)),
-    });
-    const runTask = new iam.PolicyStatement({ actions: ["ecs:RunTask"], resources: c.scanners.map((s) => `arn:aws:ecs:${s.region}:${c.account}:task-definition/${n.taskFamily(s.id)}:*`) });
-    const listTasks = new iam.PolicyStatement({ actions: ["ecs:ListTasks"], resources: ["*"], conditions: { ArnLike: { "ecs:cluster": c.scanners.map((s) => `arn:aws:ecs:${s.region}:${c.account}:cluster/${n.cluster(s.id)}`) } } });
-    const tagTasks = new iam.PolicyStatement({ actions: ["ecs:TagResource"], resources: c.scanners.map((s) => `arn:aws:ecs:${s.region}:${c.account}:task/${n.cluster(s.id)}/*`) });
-    const passRole = new iam.PolicyStatement({ actions: ["iam:PassRole"], resources: c.scanners.flatMap((s) => [n.taskRole(s.id), n.execRole(s.id)].map((r) => `arn:aws:iam::${c.account}:role/${r}`)), conditions: { StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" } } });
-    const params = new iam.PolicyStatement({ actions: ["ssm:GetParameter"], resources: c.scanners.map((s) => `arn:aws:ssm:${s.region}:${c.account}:parameter${n.parameter(s.id)}`) });
-    for (const fn of [apiFn, tasksFn, ingestFn]) for (const st of [dispatch, runTask, listTasks, tagTasks, passRole, params]) fn.addToRolePolicy(st);
-    ingestFn.addToRolePolicy(new iam.PolicyStatement({ actions: ["iam:GetRole"], resources: c.scanners.flatMap((s) => [n.taskRole(s.id), n.dlqRole(s.id)].map((r) => `arn:aws:iam::${c.account}:role/${r}`)) }));
+    // Dispatch: send jobs to any scanner of this deployment and start its tasks. Scoped by the fixed
+    // name pattern (infra/config.ts), in any region, so a scanner that registers later needs no
+    // hub deploy. Which scanners are used is decided by the registry (approval in the dashboard).
+    const acct = c.account, p = n.prefix;
+    const dispatch = new iam.PolicyStatement({ actions: ["sqs:SendMessage", "sqs:GetQueueAttributes"], resources: [`arn:aws:sqs:*:${acct}:${p}-*-jobs.fifo`, `arn:aws:sqs:*:${acct}:${p}-*-now.fifo`] });
+    const runTask = new iam.PolicyStatement({ actions: ["ecs:RunTask"], resources: [`arn:aws:ecs:*:${acct}:task-definition/${p}-scanner-*:*`] });
+    const listTasks = new iam.PolicyStatement({ actions: ["ecs:ListTasks"], resources: ["*"], conditions: { ArnLike: { "ecs:cluster": `arn:aws:ecs:*:${acct}:cluster/${p}-*` } } });
+    const tagTasks = new iam.PolicyStatement({ actions: ["ecs:TagResource"], resources: [`arn:aws:ecs:*:${acct}:task/${p}-*/*`] });
+    const passRole = new iam.PolicyStatement({ actions: ["iam:PassRole"], resources: [`arn:aws:iam::${acct}:role/${p}-*-scanner-task`, `arn:aws:iam::${acct}:role/${p}-*-scanner-exec`], conditions: { StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" } } });
+    for (const fn of [apiFn, tasksFn, ingestFn]) for (const st of [dispatch, runTask, listTasks, tagTasks, passRole]) fn.addToRolePolicy(st);
+    // Checking who sent a report: the scanner roles' ids.
+    ingestFn.addToRolePolicy(new iam.PolicyStatement({ actions: ["iam:GetRole"], resources: [`arn:aws:iam::${acct}:role/${p}-*-scanner-task`, `arn:aws:iam::${acct}:role/${p}-*-dlq-forwarder`] }));
 
     // ------------------------------------------------------------ web
     const httpApi = new apigw.HttpApi(this, "HttpApi", {
