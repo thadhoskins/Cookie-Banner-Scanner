@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.17)
+# Cookie Compliance Monitor — Design (Draft v0.18)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.17):**
+**Decisions so far (v0.18):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -24,8 +24,9 @@ should be confirmed or overridden.
 | Geo | **Both methods.** Real regional servers are the main method, since the OneTrust location override only helps the 10% of sites on OneTrust (§5.2). |
 | AI | **Gemini is removed.** A model assists where it helps, but results must be **repeatable and consistent**, so model outputs are stored once and reused, never regenerated per scan (§6.6). |
 | Distributed scanners | **One hub, many scanners** (v0.17). The hub (dashboard, API, data) runs in us-east-1 with a US East scanner beside it; more scanners run in the EU (eu-central-1) and California (us-west-1). The hub sends each scan, with its exact sites, to the scanners; scanners keep no site list or state, store evidence in the hub's S3 and report back over SQS. Protocol and plan: [`SCANNERS.md`](SCANNERS.md). |
+| Texas | **Dropped from planning** (v0.18). Texas appears in the local trial only because the trial machine is in Texas. No Texas jurisdiction, scanner or override is planned; the non-California US view is the **US baseline**, from us-east-1 in the cloud. |
 | Model usage | **Batch everything** (v0.16). No model call is made while a scan runs or while someone waits. Requests are queued, deduplicated across sites, packed several items to a request, and sent as batch jobs at the end of a sweep, at about half the price, with prompt caching on top (§6.6a). |
-| Model vendor | ⚠ **UNRESOLVED (Q1).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
+| Model vendor | ⚠ **UNRESOLVED (Q3).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
 | Site access | **Allowlisting is possible for some sites but unlikely for most.** The scanner loads sites the way a normal browser does. **No proxies for now:** a site that can't be scanned is flagged to admins as `SCAN_BLOCKED` (§5.5). |
 | Crawl scope | **Strict:** same hostname only (§5.1a). |
 | Model findings | **Count immediately.** A model-found banner problem flags the site by default. Only the **Privacy team can remove** it (§6.6). |
@@ -41,7 +42,7 @@ should be confirmed or overridden.
 | Offline sites | **Tagged offline after 3 failed scans or checks in a row** (unreachable; `OFFLINE_AFTER_FAILURES`), with no minimum span. Dead sites are offline too. Sites and Site list **hide offline sites by default**, with a Show filter for online, offline or all. Offline sites are still scanned; one success brings them back (§5.6a). |
 | Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
 
-> ⚠ **Open blocker — model vendor (Q1).** Until a vendor is approved, the
+> ⚠ **Open blocker — model vendor (Q3).** Until a vendor is approved, the
 > model-assist features in §6.6 stay designed but disabled. Nothing in
 > milestones M0–M1, or the core of M2–M3, depends on them.
 
@@ -244,7 +245,7 @@ separate priority queue.*
 Approximate AWS list prices (us-east-1 / us-west-2 class regions). Per-job
 time, memory and evidence size are **estimates until the cloud spike
 measures them** (§3b). Check final numbers in the AWS Pricing Calculator.
-Assumptions: 500 sites, 3 jurisdictions (EU, US-CA, US-TX reference), about
+Assumptions: 500 sites, 3 locations (EU, US-CA, US baseline), about
 5.5 browser-minutes and 2 MB of evidence per site × jurisdiction.
 
 | | Idle month | Monthly sweep (1,500 jobs) | Weekly sweep (~6,500 jobs) |
@@ -325,7 +326,7 @@ per location**:
 
 | Pass | Network | Produces |
 |---|---|---|
-| **1. Texas pass** | Normal connection (Texas) | **US baseline** (and `US-TX` if enabled), real egress, every site |
+| **1. Texas pass** | Normal connection (Texas) | **US baseline**, real egress, every site |
 | **2. California pass** | VPN, **California exit** | **US-CA**, real egress, every site |
 | **3. EU pass** | VPN, **EU exit (expected: Germany)** | **EU**, real egress, every site |
 
@@ -336,22 +337,15 @@ OneTrust override still runs as a cross-check for OneTrust sites
 For the 21-site trial, each pass takes about 40 minutes, so about 2 hours in
 all.
 
-**Why the Texas results matter.** The Texas pass measures what a **non-California US visitor** gets, for real. That's useful
-for two reasons:
-
-- **Baseline comparison.** Many sites (and OneTrust geolocation rules) give
-  California a stricter experience than the rest of the US. Comparing the
-  Texas and California passes shows whether the California-specific
-  behavior actually takes effect.
-- **Texas has its own law.** The Texas Data Privacy and Security Act
-  requires honoring universal opt-out signals such as GPC. So the GPC
-  scenario (S3) is a meaningful check from Texas too.
-
-The design therefore adds an optional **`US-TX`** jurisdiction (opt-out
-regime, S0–S3), **off by default**, which the Privacy team can switch on
-(Q2). When it's off, the Texas results are kept as a **"US baseline"**
-reference. That baseline gives no compliance status, and it isn't counted
-in portfolio rollups.
+**The first pass is "Texas" only because the trial machine is there.** Texas
+is not a planned jurisdiction (v0.18). The pass is kept as a **"US baseline"**:
+what a **non-California US visitor** gets. Many sites (and OneTrust geolocation
+rules) give California a stricter experience than the rest of the US, so
+comparing the baseline with the California pass shows whether the
+California-specific behavior actually takes effect. The baseline gives no
+compliance status, and it isn't counted in portfolio rollups. In the cloud it
+comes from the us-east-1 scanner ([`SCANNERS.md`](SCANNERS.md)), and the local
+`US-TX` labels go away.
 
 - **OneTrust override as a cross-check:** for OneTrust sites, each sweep also
   runs the override for the other jurisdiction, so OneTrust sites get both
@@ -426,8 +420,7 @@ jurisdiction names a *probe location* and the location the egress check expects:
 |---|---|---|---|
 | EU | AWS `eu-central-1` (Frankfurt) | DE (any EU/EEA country passes) | Matches the M0 VPN exit. Other EU regions: Ireland, Paris, Stockholm, Milan, Spain |
 | US-CA | AWS `us-west-1` (N. California) | US-CA | State-level geolocation of AWS IPs **must be verified** (step 1 below) |
-| US-TX (reference) | No AWS region in Texas. Options: an in-state egress proxy, a Dallas/Houston Local Zone (EC2 only, so not serverless), or **the OneTrust override from a US region** (recommended while Texas is unscored) | US (country only) when using the override | Results are labelled `override`, so it is clear they are not real Texas egress |
-| US baseline (v0.17) | AWS `us-east-1` (N. Virginia), beside the hub | US, not California | A real US visitor outside California; replaces the laptop's Texas pass in the cloud |
+| US baseline (v0.17) | AWS `us-east-1` (N. Virginia), beside the hub | US, not California | A real US visitor outside California, compared with US-CA; no compliance status |
 | Future: UK, Switzerland, Canada/Quebec, Brazil, … | `eu-west-2`, `eu-central-2`, `ca-central-1`, `sa-east-1`, … | per jurisdiction | Adding one = a jurisdiction entry + a probe stack in that region |
 
 **Why real regional egress and not just the override.** The OneTrust override
@@ -981,7 +974,7 @@ cost:**
 ```
 
 To add a jurisdiction (UK, Switzerland, Quebec Law 25, Brazil LGPD,
-Colorado/Connecticut/Texas/Oregon…), add an entry and a check set. No code
+Colorado/Connecticut/Oregon…), add an entry and a check set. No code
 change unless it needs a new check.
 
 ### 6.2 Check catalog (initial set)
@@ -1165,7 +1158,7 @@ sites, and fewer requests than that, because items are packed several to a
 request. **All of it, the initial backfill included, goes through batches**
 (§6.6a).
 
-**Vendor — ⚠ UNRESOLVED (Q1).** No vendor is chosen yet. The design
+**Vendor — ⚠ UNRESOLVED (Q3).** No vendor is chosen yet. The design
 requires:
 
 - A small, **batch-first `ModelProvider` interface** (§6.6a): `submit(items)`
@@ -1446,7 +1439,7 @@ Added in v0.16: **every model call is batched** (§6.6a). Scans queue model work
 calling a model; the queue deduplicates across sites, packs several items to a request, uses
 prompt caching, and is sent as batch jobs at the end of a sweep. Answers are applied by
 rescoring. The provider interface is batch-first, and a discounted batch mode is now a
-requirement for the model vendor (Q1). Long dashboard lists are paged on the server: the API
+requirement for the model vendor (Q3). Long dashboard lists are paged on the server: the API
 filters, sorts and returns one page, so the browser never loads a whole list. A site that fails
 3 scans or checks in a row is tagged **offline** (dead sites are offline too); Sites and Site list
 hide offline sites by default.
@@ -1457,6 +1450,11 @@ every scan, whether a sweep, new sites, a subset or one site, as one SQS job per
 location to the scanner in that location's region. Scanners are stateless Fargate Spot tasks
 with no inbound access; they write the scan JSON and screenshots to the hub bucket and report
 progress and results on the hub's `scan-reports` queue. The phase runs as steps C0–C5 inside M4.
+
+Changed in v0.18: **Texas is dropped from planning.** It was in the trial only because the
+trial machine is in Texas. The cloud has no Texas jurisdiction, scanner or override; the
+non-California US view is the US baseline from us-east-1, and C0 renames the local `US-TX`
+reference to that baseline.
 
 Built in milestones:
 
@@ -1564,6 +1562,7 @@ features (until a vendor is approved).
 | Crawl size | Configurable; 10 pages to start |
 | Scan frequency | Based on per-site cost (§5.7) |
 | Hosting | AWS |
+| Texas | Dropped from planning; it was only the trial machine's location. The US baseline comes from us-east-1 |
 | Hub and scanners | Hub (dashboard, API) in US East with a scanner there; scanners in the EU and California. The hub sends each scan with its site list; scanners store nothing and report back |
 | Retention | Indefinite |
 
@@ -1571,9 +1570,7 @@ features (until a vendor is approved).
 
 *To start the M0 spike*
 
-1. **Turn on `US-TX` as a jurisdiction?** The design keeps it off by
-   default and stores Texas results as a "US baseline" reference. That's a
-   Privacy-team decision, and it can wait until after the trial.
+1. *(Answered in v0.18: Texas is dropped from planning; see the table above.)*
 2. **The other sites:** the OneTrust export has 184 rows, and the design
    was sized for 500+. Where will the sites that aren't in OneTrust come
    from, and when?

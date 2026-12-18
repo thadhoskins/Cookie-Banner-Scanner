@@ -1,6 +1,6 @@
 # Next phase: AWS deployment with distributed scanners
 
-Status: **Draft for review (v0.1).** It extends the main design (`DESIGN.md` §3 and §3b) and
+Status: **Draft for review (v0.2).** It extends the main design (`DESIGN.md` §3 and §3b) and
 replaces its sweep flow (§3.4) and probe flow (§3b, "How a probe works"). Decisions still
 needed are listed in §10.
 
@@ -291,7 +291,7 @@ slots. Nothing else is configured on the scanner.
 |---|---|---|---|---|
 | `eu` | eu-central-1 (Frankfurt) | **EU** | Germany (any EU/EEA country accepted) | Matches the trial VPN exit |
 | `us-ca` | us-west-1 (N. California) | **US-CA** | US, California | State-level geolocation of AWS addresses must be confirmed in the spike (§8, C1) |
-| `us-east` | us-east-1 (N. Virginia), beside the hub | **US baseline** (a US visitor outside California) | US, not California | Replaces the laptop's Texas pass. Real Texas egress isn't possible from AWS; see decision D3 |
+| `us-east` | us-east-1 (N. Virginia), beside the hub | **US baseline** (a US visitor outside California) | US, not California | Compared with California, it shows whether California-specific behavior takes effect. No compliance status, not counted in rollups |
 
 Adding a location (for example the UK or Canada) means one more `ScannerStack` and one more
 jurisdiction entry. No code changes.
@@ -304,12 +304,8 @@ enabled, and its last status (location check, image version, when it last report
 dashboard's Scans page shows each scanner's state, and the dispatcher reads the registry to
 route jobs. A new scanner stack registers itself when it's deployed.
 
-### 4.4 Optional: the laptop as a scanner
-
-The same worker can run outside AWS: on the Windows machine in Texas, signed in to AWS with
-IAM Identity Center (or IAM Roles Anywhere) and registered as scanner `us-tx-laptop`. That
-gives real Texas egress for the Texas law check, and a way to scan from a VPN location AWS
-doesn't have. It only needs outbound access, like the cloud scanners.
+Texas is not part of the plan. It is in the local trial only because the trial machine is in
+Texas.
 
 ## 5. What stays in the hub
 
@@ -358,7 +354,7 @@ Fargate Spot remains the main cost, and it is billed only while scanning.
 | Step | Scope | Done when |
 |---|---|---|
 | **C0 Protocol in code** | `scanner/protocol.ts` (message types and runtime checks); a `Transport` interface with an in-process version; split `pass.ts` into dispatcher, worker and ingest that talk only through messages. Local mode runs the same protocol, so the existing tests cover it | Unit and browser tests pass with the in-process transport; contract tests for every message type |
-| **C1 Region spike** | Run the image once as a Fargate task in each scanner region; location check and the 21-site trial from each | California and Germany confirmed (or a fallback chosen, D3/D4); blocked rate compared with the VPN runs |
+| **C1 Region spike** | Run the image once as a Fargate task in each scanner region; location check and the 21-site trial from each | California and Germany confirmed (or a fallback chosen, D3); blocked rate compared with the VPN runs |
 | **C2 Scanner worker** | SQS transport, `worker.ts` loop (receive, extend, report, delete), Spot handling, container image (arm64, Chromium), `ScannerStack` | A scanner in a dev account scans a test site from a hand-sent job and reports back |
 | **C3 Hub** | `AwsStore` (DynamoDB + S3), dispatcher and ingest Lambdas, `/scanner/v1/*` routes, scanner registry, `HubStack` (API via the Lambda Web Adapter, CloudFront, scheduler, alarms), TID/Okta sign-in | "Scan this site" from the dev dashboard runs in all three scanners and shows results |
 | **C4 Cutover** | Import the site list, run one full sweep in parallel with a laptop sweep, compare results | Results match apart from explained differences (location, blocked sites); the Privacy team signs off |
@@ -377,6 +373,7 @@ dev account) gives the cloud a safe target for smoke tests after each deployment
 | `scanner/scan.ts` and the checks | Unchanged; take their site and location settings from the job instead of config files |
 | `server.ts` | Same routes in Lambda; "Scan now" calls the dispatcher; new `/scanner/v1/*` routes; a Scanners panel on the Scans page |
 | `scanner/quickcheck.ts` | Runs inside the scanner, before the browser, as part of each job |
+| `US-TX` reference and the "Texas pass" (`scanner/config.ts`) | Become the **US baseline** (id `US`, expected location US, not California); the Texas settings and `JURISDICTION_US_TX_REGIME` go. Done in C0 |
 
 Local mode (`npm run dev`, `npm run scan`) keeps working, using the in-process transport.
 
@@ -386,8 +383,7 @@ Local mode (`npm run dev`, `npm run scan`) keeps working, using the in-process t
 |---|---|---|
 | D1 | One AWS account per environment, or a separate account for scanners | One account per environment (dev, prod), all regions in it |
 | D2 | Which EU region | eu-central-1 (Frankfurt), to match the trial's German exit |
-| D3 | The US East scanner scans as the **US baseline**, not Texas. Is that acceptable, or is real Texas egress needed (laptop scanner, §4.4)? | US baseline from us-east-1 now; the laptop scanner only if the Privacy team scores Texas (design Q1) |
-| D4 | If AWS addresses in us-west-1 don't geolocate to California | Fall back to the OneTrust override for OneTrust sites and flag the others; consider an in-state egress proxy later |
-| D5 | Must EU evidence stay in the EU (design Q6)? | Start with the hub bucket; the EU bucket option is designed in |
-| D6 | CDK or Terraform (design Q6) | CDK in TypeScript, the app's language |
-| D7 | Who may start ad hoc scans | Admin and Privacy roles; Viewers can't |
+| D3 | If AWS addresses in us-west-1 don't geolocate to California | Fall back to the OneTrust override for OneTrust sites and flag the others; consider an in-state egress proxy later |
+| D4 | Must EU evidence stay in the EU (design Q6)? | Start with the hub bucket; the EU bucket option is designed in |
+| D5 | CDK or Terraform (design Q6) | CDK in TypeScript, the app's language |
+| D6 | Who may start ad hoc scans | Admin and Privacy roles; Viewers can't |
