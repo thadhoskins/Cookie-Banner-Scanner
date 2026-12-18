@@ -259,6 +259,10 @@ export interface EgressInfo {
   city?: string;
   sources: { name: string; ok: boolean; country?: string; region?: string; raw?: unknown; error?: string }[];
   checkedAt: string;
+  /** The public IP from the echo service (SETTINGS.ipEchoUrl), used to tell whether this location still holds. */
+  echoIp?: string;
+  /** Set when this check reused an earlier verified lookup: when that lookup ran. */
+  reusedFrom?: string;
 }
 
 /** The start page left the listed host. */

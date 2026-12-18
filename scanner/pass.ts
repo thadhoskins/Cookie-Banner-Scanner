@@ -1,11 +1,11 @@
 import { closeBrowser } from "./browser";
 import { SETTINGS, jurisdiction, pass as passDef } from "./config";
-import { checkEgress, verifyEgress } from "./egress";
+import { locationCheck } from "./egress";
 import { deadSiteIds, recordScan, transition } from "./health";
 import { quickCheck, quickCheckScan } from "./quickcheck";
 import { scanSite } from "./scan";
 import { loadRun, newRunId, saveRun, saveScan } from "./store";
-import type { RunInfo, Site, SiteScan } from "./types";
+import type { EgressInfo, RunInfo, Site, SiteScan } from "./types";
 
 export interface PassOptions {
   passId: string;
@@ -60,11 +60,12 @@ export function startPass(opts: PassOptions): PassHandle {
     if (deadSkipped.length) log(`Skipped ${deadSkipped.length} site(s) marked dead (recheck them on the Unreachable tab): ${deadSkipped.map((s) => s.host).join(", ")}`);
     log(`${p.label} → ${j.name}. Network expected: ${p.network}.`);
 
+    let verified: EgressInfo | undefined; // the last location check that passed, reused while the IP is unchanged
     const egressOk = async (): Promise<boolean> => {
       if (SETTINGS.skipEgressCheck) { log("Location check skipped (SKIP_EGRESS_CHECK)"); return true; }
-      const e = await checkEgress();
+      const { egress: e, verdict: v } = await locationCheck(j, verified);
       run.egress = e;
-      const v = verifyEgress(e, j);
+      if (v.ok) verified = e;
       log(`Location check: ${v.reason}`);
       if (!v.ok) {
         run.state = "paused";

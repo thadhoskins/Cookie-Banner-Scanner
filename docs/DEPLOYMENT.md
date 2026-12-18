@@ -728,7 +728,7 @@ If Spot has no capacity, the hub starts on-demand tasks instead. To always use o
 
 ### 12.4 Location check failed
 
-Every task checks its public IP's location before it takes work, using several geolocation services. The location must match the scanner's pass:
+Every task checks its public IP's location before it takes work, using several geolocation services, and again every 50 jobs. Each service is tried up to 3 times. On the later checks, if the task's public IP (from `checkip.amazonaws.com`) is unchanged, the verified location is reused for up to an hour without asking the services, and kept if the services can't be reached. A Fargate task keeps its IP for its whole life, so in practice only the first check asks the services. The location must match the scanner's pass:
 - `us`: the US, outside California;
 - `california`: the US state of California;
 - `eu`: an EU country.
@@ -742,7 +742,7 @@ Causes and fixes:
 - **A geolocation database moved AWS's IP range.** This happens occasionally, mostly for California: a us-west-1 IP may geolocate to another state.
   - Look at the log line to see which service said what.
   - If only one service disagrees, you can name the services to use with `EGRESS_SERVICES` in the scanner's `environment` (§19.2), then deploy and resume the paused runs.
-- **The services could not be reached** ("Could not determine location"). Check the scanner's network; the task needs outbound HTTPS.
+- **The services could not be reached** ("Could not determine location"). The reason lists each service's error, for example `HTTP 429 (rate limited)` or `timed out after 10 s (3 tries)`. Check the scanner's network; the task needs outbound HTTPS. A new task (the next batch) gets a new IP and tries again.
 - **Don't** set `SKIP_EGRESS_CHECK`. The deployment refuses it, because results from the wrong place would be wrong.
 
 ### 12.5 Rescoring after a rules or knowledge-base change
@@ -1017,6 +1017,9 @@ You can add these through a scanner's `environment`:
 | `MAX_PAGES` | 10 | Pages per site when a scan was started without a page count. |
 | `SCANNER_MARKER_HEADER` | `true` | Send the header that identifies the scanner. |
 | `EGRESS_SERVICES` | built in | The geolocation services used for the location check, comma-separated. |
+| `IP_ECHO_URL` | `https://checkip.amazonaws.com` | Public IP echo. While the IP is unchanged, a verified location is reused. Empty: off. |
+| `EGRESS_REUSE_MINUTES` | 60 | How long a verified location is reused while the IP is unchanged. |
+| `EGRESS_ATTEMPTS`, `EGRESS_RETRY_MS` | 3, 2000 | Tries per geolocation service, and the wait between them. |
 | `OT_CDN_HOSTS`, `OT_GEO_HOSTS` | | Extra OneTrust script and geolocation hosts. |
 | `TRACKER_HOSTS_EXTRA` | | Extra tracker hosts, comma-separated. |
 | `CHROMIUM_EXTRA_ARGS` | | Extra Chromium flags. |

@@ -108,8 +108,15 @@ export const SETTINGS = {
   oneTrustGeoHosts: ["geolocation.onetrust.com", ...(process.env.OT_GEO_HOSTS || "").split(",").filter(Boolean)],
   /** Egress-check services; tests point these at fixtures. */
   egressServices: (process.env.EGRESS_SERVICES ||
-    "onetrust=https://geolocation.onetrust.com/cookieconsentpub/v1/geo/location,ipinfo=https://ipinfo.io/json")
+    `onetrust=https://geolocation.onetrust.com/cookieconsentpub/v1/geo/location,ipinfo=https://ipinfo.io/json${process.env.IPINFO_TOKEN ? `?token=${encodeURIComponent(process.env.IPINFO_TOKEN)}` : ""}`)
     .split(",").filter(Boolean).map((s) => { const i = s.indexOf("="); return { name: s.slice(0, i), url: s.slice(i + 1) }; }),
+  /** Plain-text public IP echo. While the IP is unchanged, a verified location is reused. Empty: off. */
+  ipEchoUrl: process.env.IP_ECHO_URL ?? "https://checkip.amazonaws.com",
+  /** Tries per geolocation service (timeouts, rate limits, server errors), and the wait between them. */
+  egressAttempts: Math.max(1, Number(process.env.EGRESS_ATTEMPTS || 3)),
+  egressRetryMs: Number(process.env.EGRESS_RETRY_MS ?? 2000),
+  /** How long a verified lookup is reused while the public IP is unchanged, before asking the services again. */
+  egressReuseMinutes: Number(process.env.EGRESS_REUSE_MINUTES || 60),
   skipEgressCheck: bool(process.env.SKIP_EGRESS_CHECK, false),
   /** Extra page loads per site and jurisdiction to test for dark patterns (button styling, pre-ticked boxes, close = accept, consent by browsing). */
   darkPatterns: bool(process.env.DARK_PATTERN_CHECKS, true),

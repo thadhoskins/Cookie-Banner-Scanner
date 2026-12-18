@@ -52,11 +52,13 @@ export function LocalScanProvider({ enabled, passes, activeRunId, children }: { 
   }, []);
 
   // Check on load, every minute, and when the window regains focus (e.g. after switching VPN).
+  // The server answers from its cache while the public IP is unchanged (app.ts /api/egress).
   useEffect(() => {
     if (!enabled) return;
     check(false);
     const t = setInterval(() => check(false), 60_000);
-    const onFocus = () => { if (Date.now() - last.current > 15_000) check(true); };
+    // Not a fresh lookup: the server asks the location services again only if the public IP changed.
+    const onFocus = () => { if (Date.now() - last.current > 15_000) check(false); };
     window.addEventListener("focus", onFocus);
     return () => { clearInterval(t); window.removeEventListener("focus", onFocus); };
   }, [enabled, check]);

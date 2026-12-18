@@ -160,7 +160,9 @@ What it decides:
 ## Run the three passes
 
 Each pass must run from the right location. The scanner checks your public location
-before it starts and every 50 sites, and pauses if it is wrong.
+before it starts and every 50 sites, and pauses if it is wrong. Between full lookups it only
+checks that your public IP hasn't changed, so a stable VPN connection keeps its verified
+location even if the geolocation services are slow or rate limited.
 
 Check where you appear to be at any time:
 
@@ -196,6 +198,16 @@ Useful options:
 - `--headful` shows the browser window.
 - `--fresh-crawl` rediscovers pages instead of reusing the list from the last 7 days.
 - `--resume <RUN_ID>` continues a paused or stopped run.
+
+**If a pass keeps pausing with a location problem**, the run's log and pause reason say
+which service answered what. `npm run egress` shows the same, plus your public IP.
+
+| The reason says | What it means | What to do |
+|---|---|---|
+| `Could not determine location (onetrust: …; ipinfo: HTTP 429 (rate limited) …)` | Both services failed, and your public IP changed since the last good check | Usually the VPN reconnected to a new address while the services were rate limited. Wait a few minutes and resume. For ipinfo, a free token raises its limit: set `IPINFO_TOKEN` in `.env`. |
+| `ipinfo says GB; this pass needs one of AT/BE/…` | The VPN moved you to a server outside the EU, or the services disagree about your exit | Pick a fixed EU server (Germany) in the VPN instead of "fastest" or automatic, and turn off automatic server switching. |
+| `onetrust says US-TX …` | Your traffic left the VPN: it disconnected, or split tunnelling sends this traffic outside it | Reconnect, and make sure the VPN carries all traffic (full tunnel), not only company addresses. |
+| `… timed out after 10 s (3 tries)` | The VPN connection is slow or dropping | Try another server, or fewer sites in parallel (`SCAN_CONCURRENCY=2`). |
 
 A 10-page site takes a few minutes per pass (four browser sessions of up to 10 pages each).
 By default, three sites run in parallel, with no more than one at a time per host.

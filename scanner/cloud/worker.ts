@@ -6,7 +6,7 @@ import path from "node:path";
 import { closeBrowser } from "../browser";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction, pass as passDef } from "../config";
 import { readCrawlCache, writeCrawlCache } from "../crawl";
-import { checkEgress, verifyEgress } from "../egress";
+import { checkEgress, locationCheck, verifyEgress } from "../egress";
 import { quickCheck, quickCheckScan } from "../quickcheck";
 import { scanSite } from "../scan";
 import type { EgressInfo, SiteScan } from "../types";
@@ -48,6 +48,8 @@ export interface WorkerDeps {
   reports: OutQueue;
   blobs: Blobs;
   checkEgress?: () => Promise<EgressInfo>;
+  /** The public IP echo (tests). */
+  publicIp?: () => Promise<string | undefined>;
   scan?: ScanFn;
   log?: (line: string) => void;
 }
@@ -102,6 +104,7 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
   const inFlight = new Map<string, { m: QueueMessage; q: InQueue }>();
   const controlCache = new Map<string, { at: number; c: RunControl | null }>();
   let jobsDone = 0, sinceCheck = 0, egress: EgressInfo | undefined;
+  let verified: EgressInfo | undefined; // the last location check that passed, reused while the IP is unchanged
   let stopping: WorkerResult["exit"] | null = null;
   let checking: Promise<boolean> | null = null;
   let lastWork = Date.now();
@@ -122,8 +125,10 @@ export function runWorker(deps: WorkerDeps, cfg: WorkerConfig): WorkerHandle {
 
   const locationOk = async (): Promise<boolean> => {
     if (cfg.skipEgressCheck) { log("Location check skipped (SKIP_EGRESS_CHECK)"); return true; }
-    egress = await (deps.checkEgress ?? checkEgress)();
-    const v = verifyEgress(egress, j);
+    const r = await locationCheck(j, verified, { lookup: deps.checkEgress ?? checkEgress, ip: deps.publicIp });
+    egress = r.egress;
+    const v = r.verdict;
+    if (v.ok) verified = egress;
     // "Location check FAILED" is what the scanner stack's alarm looks for (infra/scanner-stack.ts).
     log(`Location check ${v.ok ? "passed" : "FAILED"}: ${v.reason}`);
     if (!v.ok) {

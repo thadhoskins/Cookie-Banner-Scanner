@@ -7,7 +7,7 @@ import { CHECKS, COOKIE_CHECKS, countsWhenConfirmedOnly, withConfidence } from "
 import { cookieFamily } from "./scanner/cookiefamily";
 import { buildCookieInventory } from "./scanner/cookies";
 import { JURISDICTIONS, PASSES, RULE_SET_VERSION, SETTINGS, jurisdiction } from "./scanner/config";
-import { checkEgress, verifyEgress } from "./scanner/egress";
+import { checkEgress, publicIp, verifyEgress } from "./scanner/egress";
 import { KB_STATS } from "./scanner/kb";
 import { deadSiteIds, getHealth, healthRules, isOffline, loadHealth, setManual } from "./scanner/health";
 import { startPass, type PassHandle } from "./scanner/pass";
@@ -18,7 +18,7 @@ import { issueRows, issueSummary, paginate, queryCookies, querySiteList, querySi
 import { REACH_GROUPS, REACH_TAGS, buildUnreachable, describeChain, loadListProblems } from "./scanner/reachability";
 import { TEMPLATE_CSV, loadSites, sitesToCsv } from "./scanner/sites";
 import { evidencePath, listRuns, loadLatest, loadRun, loadScan, siteHistory } from "./scanner/store";
-import type { SiteScan } from "./scanner/types";
+import type { EgressInfo, SiteScan } from "./scanner/types";
 import type { Auth } from "./scanner/cloud/auth";
 import { cancelCheck, cloudMode, homePass, hubDeps, loadCheck, recheckScan, scannerList, startCheck, startScans } from "./scanner/cloud/hub";
 import { cancelRun, resumeRun } from "./scanner/cloud/dispatcher";
@@ -393,8 +393,15 @@ app.post("/api/scanners/:id/:action(approve|disable)", async (req, res) => {
 
 app.get("/api/egress", async (req, res) => {
   if (cloudMode()) return res.status(404).json({ error: "Each scanner checks its own location; see the Scans page." });
+  // The geolocation services rate limit, so the dashboard asks them again only when this
+  // machine's public IP changes (a VPN switch), after SETTINGS.egressReuseMinutes, or on Refresh.
   const fresh = req.query.refresh === "1";
-  if (!fresh && egressCache && Date.now() - egressCache.at < 60_000) return res.json(egressCache.body);
+  if (!fresh && egressCache) {
+    const age = Date.now() - egressCache.at;
+    if (age < 15_000) return res.json(egressCache.body);
+    const cached = (egressCache.body as any).egress as EgressInfo;
+    if (cached.echoIp && age < SETTINGS.egressReuseMinutes * 60_000 && (await publicIp()) === cached.echoIp) return res.json(egressCache.body);
+  }
   const e = await checkEgress();
   const passes = PASSES.map((p) => ({ passId: p.id, ...verifyEgress(e, jurisdiction(p.jurisdiction)) }));
   const body = { egress: e, passes, matchedPassId: passes.find((p) => p.ok)?.passId ?? null, skipped: SETTINGS.skipEgressCheck };

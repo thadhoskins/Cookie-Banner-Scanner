@@ -107,6 +107,7 @@ async function main() {
     case "egress": {
       const { checkEgress, verifyEgress } = await import("./scanner/egress");
       const e = await checkEgress();
+      console.log(`public IP  ${e.echoIp ?? e.ip ?? "unknown"}`);
       for (const s of e.sources) console.log(`${s.name.padEnd(10)} ${s.ok ? `${s.country}${s.region ? "-" + s.region : ""}` : `error: ${s.error ?? "no country"}`}`);
       const passes = opt("pass") ? [passDef(opt("pass")!)] : PASSES;
       for (const p of passes) {

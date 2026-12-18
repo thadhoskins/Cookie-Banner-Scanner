@@ -16,6 +16,7 @@ process.env.OT_CDN_HOSTS = "cdn.cookielaw.test";
 process.env.OT_GEO_HOSTS = "geolocation.onetrust.test";
 process.env.TRACKER_HOSTS_EXTRA = "tracker.test/fbq.js=Test Ads:marketing,tracker.test=Test Analytics:analytics,ads.test=Test Ads:marketing";
 process.env.EGRESS_SERVICES = `onetrust=http://127.0.0.1:${fx.port}/egress/otgeo,ipinfo=http://127.0.0.1:${fx.port}/egress/ipinfo`;
+process.env.IP_ECHO_URL = ""; // offline: no public IP echo in tests
 process.env.SETTLE_MS = "1000";
 process.env.MAX_PAGES = "3";
 process.env.DARK_PATTERN_CHECKS = "false";
