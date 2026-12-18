@@ -8,7 +8,8 @@ dashboard, with an issue view that shows problems shared by many sites.
 
 This is the **M0 local trial**. It runs on your own machine, stores everything as JSON
 under `data/` (git-ignored), and has no sign-in. The design is in
-[`docs/DESIGN.md`](docs/DESIGN.md).
+[`docs/DESIGN.md`](docs/DESIGN.md); the next phase (AWS, with scanners in several
+regions) is planned in [`docs/SCANNERS.md`](docs/SCANNERS.md).
 
 ## What it does for each site
 

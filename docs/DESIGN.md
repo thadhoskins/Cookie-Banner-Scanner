@@ -1,10 +1,10 @@
-# Cookie Compliance Monitor — Design (Draft v0.16)
+# Cookie Compliance Monitor — Design (Draft v0.17)
 
 Status: **Draft for review.** Open questions are collected in §12; items marked
 **[ASSUMPTION]** are defaults I picked so the design could move forward and
 should be confirmed or overridden.
 
-**Decisions so far (v0.16):**
+**Decisions so far (v0.17):**
 
 **Phase 1** is the first release. Everything later is **Phase 2+** (§10).
 
@@ -23,6 +23,7 @@ should be confirmed or overridden.
 | Pages | **Short crawl** per site, staying **inside the target domain** (§5.1a). The sites themselves span many domains. |
 | Geo | **Both methods.** Real regional servers are the main method, since the OneTrust location override only helps the 10% of sites on OneTrust (§5.2). |
 | AI | **Gemini is removed.** A model assists where it helps, but results must be **repeatable and consistent**, so model outputs are stored once and reused, never regenerated per scan (§6.6). |
+| Distributed scanners | **One hub, many scanners** (v0.17). The hub (dashboard, API, data) runs in us-east-1 with a US East scanner beside it; more scanners run in the EU (eu-central-1) and California (us-west-1). The hub sends each scan, with its exact sites, to the scanners; scanners keep no site list or state, store evidence in the hub's S3 and report back over SQS. Protocol and plan: [`SCANNERS.md`](SCANNERS.md). |
 | Model usage | **Batch everything** (v0.16). No model call is made while a scan runs or while someone waits. Requests are queued, deduplicated across sites, packed several items to a request, and sent as batch jobs at the end of a sweep, at about half the price, with prompt caching on top (§6.6a). |
 | Model vendor | ⚠ **UNRESOLVED (Q1).** No vendor is chosen. Every model feature is built behind a provider interface and **off by default**, and the tool must be fully usable without it (§6.6). |
 | Site access | **Allowlisting is possible for some sites but unlikely for most.** The scanner loads sites the way a normal browser does. **No proxies for now:** a site that can't be scanned is flagged to admins as `SCAN_BLOCKED` (§5.5). |
@@ -94,10 +95,15 @@ list, parts of the UI styling) can be kept.
 clusters or databases to run. Every part either scales to zero or is
 billed per request.
 
+> **v0.17:** the hub is in **us-east-1**, with a third scanner there for the US
+> baseline. How the hub and scanners talk (job and report messages, queues,
+> retries, cancel, versions, security) is in [`SCANNERS.md`](SCANNERS.md), which
+> supersedes §3.4 below and "How a probe works" in §3b where they differ.
+
 ```
                       Trimble users (TID / Okta, OIDC + PKCE)
                                      │
- ┌───────────────────────── Hub region (one) ───────────────────────────────┐
+ ┌───────────────────────── Hub region (us-east-1) ─────────────────────────┐
  │                                                                          │
  │  CloudFront ──▶ S3 (React SPA)                                           │
  │      │ /api/*                                                            │
@@ -194,6 +200,11 @@ is the fallback (no VPC needed for Lambdas). It costs more when in use and
 takes about 15 seconds to resume after a pause.
 
 ### 3.4 Flow of one sweep
+
+*Superseded in detail by [`SCANNERS.md`](SCANNERS.md) §3 (v0.17): ingest is driven by the
+scanner's `job.result` report on the hub's `scan-reports` queue rather than by the S3 event,
+jobs carry the site's settings so scanners read nothing else, and ad hoc scans use a
+separate priority queue.*
 
 1. The scheduler (or "Scan now" in the dashboard) calls the **dispatcher**.
    It reads the due sites and writes one job per site × jurisdiction to that
@@ -391,7 +402,7 @@ running as **Fargate Spot tasks** (§3.2).
   └──────────────────────────────┘  results  └─────────────────────────────┘
 ```
 
-**How a probe works**
+**How a probe works** (the full protocol is in [`SCANNERS.md`](SCANNERS.md))
 
 1. The dispatcher puts one job per *site × jurisdiction* on that jurisdiction's
    queue in the probe's region (e.g. `scan-jobs-eu` in `eu-central-1`).
@@ -416,6 +427,7 @@ jurisdiction names a *probe location* and the location the egress check expects:
 | EU | AWS `eu-central-1` (Frankfurt) | DE (any EU/EEA country passes) | Matches the M0 VPN exit. Other EU regions: Ireland, Paris, Stockholm, Milan, Spain |
 | US-CA | AWS `us-west-1` (N. California) | US-CA | State-level geolocation of AWS IPs **must be verified** (step 1 below) |
 | US-TX (reference) | No AWS region in Texas. Options: an in-state egress proxy, a Dallas/Houston Local Zone (EC2 only, so not serverless), or **the OneTrust override from a US region** (recommended while Texas is unscored) | US (country only) when using the override | Results are labelled `override`, so it is clear they are not real Texas egress |
+| US baseline (v0.17) | AWS `us-east-1` (N. Virginia), beside the hub | US, not California | A real US visitor outside California; replaces the laptop's Texas pass in the cloud |
 | Future: UK, Switzerland, Canada/Quebec, Brazil, … | `eu-west-2`, `eu-central-2`, `ca-central-1`, `sa-east-1`, … | per jurisdiction | Adding one = a jurisdiction entry + a probe stack in that region |
 
 **Why real regional egress and not just the override.** The OneTrust override
@@ -1439,6 +1451,13 @@ filters, sorts and returns one page, so the browser never loads a whole list. A 
 3 scans or checks in a row is tagged **offline** (dead sites are offline too); Sites and Site list
 hide offline sites by default.
 
+Added in v0.17: the **next phase**, AWS with distributed scanners, is planned in
+[`SCANNERS.md`](SCANNERS.md). The hub (us-east-1) owns the site list and all state and sends
+every scan, whether a sweep, new sites, a subset or one site, as one SQS job per site and
+location to the scanner in that location's region. Scanners are stateless Fargate Spot tasks
+with no inbound access; they write the scan JSON and screenshots to the hub bucket and report
+progress and results on the hub's `scan-reports` queue. The phase runs as steps C0–C5 inside M4.
+
 Built in milestones:
 
 | Milestone | Scope | Exit criteria |
@@ -1447,7 +1466,7 @@ Built in milestones:
 | **M1 Engine + storage (local)** | Local stack (§3a), storage interface (local JSON now; DynamoDB + S3 in the cloud, §3.3), import from XLSX and CSV with dedup (path-scoped sites, `www` pairs, environment and ownership flags), jurisdiction config, short crawl, scenario runner, block detection, CMP detection with known-CMP click paths, first ~10 checks, evidence storage, CLI to scan a site. **Remove Gemini, the simulated scoring, and the AI Studio scaffolding** (`@google/genai`, `metadata.json`, the AI Studio entries in `.env.example`, the AI Studio comments in `vite.config.ts`). | Scanning a site produces deterministic findings stored in the DB, and all live `trimble.com` hosts scan unattended in both sweeps. |
 | **M2 Batch + issues + model assist** | Queue, regional workers, per-origin politeness, tiered scheduling, issue dedup/lifecycle, portfolio grouping. Cookie KB seeded from OCD, with the human review queue. *If a vendor is approved:* model-assisted cookie classification and banner-control discovery, sent only as batches (§6.6a), with caching and a labeled test set. | A full 500+ site sweep completes unattended in a set time; rescanning unchanged sites gives identical results; issues open and close across runs. |
 | **M3 Dashboard** | Portfolio, Sites, Site detail, Issues, Cookies, Runs, Needs attention. **Exports: site report (PDF/CSV), issue report, table CSV, stable links.** Privacy-only removal. | The privacy team can answer "which sites need help" and "which issues span sites" without help, and can send a site owner a report they understand. |
-| **M4 Hardening + AWS** | Serverless AWS deployment (§3) with CDK: hub stack, scan-region stacks (EU, US-CA), Fargate Spot workers, DynamoDB/S3 store, dispatcher and ingest. TID/Okta sign-in and roles (Viewer, Privacy, Admin), rule-set versioning UI, extra jurisdictions as the Privacy team defines them. | Production on AWS, with CloudWatch alarms (egress mismatch, dead-letter queue, failure and blocked rates) and an AWS Budgets alert. |
+| **M4 Hardening + AWS** | Serverless AWS deployment (§3) with CDK, in the steps C0–C5 of [`SCANNERS.md`](SCANNERS.md) §8: hub stack in us-east-1, scanner stacks (EU, US-CA, US East), Fargate Spot workers, DynamoDB/S3 store, dispatcher and ingest. TID/Okta sign-in and roles (Viewer, Privacy, Admin), rule-set versioning UI, extra jurisdictions as the Privacy team defines them. | Production on AWS, with CloudWatch alarms (egress mismatch, dead-letter queue, failure and blocked rates) and an AWS Budgets alert. |
 
 **Not in Phase 1:** owner routing, accept-risk/exceptions, disputes,
 notifications (email/Teams/Slack), ticketing integration, proxies, and model
@@ -1545,6 +1564,7 @@ features (until a vendor is approved).
 | Crawl size | Configurable; 10 pages to start |
 | Scan frequency | Based on per-site cost (§5.7) |
 | Hosting | AWS |
+| Hub and scanners | Hub (dashboard, API) in US East with a scanner there; scanners in the EU and California. The hub sends each scan with its site list; scanners store nothing and report back |
 | Retention | Indefinite |
 
 **Still open**, grouped by when the answer is needed:
@@ -1574,9 +1594,9 @@ features (until a vendor is approved).
 
 *Before AWS / hardening (later)*
 
-6. **AWS account and hub region:** unsure; needed before the AWS move. The
-    design assumes a cheaper US region for the hub (e.g. `us-west-2` or
-    `us-east-1`), since only scanners need to be in-jurisdiction. Does
+6. **AWS account:** unsure; needed before the AWS move. The hub region is
+    now **us-east-1** (v0.17), with scanners in eu-central-1 and us-west-1;
+    the scanner decisions are listed in [`SCANNERS.md`](SCANNERS.md) §10. Does
     Trimble mandate CDK or Terraform? (The design assumes CDK, in TypeScript.)
     Must EU evidence stay in the EU (§3.5)?
 7. **TID or Okta?** And can the IdP send group claims for roles?
