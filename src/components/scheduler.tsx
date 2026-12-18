@@ -83,8 +83,8 @@ export function Scheduler() {
   const reviewMatchesSelection = useMemo(() => {
     if (review == null || review.length === 0) return false;
     if (review.length !== selectedSites.length) return false;
-    const ids = new Set(selectedSites.map((site) => site.domainId));
-    return review.every((item) => ids.has(item.domainId));
+    const ids = new Set(selectedSites.map((site) => site.domainId.toLowerCase()));
+    return review.every((item) => ids.has(item.domainId.toLowerCase()));
   }, [review, selectedSites]);
 
   async function loadWebsites() {
