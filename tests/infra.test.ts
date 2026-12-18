@@ -73,7 +73,7 @@ test("hub stack", () => {
   t.hasResourceProperties("AWS::Lambda::EventSourceMapping", { ScalingConfig: { MaximumConcurrency: 2 }, FunctionResponseTypes: ["ReportBatchItemFailures"] });
   t.hasResourceProperties("AWS::Lambda::Function", {
     Handler: "api.handler", Timeout: 29, Architectures: ["arm64"],
-    Environment: { Variables: Match.objectLike({ SCANNER_MODE: "cloud", DATA_DIR: "/mnt/data", HOME_PASS: "us", RESOURCE_PREFIX: "ccm-dev", ACCOUNT_ID: "123456789012",
+    Environment: { Variables: Match.objectLike({ SCANNER_MODE: "cloud", DATA_DIR: "/mnt/data", HOME_PASS: "us", RESOURCE_PREFIX: "ccm-dev", APP_BUILD: Match.anyValue(), ACCOUNT_ID: "123456789012",
       PREAPPROVED_SCANNERS: JSON.stringify([{ id: "us", passId: "us", region: "us-east-1" }, { id: "ca", passId: "california", region: "us-west-1" }, { id: "eu", passId: "eu", region: "eu-central-1" }]) }) },
     FileSystemConfigs: Match.anyValue(),
   });

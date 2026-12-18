@@ -74,7 +74,7 @@ export function buildJob(deps: HubDeps, run: RunInfo, scanner: ScannerConfig, si
     issuedAt: now.toISOString(), expiresAt: new Date(now.getTime() + (deps.jobTtlHours ?? 72) * 3_600_000).toISOString(),
     ruleSetVersion: RULE_SET_VERSION, site: jobSite(site),
     crawl: crawl ? { createdAt: crawl.createdAt, maxPages: crawl.maxPages, pages: crawl.pages } : undefined,
-    options: { quickCheck: opts.quickCheck ?? SETTINGS.quickCheck, freshCrawl: !!opts.freshCrawl, maxPages: opts.maxPages, darkPatterns: SETTINGS.darkPatterns, linkChecks: SETTINGS.linkChecks },
+    options: { quickCheck: opts.quickCheck ?? SETTINGS.reachabilityCheck, freshCrawl: !!opts.freshCrawl, maxPages: opts.maxPages, darkPatterns: SETTINGS.darkPatterns, linkChecks: SETTINGS.linkChecks },
     output: { bucket: deps.bucket, resultsPrefix: "results/", evidencePrefix: "evidence/" },
   };
 }
@@ -101,7 +101,7 @@ export async function startCloudRuns(deps: HubDeps, req: CloudRunRequest): Promi
       id: newRunId(p.id), passId: p.id, jurisdiction: p.jurisdiction, startedAt: new Date().toISOString(), state: "running",
       siteIds: owned.map((s) => s.id), completed: [], failed: [], skipped: [], progress: [], log: [],
       cloud: { scannerId: scanner.id, batchId, origin: req.origin, adhoc: !!req.adhoc, jobs: owned.length, tasksStarted: 0,
-        options: { maxPages: req.maxPages, freshCrawl: !!req.freshCrawl, quickCheck: req.quickCheck ?? SETTINGS.quickCheck } },
+        options: { maxPages: req.maxPages, freshCrawl: !!req.freshCrawl, quickCheck: req.quickCheck ?? SETTINGS.reachabilityCheck } },
     };
     // Run ids must be unique per location even when two batches start in the same second.
     while (loadRun(run.id)) run.id = `${run.id.replace(/-[^-]+$/, "")}x-${p.id}`;

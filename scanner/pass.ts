@@ -1,11 +1,13 @@
 import { closeBrowser } from "./browser";
 import { SETTINGS, jurisdiction, pass as passDef } from "./config";
-import { checkEgress, verifyEgress } from "./egress";
+import { locationCheck } from "./egress";
+import { environmentSnapshot, FailureTally, locationFields, logSiteFailure, scanFields, stepTracker } from "./diagnostics";
+import { errorInfo, logger, textSink } from "./log";
 import { deadSiteIds, recordScan, transition } from "./health";
-import { quickCheck, quickCheckScan } from "./quickcheck";
+import { checkReachability, unreachableScan, VERDICTS } from "./reachcheck";
 import { scanSite } from "./scan";
 import { loadRun, newRunId, saveRun, saveScan } from "./store";
-import type { RunInfo, Site, SiteScan } from "./types";
+import type { EgressInfo, RunInfo, Site, SiteScan } from "./types";
 
 export interface PassOptions {
   passId: string;
@@ -14,8 +16,8 @@ export interface PassOptions {
   resumeRunId?: string;
   freshCrawl?: boolean;
   concurrency?: number;
-  /** Plain HTTP check first; skip sites with no DNS or that refuse connections. Default SETTINGS.quickCheck. */
-  quickCheck?: boolean;
+  /** Run the reachability check first and skip the sites it finds down (reachcheck.ts). Default SETTINGS.reachabilityCheck. */
+  reachabilityCheck?: boolean;
   /** Scan sites marked dead too (normally skipped). */
   includeDead?: boolean;
   onLog?: (line: string) => void;
@@ -46,30 +48,38 @@ export function startPass(opts: PassOptions): PassHandle {
   run.finishedAt = undefined;
   let cancelled = false;
 
-  const log = (line: string) => {
-    const l = `${new Date().toISOString().slice(11, 19)} ${line}`;
+  // Structured events go to the log files (log.ts); the readable line also goes to the run's own log.
+  const L = logger.child({ runId: run.id, passId: p.id }, [textSink((l) => {
     run.log.push(l);
     if (run.log.length > 2000) run.log.splice(0, run.log.length - 2000);
     opts.onLog?.(l);
-  };
+  }, { stamp: true })]);
+  const log = (line: string, event = "run.note") => L.info(event, line);
   const save = () => saveRun(run);
+  const failures = new FailureTally();
+  const t0 = Date.now();
 
   const done = (async (): Promise<RunInfo> => {
-    for (const s of opts.sites.filter((x) => !x.trimbleOwned)) log(`Skipped ${s.url}: not marked Trimble-owned`);
+    L.info(prior ? "run.resume" : "run.start", `${prior ? "Resuming" : "Starting"} ${p.label} → ${j.name}. Network expected: ${p.network}.`, {
+      data: { sites: run.siteIds.length, alreadyDone: run.completed.length, maxPages: opts.maxPages ?? SETTINGS.maxPages, freshCrawl: !!opts.freshCrawl, concurrency: opts.concurrency ?? SETTINGS.concurrency, environment: environmentSnapshot() },
+    });
+    for (const s of opts.sites.filter((x) => !x.trimbleOwned)) L.info("site.skipped", `Skipped ${s.url}: not marked Trimble-owned`, { siteId: s.id, host: s.host, data: { why: "not-owned" } });
     const deadSkipped = opts.sites.filter((x) => x.trimbleOwned && dead.has(x.id));
-    if (deadSkipped.length) log(`Skipped ${deadSkipped.length} site(s) marked dead (recheck them on the Unreachable tab): ${deadSkipped.map((s) => s.host).join(", ")}`);
-    log(`${p.label} → ${j.name}. Network expected: ${p.network}.`);
+    if (deadSkipped.length) L.info("site.skipped", `Skipped ${deadSkipped.length} site(s) marked dead (recheck them on the Unreachable tab): ${deadSkipped.map((s) => s.host).join(", ")}`, { data: { why: "dead", sites: deadSkipped.map((s) => s.id) } });
 
+    let verified: EgressInfo | undefined; // the last location check that passed, reused while the IP is unchanged
     const egressOk = async (): Promise<boolean> => {
-      if (SETTINGS.skipEgressCheck) { log("Location check skipped (SKIP_EGRESS_CHECK)"); return true; }
-      const e = await checkEgress();
+      if (SETTINGS.skipEgressCheck) { L.warn("location.check", "Location check skipped (SKIP_EGRESS_CHECK)", { data: { skipped: true } }); return true; }
+      const started = Date.now();
+      const r = await locationCheck(j, verified);
+      const { egress: e, verdict: v } = r;
+      (v.ok ? L.info : L.warn)("location.check", `Location check: ${v.reason}`, { ms: Date.now() - started, data: { ...locationFields(r, verified), afterSites: run.completed.length } });
       run.egress = e;
-      const v = verifyEgress(e, j);
-      log(`Location check: ${v.reason}`);
+      if (v.ok) verified = e;
       if (!v.ok) {
         run.state = "paused";
         run.pauseReason = `Location check failed: ${v.reason}. Connect to: ${p.network}, then resume.`;
-        log(run.pauseReason);
+        L.warn("run.pause", run.pauseReason, { data: { why: "location", completed: run.completed.length, remaining: run.siteIds.length - run.completed.length } });
       }
       save();
       return v.ok;
@@ -80,7 +90,7 @@ export function startPass(opts: PassOptions): PassHandle {
     const byId = new Map(opts.sites.map((s) => [s.id, s]));
     const queue = run.siteIds.filter((id) => !run.completed.includes(id) && byId.has(id));
     const missing = run.siteIds.filter((id) => !byId.has(id));
-    if (missing.length) log(`Not in the current site list (skipped): ${missing.join(", ")}`);
+    if (missing.length) L.warn("site.skipped", `Not in the current site list (skipped): ${missing.join(", ")}`, { data: { why: "not-in-list", sites: missing } });
     log(`${queue.length} site(s) to scan, ${run.completed.length} already done.`);
     run.failed = run.failed.filter((id) => !queue.includes(id));
     save();
@@ -89,21 +99,25 @@ export function startPass(opts: PassOptions): PassHandle {
       saveScan(scan);
       const { before, after } = recordScan(scan);
       const t = transition(before, after);
-      if (t) log(`${prefix} ${scan.siteUrl}: ${t}`);
+      if (t) L.info("site.health", `${prefix} ${scan.siteUrl}: ${t}`, { siteId: scan.siteId, data: { before: before?.state, after: after?.state } });
       opts.onScan?.(scan);
       run.completed.push(scan.siteId);
     };
 
-    if ((opts.quickCheck ?? SETTINGS.quickCheck) && queue.length) {
-      log(`Quick check: one plain request to each of ${queue.length} site(s)...`);
-      const results = await quickCheck(queue.map((id) => byId.get(id)!), { cancelled: () => cancelled });
-      const skip = results.filter((r) => r.skip);
-      for (const r of skip) {
-        queue.splice(queue.indexOf(r.site.id), 1);
-        store(quickCheckScan(r, p, run.id, run.egress), "[quick check]");
-        log(`[quick check] ${r.site.url} → skipped: ${r.probe.detail}`);
+    if ((opts.reachabilityCheck ?? SETTINGS.reachabilityCheck) && queue.length) {
+      log(`Reachability check of ${queue.length} site(s) before scanning...`, "reach.start");
+      const qs = Date.now();
+      // Not recorded here: each site's stored scan (skipped or full) records its health once.
+      const results = await checkReachability(queue.map((id) => byId.get(id)!), { jurisdiction: j.id, record: false, cancelled: () => cancelled, logger: L.child({}, []) });
+      const down = results.filter((c) => c.verdict === "down");
+      for (const c of down) {
+        const s = byId.get(c.siteId)!;
+        queue.splice(queue.indexOf(c.siteId), 1);
+        store(unreachableScan(c, s, p, run.id, run.egress), "[reachability]");
+        L.info("site.skipped", `[reachability] ${s.url} → skipped, down: ${c.detail}`, { siteId: s.id, host: s.host, data: { why: "unreachable", tags: c.tags } });
       }
-      log(`Quick check: ${results.length - skip.length} answered or need the browser to tell, ${skip.length} skipped (no DNS or connection refused).`);
+      const by = (v: string) => results.filter((c) => c.verdict === v).length;
+      L.info("reach.done", `Reachability check: ${by("live")} live, ${by("redirected")} redirected, ${by("blocked")} blocked (scanned anyway), ${down.length} down (skipped)${by("error") ? `, ${by("error")} checker error(s) (scanned anyway)` : ""}.`, { ms: Date.now() - qs, data: { checked: results.length, byVerdict: Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, by(v)])) } });
       save();
     }
 
@@ -129,18 +143,21 @@ export function startPass(opts: PassOptions): PassHandle {
           continue;
         }
         inFlightHosts.add(site.host);
-        const step = (s: string) => {
+        const SL = L.child({ siteId: site.id, host: site.host, worker: n });
+        const t = stepTracker(SL, (s: string) => {
           const ix = run.progress.findIndex((x) => x.siteId === site.id);
           if (ix >= 0) run.progress[ix].step = s; else run.progress.push({ siteId: site.id, step: s });
-        };
-        log(`[w${n}] ${site.url}`);
+        });
+        SL.info("site.start", `[w${n}] ${site.url}`);
         try {
-          const scan = await scanSite(site, p, { runId: run.id, egress: run.egress, maxPages: opts.maxPages, freshCrawl: opts.freshCrawl, onStep: step });
+          const scan = await scanSite(site, p, { runId: run.id, egress: run.egress, maxPages: opts.maxPages, freshCrawl: opts.freshCrawl, onStep: t.step });
           store(scan, `[w${n}]`);
-          log(`[w${n}] ${site.url} → ${scan.status} (${scan.findings.filter((f) => f.severity !== "info").length} finding(s), CMP ${scan.cmpVendor})`);
+          const f = scanFields(scan);
+          SL.info("site.done", `[w${n}] ${site.url} → ${scan.status} (${f.findings} finding(s), CMP ${scan.cmpVendor}${f.pageErrorCount ? `, ${f.pageErrorCount} page error(s)` : ""})`, { ms: t.elapsed(), data: { ...f, slowestSteps: t.slowest() } });
+          for (const pe of f.pageErrors.slice(0, 3)) SL.warn("page.error", `[w${n}] ${site.host} ${pe.scenario}: ${pe.url} → ${pe.error}`, { data: pe });
         } catch (e: any) {
           run.failed.push(site.id);
-          log(`[w${n}] ${site.url} failed: ${String(e?.message || e).split("\n")[0]}`);
+          failures.add(logSiteFailure(SL, site, e, t, { worker: n }), site.id);
         } finally {
           inFlightHosts.delete(site.host);
           run.progress = run.progress.filter((x) => x.siteId !== site.id);
@@ -156,18 +173,19 @@ export function startPass(opts: PassOptions): PassHandle {
 
     await Promise.all(Array.from({ length: workers }, (_, i) => worker(i + 1)));
     await closeBrowser();
-    if (cancelled) { run.state = "cancelled"; log("Cancelled."); }
-    else if (stopReason === "paused" || run.state === "paused") { run.state = "paused"; }
+    const summary = { completed: run.completed.length, failed: run.failed.length, remaining: run.siteIds.length - run.completed.length - run.failed.length, failuresByCause: failures.summary() };
+    if (cancelled) { run.state = "cancelled"; L.info("run.cancel", "Cancelled.", { ms: Date.now() - t0, data: summary }); }
+    else if (stopReason === "paused" || run.state === "paused") { run.state = "paused"; L.info("run.stop", `Stopped while paused: ${summary.completed} done, ${summary.remaining} left.`, { ms: Date.now() - t0, data: summary }); }
     else {
       run.state = "done";
       run.finishedAt = new Date().toISOString();
-      log(`Done: ${run.completed.length} scanned, ${run.failed.length} failed.`);
+      L.info("run.done", `Done: ${run.completed.length} scanned, ${run.failed.length} failed.${failures.size ? ` Failures by cause: ${failures.text()}.` : ""}`, { ms: Date.now() - t0, data: summary });
     }
     save();
     return run;
   })().catch((e) => {
     run.state = "failed";
-    log(`Run failed: ${String(e?.message || e)}`);
+    L.error("run.failed", `Run failed: ${String(e?.message || e)}`, { ms: Date.now() - t0, err: errorInfo(e) });
     save();
     return run;
   });

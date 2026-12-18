@@ -4,9 +4,12 @@
 //   npm run egress -- [--pass california]
 //   npm run scan -- --pass us [--sites data/sites/trial.csv] [--only id1,id2] [--new] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
 //                  (--new: only sites with no scan in that pass's location yet)
-//   npm run check [-- --dead] [--site <id|host>] [--mark-dead <id|host> [--note "..."]] [--restore <id|host>] [--list]
+//   npm run check [-- --site <id|host|url>[,...]] [--sites file] [--offline|--dead|--online|--all] [--no-browser] [--no-record]
+//                 [--mark-dead <id|host> [--note "..."]] [--restore <id|host>] [--list]
 //   npx tsx cli.ts report [--jurisdiction EU]
 //   npm run rescore            (re-apply the current rules to stored scans; no rescanning)
+//   npm run logs -- [--run ID] [--site <id|host>] [--pass eu] [--level warn] [--event location] [--q text] [--hours 24] [--limit 200] [--json]
+//   npm run diagnostics -- [--run ID] [--out file.json]   (the latest run if no --run)
 import fs from "node:fs";
 import path from "node:path";
 
@@ -14,7 +17,7 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flag = (name: string) => argv.includes(`--${name}`);
 const opt = (name: string) => { const i = argv.indexOf(`--${name}`); return i >= 0 ? argv[i + 1] : undefined; };
-const VALUE_FLAGS = ["--not-owned", "--out", "--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction", "--site", "--mark-dead", "--restore", "--note"];
+const VALUE_FLAGS = ["--run", "--level", "--event", "--q", "--hours", "--limit", "--not-owned", "--out", "--pass", "--sites", "--only", "--max-pages", "--resume", "--jurisdiction", "--site", "--mark-dead", "--restore", "--note"];
 const positional = argv.slice(1).filter((a, i, arr) => !a.startsWith("--") && !VALUE_FLAGS.includes(arr[i - 1]));
 
 if (flag("headful")) process.env.HEADFUL = "true";
@@ -104,9 +107,38 @@ async function main() {
       for (const c of differ) console.log(`  ${c.jurisdiction.padEnd(6)} ${c.siteUrl}  ${c.to} → ${c.toConfirmed}`);
       return;
     }
+    case "logs": {
+      const { readLogs, formatEvent } = await import("./scanner/log");
+      const site = opt("site");
+      const found = site ? sitesMod.loadSites().find((x) => x.id === site || x.host === site) : undefined;
+      const level = opt("level") as any;
+      const events = readLogs({
+        runId: opt("run"), siteId: found?.id ?? site, passId: opt("pass"), level, event: opt("event"), text: opt("q"),
+        since: new Date(Date.now() - Number(opt("hours") || 24) * 3600_000), limit: Number(opt("limit") || 200),
+      });
+      if (!events.length) console.log(`No log events match (logs are in ${path.join(SETTINGS.dataDir, "logs")}). Try --hours 168, or a lower --level.`);
+      for (const e of events) console.log(flag("json") ? JSON.stringify(e) : formatEvent(e));
+      return;
+    }
+    case "diagnostics": {
+      const { listRuns, loadRun } = await import("./scanner/store");
+      const { buildDiagnostics } = await import("./scanner/diagnostics");
+      const id = opt("run");
+      const run = id ? loadRun(id) : listRuns()[0];
+      if (!run) { console.error(id ? `Run ${id} not found` : "No runs yet"); process.exit(1); }
+      const out = opt("out") ?? path.join(SETTINGS.dataDir, `diagnostics-${run.id}.json`);
+      const d = buildDiagnostics(run);
+      fs.writeFileSync(out, JSON.stringify(d, null, 2));
+      console.log(`Run ${run.id} (${run.passId}, ${run.state}): ${d.summary.completed} done, ${d.summary.failed} failed, ${d.summary.warnings} warning(s), ${d.summary.errors} error(s).`);
+      for (const f of d.summary.failuresByCause) console.log(`  ${String(f.count).padStart(4)} × ${f.cause}`);
+      for (const c of d.locationChecks.filter((x: any) => !x.ok) as any[]) console.log(`  location check failed at ${c.t}: ${c.reason}`);
+      console.log(`Wrote ${out}. It has no secrets and masks IP addresses, so it can be shared for troubleshooting.`);
+      return;
+    }
     case "egress": {
       const { checkEgress, verifyEgress } = await import("./scanner/egress");
       const e = await checkEgress();
+      console.log(`public IP  ${e.echoIp ?? e.ip ?? "unknown"}`);
       for (const s of e.sources) console.log(`${s.name.padEnd(10)} ${s.ok ? `${s.country}${s.region ? "-" + s.region : ""}` : `error: ${s.error ?? "no country"}`}`);
       const passes = opt("pass") ? [passDef(opt("pass")!)] : PASSES;
       for (const p of passes) {
@@ -152,7 +184,6 @@ async function main() {
     }
     case "check": {
       const health = await import("./scanner/health");
-      const { checkSites } = await import("./scanner/quickcheck");
       const { closeBrowser } = await import("./scanner/browser");
       const all = sitesMod.loadSites();
       const find = (k: string) => {
@@ -174,22 +205,37 @@ async function main() {
         for (const { s, h } of rows) console.log(`${h!.state.padEnd(8)} ${String(h!.failures).padStart(2)}/${rules.failures}  ${s.url}${h!.deadReason ? `  ${h!.deadReason}` : ""}`);
         return;
       }
-      const dead = health.deadSiteIds(map);
-      const one = opt("site");
-      const scope = flag("dead") || (one && dead.has(find(one).id)) ? "dead" : "active";
-      const sites = one ? [find(one)] : all.filter((s) => s.trimbleOwned && (scope === "dead" ? dead.has(s.id) : !dead.has(s.id)));
-      if (!sites.length) { console.log(scope === "dead" ? "No sites are marked dead." : "No sites to check."); return; }
-      console.log(scope === "dead"
-        ? `Rechecking ${sites.length} dead site(s): a plain request, then a browser load if it answers...`
-        : `Quick check of ${sites.length} site(s): one plain request each (dead after ${rules.failures} failures in a row${rules.days ? ` over ${rules.days}+ days` : ""})...`);
-      const rows = await checkSites(sites, scope, {
-        onRow: (r, d, t) => console.log(`${String(d).padStart(4)}/${t} ${r.result.padEnd(14)} ${r.url}  ${r.detail}${r.change ? `  → ${r.change}` : ""}`),
+      // Which sites: --site a,b (ids, hosts or addresses), --sites file (one per line, or a CSV), more as
+      // arguments, and/or a preset: --offline, --dead, --online, --all. Nothing named: --all.
+      const rc = await import("./scanner/reachcheck");
+      const fsMod = await import("node:fs");
+      const list = [...(opt("site")?.split(",") ?? []), ...positional.slice(1)];
+      const file = opt("sites");
+      if (file) {
+        const text = fsMod.readFileSync(file, "utf8");
+        for (const line of text.split(/\r?\n/)) {
+          const cell = line.split(/[,;\t]/).map((c) => c.trim().replace(/^"|"$/g, "")).find((c) => /^(https?:\/\/)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/|$)/i.test(c));
+          if (cell) list.push(cell);
+        }
+      }
+      const filter = (["offline", "dead", "online", "all"] as const).find((f) => flag(f));
+      const sel = { list: list.length ? list : undefined, filter: filter ?? (list.length ? undefined : "all" as const) };
+      const { sites, label, unknown } = rc.selectSites(sel, all, map);
+      for (const u of unknown) console.error(`Not in the site list and not an address: ${u}`);
+      if (!sites.length) { console.log("No sites to check."); return; }
+      const record = !flag("no-record");
+      const browser = !flag("no-browser");
+      console.log(`Reachability check of ${label}: ${sites.length} site(s)${browser ? "" : ", plain requests only"}${record ? "" : ", not recorded"}` +
+        ` (offline after ${rules.offline} failures in a row, dead after ${rules.failures}${rules.days ? ` over ${rules.days}+ days` : ""})...`);
+      const rows = await rc.checkReachability(sites, {
+        record, browser, jurisdiction: opt("jurisdiction"),
+        onResult: (c, d, t) => console.log(`${String(d).padStart(4)}/${t} ${rc.VERDICTS[c.verdict].label.padEnd(13)} ${c.url}  ${c.detail}${c.inList ? "" : "  (not in the list)"}${c.change ? `  → ${c.change}` : ""}`),
       });
       await closeBrowser();
-      const count = (k: string) => rows.filter((r) => r.result === k).length;
-      console.log(scope === "dead"
-        ? `\nBack and restored: ${count("back")} · answers but marked dead by hand: ${count("answers-manual")} · still dead: ${count("still-dead")}`
-        : `\nAnswered: ${count("answers")} · no answer (the browser scan will still try): ${count("no-answer")} · down (no DNS or refused; passes skip these): ${count("down")}`);
+      const by = (v: string) => rows.filter((r) => r.verdict === v).length;
+      console.log(`\n${(Object.keys(rc.VERDICTS) as (keyof typeof rc.VERDICTS)[]).map((v) => `${rc.VERDICTS[v].label}: ${by(v)}`).join(" · ")}`);
+      const back = rows.filter((r) => r.change?.startsWith("back")).length;
+      if (back) console.log(`Back online: ${back}`);
       return;
     }
     case "report": {
@@ -203,7 +249,7 @@ async function main() {
       return;
     }
     default:
-      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--dead] [--site id] [--list] [--mark-dead id] [--restore id] | scan --pass <us|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU]");
+      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--site a,b] [--sites file] [--offline|--dead|--online|--all] [--no-browser] [--no-record] [--list] [--mark-dead id] [--restore id] | scan --pass <us|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU] | logs [--run ID] [--site id] [--level warn] [--event name] [--hours N] | diagnostics [--run ID] [--out file]");
   }
 }
 

@@ -148,9 +148,14 @@ test("an admin starts, watches and cancels cloud scans; rechecks; screenshots li
   assert.equal((await c.json()).state, "cancelled");
   assert.equal(loadRun(body.runs[1].id)!.state, "cancelled");
 
+  // One site's reachability check (the old "recheck" address still works): a hub check of that site.
+  checks = [];
   const rc = await (await call(`/api/sites/${sites[0].id}/recheck`, s, { method: "POST" })).json();
   assert.equal(rc.queued, true);
-  assert.equal(q.us.now.size, 1, "a recheck is a priority scan from the home scanner");
+  assert.deepEqual(rc.job.siteIds, [sites[0].id]);
+  await hub.runCheck(checks[0]);
+  const one = (await (await call("/api/reachability/check", s)).json()).job;
+  assert.deepEqual(one.rows.map((x: any) => [x.siteId, x.verdict]), [[sites[0].id, "down"]]);
 
   const ev = await call("/evidence/r1-us/site/S0-landing.jpg", s);
   assert.equal(ev.status, 302);
@@ -159,20 +164,49 @@ test("an admin starts, watches and cancels cloud scans; rechecks; screenshots li
   assert.equal((await call("/api/egress", s)).status, 404);
 });
 
-test("reachability check runs in the background and records health", async () => {
+test("reachability check runs in the background on a chosen list and records health; offline sites it is not certain about get a confirming scan", async () => {
   const s = await signIn(["privacy-admins"]);
   checks = [];
-  const r = await (await call("/api/reachability/check", s, { method: "POST", body: JSON.stringify({ scope: "active" }) })).json();
+  const health = await import("../scanner/health");
+  const before = health.getHealth(sites[0].id).failures;
+  const r = await (await call("/api/reachability/check", s, { method: "POST", body: JSON.stringify({ filter: "all" }) })).json();
   assert.equal(r.job.state, "running");
-  assert.equal((await call("/api/reachability/check", s, { method: "POST", body: JSON.stringify({ scope: "active" }) })).status, 409);
+  assert.equal(r.job.total, 2);
+  assert.equal((await call("/api/reachability/check", s, { method: "POST", body: JSON.stringify({ filter: "all" }) })).status, 409);
   assert.equal(checks.length, 1);
   await hub.runCheck(checks[0]);
-  const job = (await (await call("/api/reachability/check", s)).json()).job;
-  assert.equal(job.state, "done");
-  assert.deepEqual(job.rows.map((x: any) => x.result), ["down", "down"]);
-  assert.equal(job.rows[0].failures, 1);
+  const got = await (await call("/api/reachability/check", s)).json();
+  assert.equal(got.job.state, "done");
+  assert.deepEqual(got.job.rows.map((x: any) => x.verdict), ["down", "down"]);
+  assert.equal(got.job.rows.find((x: any) => x.siteId === sites[0].id).failures, before + 1);
+  assert.equal(got.counts.all, 2);
   const h = await (await call(`/api/sites/${sites[0].id}/health`, s)).json();
-  assert.equal(h.events.at(-1).source, "quick-check");
+  assert.equal(h.events.at(-1).source, "check");
+
+  // An offline site the plain request can't settle: a scan from the home scanner confirms it.
+  const { parseSitesCsv: parse } = await import("../scanner/sites");
+  const up = parse(["url,business_unit", `${BASE}/,Test`].join("\n")).sites[0];
+  saveSites([...sites, up]);
+  try {
+    for (let i = 0; i < 3; i++) health.recordEvent(up.id, { at: new Date().toISOString(), source: "scan", outcome: "fail", tags: ["timeout"] });
+    checks = [];
+    const nowBefore = q.us.now.size;
+    const pasted = await (await call("/api/reachability/check", s, { method: "POST", body: JSON.stringify({ filter: "offline", list: "https://not-in-the-list.invalid/" }) })).json();
+    assert.equal(pasted.job.total, 2, pasted.error);
+    assert.deepEqual(pasted.job.adhoc, ["https://not-in-the-list.invalid/"]);
+    await hub.runCheck(checks[0]);
+    const job = (await (await call("/api/reachability/check", s)).json()).job;
+    const row = job.rows.find((x: any) => x.siteId === up.id);
+    assert.equal(row.verdict, "down", "the hub serves no page at / here (404)");
+    assert.equal(row.confirmed, false, "a 404 to a plain request is not certain");
+    assert.match(row.change, /confirming with a scan/);
+    assert.equal(job.confirming, 1);
+    assert.equal(q.us.now.size, nowBefore + 1, "the confirming scan is a priority job for the home scanner");
+    assert.equal(health.getHealth(up.id).failures, 3, "the plain answer alone moves nothing");
+    const adhoc = job.rows.find((x: any) => x.inList === false);
+    assert.equal(adhoc.verdict, "down");
+    assert.equal(health.getHealth(adhoc.siteId).events.length, 0, "pasted sites not in the list are not recorded");
+  } finally { saveSites(sites); }
 });
 
 test("a self-registered scanner shows as pending; viewers can't approve it; an admin can", async () => {

@@ -118,7 +118,7 @@ Site owners' names, organization and notes stay in the hub: they don't change ho
 There are three message types on `scan-reports` for scanning, and two for registration (§4.3). Each carries `v` and `scanner`; the scanning ones also carry the ECS task id and a timestamp.
 
 ```ts
-/** Progress, at most once per step (quick check, crawl, S0…S3, upload). */
+/** Progress, at most once per step (reachability check, crawl, S0…S3, upload). */
 interface JobUpdate { v: 1; type: "job.update"; jobId; runId; siteId; attempt: number; step: string }
 
 /** The end of one job, whatever happened. */
@@ -156,7 +156,7 @@ What each outcome means:
 | Outcome | When | What the hub does |
 |---|---|---|
 | `scanned` | The scan ran. The JSON is in S3. | Checks the checksum and reads the JSON. Updates latest results, findings, issues and the cookie index. Records the scan in site health and stores the crawl list. |
-| `skipped` | The quick check found no site (the name doesn't resolve, the connection is refused, …). | Stores the not-live result. Counts a failure in site health: offline after 3, dead per its rule. |
+| `skipped` | The reachability check (`options.quickCheck`) found the site down: no DNS, refused, a 404, parked, a timeout, … | Stores the not-live result. Counts a failure in site health: offline after 3, dead per its rule. |
 | `failed` | A scanner error on the last try, or the job reached the dead-letter queue. | Records the error for that site and location. Health is unchanged, as locally. |
 | `cancelled` | The run was cancelled before the job started. | Counts it as cancelled. |
 | `expired` | The job waited past `expiresAt`. | Counts it as expired; the next sweep includes the site again. |
@@ -184,7 +184,7 @@ sequenceDiagram
   loop Until both queues are empty for 60 s
     S->>Q: ReceiveMessage (now first; 1 message per free browser)
     S->>B: GetObject control/runs/<runId>.json (cached 30 s)
-    S->>R: job.update (quick check, crawl, S0…S3)
+    S->>R: job.update (reachability check, crawl, S0…S3)
     S->>Q: ChangeMessageVisibility every 2 min while scanning
     S->>B: PutObject scan JSON + screenshots
     S->>R: job.result (S3 key, checksum, summary)
@@ -235,7 +235,7 @@ Details that matter:
 | **Scans page: new sites** | Admin | Sites with no result from that location yet |
 | **Site list: Scan the new sites** | Admin, after an import | The same, from every location |
 | **Chosen sites** | Admin; also the API (`POST /api/runs` with `siteIds`) | The listed sites, dead ones included |
-| **Scan this site** / **Recheck dead sites** | Admin | One site or the dead sites, from the home location (`homePass`, default US) |
+| **Scan this site** / confirming a reachability check of offline sites | Admin | One site, or the offline sites the hub's check couldn't settle, from the home location (`homePass`, default US) |
 
 - **A run covers one location.** Runs started together share a `batchId`, and the dashboard groups them. Per-location runs keep each scanner's permissions, progress, pause and failures separate.
 - Ad hoc runs (chosen sites, one site, rechecks) use the `now` queue.

@@ -1,9 +1,10 @@
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle, Ban, CheckCircle2, ChevronDown, ChevronRight, CircleDashed, CornerUpRight, Download, ExternalLink, Eye, Globe, HelpCircle,
   Play, RefreshCw, Square, Upload, WifiOff, XCircle,
 } from "lucide-react";
 import { LocalScanProvider, LocationBadge, RunIndicator, ScanNowButton } from "./LocalScan";
+import { ReachabilityBox } from "./ReachBox";
 import { CloudScanButton, CloudScanForm, UserMenu, type CloudMeta, type UserT } from "./CloudScan";
 
 // ------------------------------------------------------------------ types (mirror scanner/types.ts)
@@ -16,9 +17,9 @@ interface Site { id: string; url: string; host: string; name: string; maxPages?:
 interface Summary { status: Status; statusConfirmed?: Status; counts: Partial<Record<Severity, number>>; countsConfirmed?: Partial<Record<Severity, number>>; runId: string; passId: string; finishedAt: string; cmpVendor: string; pages: number; liveReason?: string; blocked?: string; redirect?: { to: string; host: string; ownStart?: string; sameDomain?: boolean; siteId?: string } }
 interface Jurisdiction { id: string; name: string; regime: string; scenarios: string[] }
 interface Pass { id: string; label: string; network: string; jurisdiction: string }
-interface HealthEvent { at: string; source: "scan" | "quick-check" | "recheck" | "manual"; outcome: "ok" | "fail" | "neutral"; jurisdiction?: string; runId?: string; tags: string[]; detail?: string }
+interface HealthEvent { at: string; source: "scan" | "check" | "quick-check" | "recheck" | "manual"; outcome: "ok" | "fail" | "neutral"; jurisdiction?: string; runId?: string; tags: string[]; detail?: string }
 interface Health { siteId?: string; state: "active" | "failing" | "dead"; failures: number; firstFailureAt?: string; lastFailureAt?: string; lastOkAt?: string; deadSince?: string; deadBy?: "auto" | "manual"; deadReason?: string; restoredAt?: string; events?: HealthEvent[] }
-interface Meta { siteCount?: number; deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; quickCheck?: boolean; dead?: HealthRulesT }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean; cloud?: CloudMeta; user?: UserT }
+interface Meta { version?: { app: string; build: string | null }; siteCount?: number; deadSites?: number; cookieChecks?: string[]; jurisdictions: Jurisdiction[]; passes: Pass[]; checks: Record<string, { title: string; severity: Severity; help: string; kind?: string }>; ruleSetVersion: string; statusMode?: CountMode; settings: { maxPages: number; concurrency: number; reachabilityCheck?: boolean; dead?: HealthRulesT }; activeRun: string | null; kb: Record<string, number>; localMode?: boolean; cloud?: CloudMeta; user?: UserT }
 interface FlatFinding { cookie?: { pattern: string; platform?: string }; siteId: string; siteUrl: string; businessUnit: string; environment: string; jurisdiction: string; regime: string; runId: string; checkId: string; severity: Severity; subject: string; scenario: string; message: string; confidence: Confidence; counted: boolean }
 interface Finding { checkId: string; severity: Severity; subject: string; scenario?: string; message: string; evidence: Record<string, unknown>; source: string; confidence?: Confidence }
 interface Cookie { name: string; domain: string; expiresDays: number | null; party: string; kbCategory: string; kbPlatform?: string; kbMatch?: string; kbHint?: string; otCategory?: string; setAfterAction?: boolean; firstSeenPage: string; valueShape: string }
@@ -377,7 +378,7 @@ export default function App() {
               <>
                 <LocationBadge />
                 <RunIndicator />
-                <ScanNowButton totalSites={meta.data?.siteCount} deadSites={meta.data?.deadSites} defaultQuickCheck={meta.data?.settings.quickCheck ?? true} defaultMaxPages={meta.data!.settings.maxPages} compact />
+                <ScanNowButton totalSites={meta.data?.siteCount} deadSites={meta.data?.deadSites} defaultReachabilityCheck={meta.data?.settings.reachabilityCheck ?? true} defaultMaxPages={meta.data!.settings.maxPages} compact />
               </>
             ) : <>
               {meta.data?.activeRun && <a href="#/runs" className="inline-flex items-center gap-1 text-sky-700"><RefreshCw size={12} className="animate-spin" /> Scan running</a>}
@@ -405,6 +406,11 @@ export default function App() {
           route[0] === "import" ? <ImportView meta={meta.data} /> :
           <Overview meta={meta.data} go={go} />}
       </main>
+      {meta.data?.version && (
+        <footer className="mx-auto max-w-7xl px-6 pb-6 pt-2 text-xs text-zinc-500" data-testid="version">
+          Cookie Compliance Monitor v{meta.data.version.app}{meta.data.version.build ? ` · build ${meta.data.version.build}` : ""} · rules {meta.data.ruleSetVersion}
+        </footer>
+      )}
     </div>
     </LocalScanProvider>
   );
@@ -647,9 +653,9 @@ function SiteHistory({ siteId, runId, pick }: { siteId: string; runId?: string; 
   );
 }
 
-const SOURCE_NAME: Record<HealthEvent["source"], string> = { scan: "Scan", "quick-check": "Quick check", recheck: "Recheck", manual: "By hand" };
+const SOURCE_NAME: Record<HealthEvent["source"], string> = { scan: "Scan", check: "Reachability check", "quick-check": "Quick check", recheck: "Recheck", manual: "By hand" };
 
-/** Reachability of one site: failure count, dead state, recheck and manual mark/restore. */
+/** Reachability of one site: failure count, dead state, the reachability check and manual mark/restore. */
 function HealthPanel({ meta, siteId, onChange }: { meta: Meta; siteId: string; onChange: () => void }) {
   const h = useLoad<Health>(`/api/sites/${encodeURIComponent(siteId)}/health`);
   const [busy, setBusy] = useState<string | null>(null);
@@ -662,11 +668,13 @@ function HealthPanel({ meta, siteId, onChange }: { meta: Meta; siteId: string; o
   };
   const post = (path: string, body?: unknown) => api<any>(`/api/sites/${encodeURIComponent(siteId)}/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
   const recheck = () => act("recheck", async () => {
-    const r = await post("recheck");
-    return `${r.restored ? "Back: restored to the scan list. " : ""}${r.detail}`;
+    const r = await post("check");
+    if (r.queued) return r.detail;
+    const c: CheckRow = r.check;
+    return `${VERDICT[c.verdict].label}: ${c.detail}.${c.change ? ` ${c.change.charAt(0).toUpperCase()}${c.change.slice(1)}.` : ""}`;
   });
   const markDead = () => {
-    const note = window.prompt("Mark this site dead? Passes will skip it until someone brings it back or a recheck finds it working.\n\nNote (optional, e.g. 'retired in 2025'):", "");
+    const note = window.prompt("Mark this site dead? Passes will skip it until someone brings it back. (A reachability check that finds it working does not bring back a site marked dead by hand.)\n\nNote (optional, e.g. 'retired in 2025'):", "");
     if (note === null) return;
     act("dead", async () => { await post("health", { action: "mark-dead", note: note.trim() || undefined }); return "Marked dead. Passes skip it now."; });
   };
@@ -685,8 +693,8 @@ function HealthPanel({ meta, siteId, onChange }: { meta: Meta; siteId: string; o
         {d.state === "dead" && <span className="text-xs text-zinc-700">since {fmtDate(d.deadSince)}. Passes skip this site.</span>}
         {d.state === "failing" && <span className="text-xs text-zinc-700">since {fmtDate(d.firstFailureAt)}. Marked dead after {rules.failures} failures in a row{rules.days > 0 ? ` over ${rules.days}+ days` : ""}.</span>}
         <span className="ml-auto flex flex-wrap gap-2">
-          {(meta.localMode || meta.cloud) && <button type="button" className={btn} disabled={!!busy} onClick={recheck} title={meta.cloud ? "A scan from the home scanner (a plain request, then the browser). Restores a dead site that works again." : "One plain request, then a browser load if the site answers. Restores a dead site that works again."}>
-            <RefreshCw size={12} className={busy === "recheck" ? "animate-spin" : ""} /> {busy === "recheck" ? "Rechecking…" : "Recheck now"}</button>}
+          {(meta.localMode || meta.cloud) && <button type="button" className={btn} disabled={!!busy} onClick={recheck} title={meta.cloud ? "A plain request from the hub; if the site is offline and that doesn't settle it, a scan from the home scanner. Brings back an offline or dead site that works." : "A plain request, then a browser load of the start page: live, redirected, blocked or down. Brings back an offline or dead site that works."}>
+            <RefreshCw size={12} className={busy === "recheck" ? "animate-spin" : ""} /> {busy === "recheck" ? "Checking…" : "Check reachability"}</button>}
           {d.state !== "dead" && <button type="button" className={btn} disabled={!!busy} onClick={markDead}><Ban size={12} /> Mark as dead</button>}
           {d.state === "dead" && <button type="button" className={btn} disabled={!!busy} onClick={restore}><Play size={12} /> Bring back</button>}
         </span>
@@ -1219,6 +1227,7 @@ function RunsView({ meta }: { meta: Meta }) {
   const [passId, setPassId] = useState(meta.passes[0].id);
   const [maxPages, setMaxPages] = useState(String(meta.settings.maxPages));
   const [fresh, setFresh] = useState(false);
+  const [reach, setReach] = useState(meta.settings.reachabilityCheck ?? true);
   const [egress, setEgress] = useState<any>(null);
   const [checking, setChecking] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -1229,11 +1238,12 @@ function RunsView({ meta }: { meta: Meta }) {
     const t = setInterval(() => { active.reload(); runs.reload(); }, 2000);
     return () => clearInterval(t);
   }, [activeId]);
-  useEffect(() => { if (active.data && active.data.state !== "running") setTimeout(() => setActiveId(null), 2500); }, [active.data?.state]);
+  const watched = useRef<string | null>(null); // runs opened with "Log" stay open
+  useEffect(() => { if (active.data && active.data.state !== "running" && watched.current !== activeId) setTimeout(() => setActiveId(null), 2500); }, [active.data?.state]);
   const checkLoc = async () => { setChecking(true); try { setEgress(await api("/api/egress")); } catch (e: any) { setMsg(e.message); } setChecking(false); };
   const start = async () => {
     setMsg(null);
-    try { const r = await api<Run>("/api/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ passId, maxPages: Number(maxPages), freshCrawl: fresh }) }); setActiveId(r.id); runs.reload(); }
+    try { const r = await api<Run>("/api/runs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ passId, maxPages: Number(maxPages), freshCrawl: fresh, reachabilityCheck: reach }) }); setActiveId(r.id); runs.reload(); }
     catch (e: any) { setMsg(e.message); }
   };
   const resume = async (id: string) => { try { const r = await api<Run>(`/api/runs/${id}/resume`, { method: "POST" }); setActiveId(r.id); } catch (e: any) { setMsg(e.message); } };
@@ -1241,7 +1251,7 @@ function RunsView({ meta }: { meta: Meta }) {
   const run = active.data;
   return (
     <div className="space-y-4">
-      {meta.cloud ? <Card title="Start a scan"><CloudScanForm cloud={meta.cloud} user={meta.user} defaultMaxPages={meta.settings.maxPages} onStarted={(id) => { setActiveId(id); runs.reload(); }} /></Card> :
+      {meta.cloud ? <Card title="Start a scan"><CloudScanForm cloud={meta.cloud} user={meta.user} defaultMaxPages={meta.settings.maxPages} defaultReachabilityCheck={meta.settings.reachabilityCheck ?? true} onStarted={(id) => { setActiveId(id); runs.reload(); }} /></Card> :
       <Card title="Start a pass">
         <ol className="mb-3 list-decimal space-y-0.5 pl-5 text-sm text-zinc-700">
           {meta.passes.map((p) => <li key={p.id}><span className="font-medium">{p.label.replace(/^\d+\.\s*/, "")}</span> → {meta.jurisdictions.find((j) => j.id === p.jurisdiction)?.name}. Network: {p.network}.</li>)}
@@ -1250,6 +1260,7 @@ function RunsView({ meta }: { meta: Meta }) {
           <Select label="Pass" value={passId} onChange={setPassId} options={meta.passes.map((p) => [p.id, p.label] as [string, string])} />
           <label className="flex items-center gap-1.5 text-xs text-zinc-600">Pages per site <input type="number" min={1} max={50} className="w-16 rounded border border-zinc-300 px-2 py-1 text-sm" value={maxPages} onChange={(e) => setMaxPages(e.target.value)} /></label>
           <label className="flex items-center gap-1 text-xs text-zinc-600"><input type="checkbox" checked={fresh} onChange={(e) => setFresh(e.target.checked)} /> Rediscover pages</label>
+          <ReachabilityBox inline checked={reach} onChange={setReach} />
           <button onClick={checkLoc} className="inline-flex items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm"><Globe size={14} /> {checking ? "Checking…" : "Check location"}</button>
           <button onClick={start} disabled={!!activeId} className="inline-flex items-center gap-1 rounded bg-zinc-900 px-3 py-1.5 text-sm text-white disabled:opacity-40"><Play size={14} /> Start pass</button>
         </div>
@@ -1270,7 +1281,7 @@ function RunsView({ meta }: { meta: Meta }) {
           <div className="mb-2 h-2 w-full rounded-full bg-zinc-100"><div className="h-2 rounded-full bg-zinc-800" style={{ width: `${(run.completed.length / Math.max(1, run.siteIds.length)) * 100}%` }} /></div>
           {run.pauseReason && <p className="mb-2 text-sm text-[#7a5200]">{run.pauseReason}</p>}
           {run.progress.map((p) => <div key={p.siteId} className="text-xs text-zinc-600">{p.siteId}: {p.step}</div>)}
-          <pre className="mt-2 max-h-72 overflow-auto rounded bg-zinc-900 p-2 text-[11px] text-zinc-100">{(run.log ?? []).slice(-200).join("\n")}</pre>
+          <RunLog run={run} />
         </Card>
       )}
       <Card title="Past runs">
@@ -1287,6 +1298,8 @@ function RunsView({ meta }: { meta: Meta }) {
                   <td className="px-2 text-right">
                     {(r.state === "paused" || (!meta.cloud && (r.state === "cancelled" || r.state === "failed"))) && !activeId && <button onClick={() => resume(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Resume</button>}
                     {r.state === "running" && r.id !== activeId && <button onClick={() => setActiveId(r.id)} className="rounded border border-zinc-300 px-2 py-0.5 text-xs">Watch</button>}
+                    {r.state !== "running" && r.id !== activeId && <button onClick={() => { watched.current = r.id; setActiveId(r.id); }} className="ml-1 rounded border border-zinc-300 px-2 py-0.5 text-xs">Log</button>}
+                    <a href={`/api/runs/${encodeURIComponent(r.id)}/diagnostics`} download className="ml-1 rounded border border-zinc-300 px-2 py-0.5 text-xs" title="A JSON file with the run's full log, location checks, failures by cause and settings, for troubleshooting">Diagnostics</a>
                   </td>
                 </tr>
               ))}
@@ -1323,102 +1336,129 @@ function TagChip({ tag, info, on, count, onClick }: { tag: string; info: ReachRe
     : <span title={info.help} className={cls}>{info.label}</span>;
 }
 
-interface CheckRow { siteId: string; url: string; name: string; result: "answers" | "no-answer" | "down" | "back" | "answers-manual" | "still-dead"; detail: string; state: Health["state"]; failures: number; change?: string; at: string }
-interface CheckJob { id: string; scope: "active" | "dead"; state: "running" | "done" | "failed" | "cancelled"; startedAt: string; finishedAt?: string; total: number; rows: CheckRow[]; error?: string; runIds?: string[] }
-const CHECK_RESULT: Record<CheckRow["result"], { label: string; cls: string }> = {
-  answers: { label: "Answers", cls: "text-[#006c10]" },
-  "no-answer": { label: "No answer (browser will try)", cls: "text-[#7a5200]" },
-  down: { label: "Down (skipped by passes)", cls: "text-[#a12324]" },
-  back: { label: "Back: restored", cls: "text-[#006c10]" },
-  "answers-manual": { label: "Answers (dead by hand)", cls: "text-[#7a5200]" },
-  "still-dead": { label: "Still dead", cls: "text-[#a12324]" },
+type Verdict = "live" | "redirected" | "blocked" | "down" | "error";
+interface CheckRow { siteId: string; url: string; host: string; name?: string; inList: boolean; at: string; ms: number; verdict: Verdict; tags: string[]; detail: string; status?: number; finalUrl?: string; confirmed: boolean; state?: Health["state"]; online?: boolean; failures?: number; change?: string }
+interface CheckJob { id: string; label: string; state: "running" | "done" | "failed" | "cancelled"; startedAt: string; finishedAt?: string; total: number; rows: CheckRow[]; error?: string; runIds?: string[]; confirming?: number; unknown?: string[] }
+interface CheckCounts { all: number; online: number; offline: number; dead: number }
+const VERDICT: Record<Verdict, { label: string; cls: string; help: string }> = {
+  live: { label: "Live", cls: "text-[#006c10]", help: "The start page loads a real page." },
+  redirected: { label: "Redirected", cls: "text-[#006c10]", help: "The start page sends visitors to another site, which loads." },
+  blocked: { label: "Blocked", cls: "text-[#7a5200]", help: "The site answered, but bot protection or a sign-in page kept the checker out. It is reachable." },
+  down: { label: "Down", cls: "text-[#a12324]", help: "No working page: the name doesn't resolve, the connection fails or times out, or the page is gone, parked or an error." },
+  error: { label: "Checker error", cls: "text-[#7a5200]", help: "The checker itself failed. This says nothing about the site; check it again." },
 };
+const VERDICT_ORDER: Verdict[] = ["live", "redirected", "blocked", "down", "error"];
+const healthNow = (r: CheckRow) => !r.inList ? "Not in the list" : r.state === "dead" ? "Dead" : r.online === false ? `Offline (${r.failures} failures)` : r.state === "failing" ? `Online, ${r.failures} failure${r.failures === 1 ? "" : "s"}` : r.state ? "Online" : "";
 
-/** "Check reachability" (quick check of active sites) and "Recheck dead sites", with progress and results. */
-function ReachabilityChecks({ meta, deadCount, onFinished }: { meta: Meta; deadCount: number; onFinished: () => void }) {
+/** The reachability check: on its own, for the offline list, the dead list, everything, or a pasted list. */
+function ReachabilityChecks({ meta, onFinished }: { meta: Meta; onFinished: () => void }) {
   const [job, setJob] = useState<CheckJob | null>(null);
+  const [counts, setCounts] = useState<CheckCounts | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [showAll, setShowAll] = useState(false);
+  const [pasted, setPasted] = useState("");
+  const [show, setShow] = useState<"" | Verdict | "changed">("");
   // Collapsed or open, remembered across visits.
   const [open, setOpen] = useState(() => localStorage.getItem("reachChecksOpen") !== "0");
   const toggle = () => setOpen((o) => { localStorage.setItem("reachChecksOpen", o ? "0" : "1"); return !o; });
   const running = job?.state === "running";
-  useEffect(() => { api<{ job: CheckJob | null }>("/api/reachability/check").then((r) => setJob(r.job)).catch(() => undefined); }, []);
+  const load = () => api<{ job: CheckJob | null; counts?: CheckCounts }>("/api/reachability/check").then((r) => { setJob(r.job); if (r.counts) setCounts(r.counts); return r; });
+  useEffect(() => { load().catch(() => undefined); }, []);
   useEffect(() => {
     if (!running) return;
-    const t = setInterval(() => {
-      api<{ job: CheckJob | null }>("/api/reachability/check").then((r) => { setJob(r.job); if (r.job?.state !== "running") onFinished(); }).catch(() => undefined);
-    }, 1500);
+    const t = setInterval(() => { load().then((r) => { if (r.job?.state !== "running") onFinished(); }).catch(() => undefined); }, 1500);
     return () => clearInterval(t);
   }, [running]);
-  const start = async (scope: "active" | "dead") => {
-    setErr(null); setShowAll(false);
-    try { setJob((await api<{ job: CheckJob }>("/api/reachability/check", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ scope }) })).job); }
+  const start = async (body: object) => {
+    setErr(null); setShow("");
+    try { setJob((await api<{ job: CheckJob }>("/api/reachability/check", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })).job); }
     catch (e: any) { setErr(e.message); }
   };
+  const pastedList = pasted.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
   const rules = meta.settings.dead ?? { failures: 3, days: 2 };
-  const counts = job ? Object.entries(job.rows.reduce<Record<string, number>>((m, r) => ((m[r.result] = (m[r.result] ?? 0) + 1), m), {})) : [];
-  const notable = job ? job.rows.filter((r) => showAll || r.result !== "answers" || r.change) : [];
+  const can = !!(meta.localMode || meta.cloud) && !running;
+  const byVerdict = job ? job.rows.reduce<Partial<Record<Verdict, number>>>((m, r) => ((m[r.verdict] = (m[r.verdict] ?? 0) + 1), m), {}) : {};
+  const changed = job ? job.rows.filter((r) => r.change).length : 0;
+  const rows = job ? job.rows.filter((r) => !show || (show === "changed" ? !!r.change : r.verdict === show)) : [];
   const btn = "inline-flex items-center gap-1 rounded border border-zinc-300 bg-white px-3 py-1.5 text-sm hover:bg-zinc-50 disabled:opacity-40";
-  const jobName = job?.scope === "dead" ? "Recheck of dead sites" : "Quick check";
+  const chip = (k: "" | Verdict | "changed", label: string, n: number, cls = "") => (
+    <button key={k || "all"} type="button" onClick={() => setShow(k)} aria-pressed={show === k}
+      className={`rounded px-1.5 py-0.5 ${show === k ? "bg-zinc-200" : "hover:bg-zinc-100"} ${cls}`}>{label}: {n}</button>
+  );
+  const summary = job && (
+    <span className="flex flex-wrap items-center gap-x-3 text-xs">
+      <span className="text-zinc-600">{running ? `Checking ${job.label}: ${job.rows.length} of ${job.total}…` : `Last check (${job.label}): ${job.state}, ${fmtDate(job.finishedAt ?? job.startedAt)}`}</span>
+      {VERDICT_ORDER.filter((v) => byVerdict[v]).map((v) => <span key={v} className={VERDICT[v].cls}>{VERDICT[v].label}: {byVerdict[v]}</span>)}
+    </span>
+  );
   return (
     <section className="rounded-lg border border-zinc-200 bg-white">
       <header className={open ? "border-b border-zinc-100" : ""}>
         <button type="button" onClick={toggle} aria-expanded={open} aria-controls="reach-checks-body"
           className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-left hover:bg-zinc-50">
           {open ? <ChevronDown size={14} aria-hidden className="text-zinc-500" /> : <ChevronRight size={14} aria-hidden className="text-zinc-500" />}
-          <h2 className="text-sm font-semibold text-zinc-800">Reachability checks</h2>
-          {!open && (job ? (
-            <span className="flex flex-wrap items-center gap-x-3 text-xs">
-              <span className="text-zinc-600">{running ? `${jobName} running: ${job.rows.length} of ${job.total}…` : `Last ${jobName.toLowerCase()}: ${job.state}, ${fmtDate(job.finishedAt ?? job.startedAt)}`}</span>
-              {counts.map(([k, n]) => <span key={k} className={CHECK_RESULT[k as CheckRow["result"]].cls}>{CHECK_RESULT[k as CheckRow["result"]].label}: {n}</span>)}
-            </span>
-          ) : <span className="text-xs text-zinc-500">Check reachability, recheck dead sites ({deadCount})</span>)}
+          <h2 className="text-sm font-semibold text-zinc-800">Reachability check</h2>
+          {!open && (summary ?? <span className="text-xs text-zinc-500">Is a site live, redirected, blocked or down? Check offline sites ({counts?.offline ?? "…"}), dead sites, everything, or a list</span>)}
           <span className="ml-auto text-xs text-sky-700">{open ? "Collapse" : "Expand"}</span>
         </button>
         {!open && running && <div className="h-1 bg-zinc-100"><div className="h-full bg-sky-600" style={{ width: `${(100 * job!.rows.length) / Math.max(1, job!.total)}%` }} /></div>}
       </header>
-      {open && <div id="reach-checks-body" className="p-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <button type="button" className={btn} disabled={running || !(meta.localMode || meta.cloud)} onClick={() => start("active")}
-          title="One plain request to every active site from this machine. Sites whose name doesn't resolve or that refuse connections count a failure.">
-          <Globe size={14} /> Check reachability</button>
-        <button type="button" className={btn} disabled={running || !(meta.localMode || meta.cloud) || deadCount === 0} onClick={() => start("dead")}
-          title="For each dead site: a plain request, then a browser load if it answers. Sites that work again are restored.">
-          <RefreshCw size={14} /> Recheck dead sites ({deadCount})</button>
-        {running && <button type="button" className="text-xs text-sky-700" onClick={() => api("/api/reachability/check/cancel", { method: "POST" })}>Stop</button>}
-        <span className="text-xs text-zinc-500">A site is marked dead after {rules.failures} failed scans or checks in a row{rules.days > 0 ? `, spread over at least ${rules.days} day${rules.days === 1 ? "" : "s"}` : ""}. Passes skip dead sites; they keep their history.</span>
-      </div>
-      {err && <p className="mt-2 text-xs text-[#a12324]">{err}</p>}
-      {job?.runIds && <p className="mt-2 text-xs text-zinc-700">Recheck of {job.total} dead site(s) queued as a scan from the home scanner ({job.runIds.join(", ")}). Sites that work again are restored when the results arrive; see <a className="text-sky-700" href="#/runs">Scans</a>.</p>}
-      {job && !job.runIds && (
-        <div className="mt-3 rounded bg-zinc-50 p-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span className="font-medium">{jobName}: {running ? `${job.rows.length} of ${job.total}…` : `${job.state}, ${job.rows.length} of ${job.total}`}</span>
-            <span className="text-zinc-500">{fmtDate(job.finishedAt ?? job.startedAt)}</span>
-            {counts.map(([k, n]) => <span key={k} className={CHECK_RESULT[k as CheckRow["result"]].cls}>{CHECK_RESULT[k as CheckRow["result"]].label}: {n}</span>)}
-          </div>
-          {running && <div className="mt-1.5 h-1.5 overflow-hidden rounded bg-zinc-200"><div className="h-full bg-sky-600" style={{ width: `${(100 * job.rows.length) / Math.max(1, job.total)}%` }} /></div>}
-          {job.error && <p className="mt-1 text-[#a12324]">{job.error}</p>}
-          {notable.length > 0 && <Paged items={notable} k="checkrows">{(page) => (
-            <table className="mt-2 w-full">
-              <tbody>
-                {page.map((r) => (
-                  <tr key={r.siteId} className="align-top">
-                    <td className="py-0.5 pr-3"><a className="text-sky-700" href={`#/site/${r.siteId}`}>{r.url}</a></td>
-                    <td className={`pr-3 whitespace-nowrap font-medium ${CHECK_RESULT[r.result].cls}`}>{CHECK_RESULT[r.result].label}</td>
-                    <td className="pr-3 text-zinc-600">{r.detail}</td>
-                    <td className="whitespace-nowrap text-zinc-700">{r.change ?? ""}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}</Paged>}
-          {job.rows.some((r) => r.result === "answers" && !r.change) && (
-            <button type="button" className="mt-1 text-sky-700" onClick={() => setShowAll(!showAll)}>{showAll ? "Hide sites that answered" : `Show sites that answered (${job.rows.filter((r) => r.result === "answers" && !r.change).length})`}</button>
-          )}
+      {open && <div id="reach-checks-body" className="space-y-3 p-4">
+        <p className="text-xs text-zinc-600">
+          One plain request to each site, then a browser load of the start page{meta.cloud ? " (in the cloud the hub sends the plain request; offline sites it can't settle are confirmed by a scan from the home scanner)" : ""}.
+          Results count toward site health: down counts a failure; live, redirected and blocked count as working and bring an offline or dead site back.
+          A site is offline after {meta.settings.dead?.offline ?? 3} failures in a row and dead after {rules.failures}{rules.days > 0 ? ` spread over at least ${rules.days} day${rules.days === 1 ? "" : "s"}` : ""}.
+          Scans can run the same check first (the "Check reachability first" box).
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={btn} disabled={!can || counts?.offline === 0} onClick={() => start({ filter: "offline" })}
+            title="Every offline site (dead included): has anything come back?"><RefreshCw size={14} /> Check offline sites ({counts?.offline ?? "…"})</button>
+          <button type="button" className={btn} disabled={!can || counts?.dead === 0} onClick={() => start({ filter: "dead" })}
+            title="Only the sites marked dead."><RefreshCw size={14} /> Check dead sites ({counts?.dead ?? "…"})</button>
+          <button type="button" className={btn} disabled={!can || counts?.all === 0} onClick={() => start({ filter: "all" })}
+            title="Every company-owned site in the list."><Globe size={14} /> Check all sites ({counts?.all ?? "…"})</button>
+          {running && <button type="button" className="text-xs text-sky-700" onClick={() => api("/api/reachability/check/cancel", { method: "POST" })}>Stop</button>}
         </div>
-      )}
+        <div className="flex flex-wrap items-start gap-2">
+          <label className="flex-1 text-xs text-zinc-600" style={{ minWidth: "16rem" }}>
+            Or check a list: addresses or host names, one per line (sites not in the site list are checked but not recorded)
+            <textarea value={pasted} onChange={(e) => setPasted(e.target.value)} rows={3} placeholder={"https://www.example.com/\nexample.com"}
+              className="mt-1 block w-full rounded border border-zinc-300 px-2 py-1 font-mono text-xs" />
+          </label>
+          <button type="button" className={`${btn} mt-5`} disabled={!can || !pastedList.length} onClick={() => start({ list: pastedList })}>
+            <Globe size={14} /> Check {pastedList.length || ""} listed</button>
+        </div>
+        {err && <p className="text-xs text-[#a12324]">{err}</p>}
+        {job && (
+          <div className="rounded bg-zinc-50 p-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="font-medium">Check of {job.label}: {running ? `${job.rows.length} of ${job.total}…` : `${job.state}, ${job.rows.length} of ${job.total}`}</span>
+              <span className="text-zinc-500">{fmtDate(job.finishedAt ?? job.startedAt)}</span>
+              {chip("", "All", job.rows.length)}
+              {VERDICT_ORDER.filter((v) => byVerdict[v]).map((v) => chip(v, VERDICT[v].label, byVerdict[v]!, VERDICT[v].cls))}
+              {changed > 0 && chip("changed", "Changed", changed)}
+            </div>
+            {running && <div className="mt-1.5 h-1.5 overflow-hidden rounded bg-zinc-200"><div className="h-full bg-sky-600" style={{ width: `${(100 * job.rows.length) / Math.max(1, job.total)}%` }} /></div>}
+            {job.error && <p className="mt-1 text-[#a12324]">{job.error}</p>}
+            {!!job.unknown?.length && <p className="mt-1 text-[#7a5200]">Not checked (not in the list and not an address): {job.unknown.join(", ")}</p>}
+            {job.runIds && <p className="mt-1 text-zinc-700">{job.confirming} offline site(s) the plain request couldn't settle are being confirmed by a scan from the home scanner ({job.runIds.join(", ")}). Sites that work are brought back when the results arrive; see <a className="text-sky-700" href="#/runs">Scans</a>.</p>}
+            {rows.length > 0 && <Paged items={rows} k="checkrows">{(page) => (
+              <table className="mt-2 w-full">
+                <thead className="text-left text-zinc-500"><tr><th className="pr-3 font-normal">Site</th><th className="pr-3 font-normal">Result</th><th className="pr-3 font-normal">Detail</th><th className="pr-3 font-normal">Status now</th><th className="font-normal">Change</th></tr></thead>
+                <tbody>
+                  {page.map((r) => (
+                    <tr key={r.siteId} className="align-top">
+                      <td className="py-0.5 pr-3">{r.inList ? <a className="text-sky-700" href={`#/site/${r.siteId}`}>{r.url}</a> : r.url}</td>
+                      <td className={`pr-3 whitespace-nowrap font-medium ${VERDICT[r.verdict].cls}`} title={VERDICT[r.verdict].help}>{VERDICT[r.verdict].label}{r.confirmed ? "" : <span className="font-normal text-zinc-500" title="Decided by the plain request alone, without a browser load."> (unconfirmed)</span>}</td>
+                      <td className="pr-3 text-zinc-600">{r.detail}</td>
+                      <td className="pr-3 whitespace-nowrap text-zinc-700">{healthNow(r)}</td>
+                      <td className="text-zinc-700">{r.change ?? ""}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}</Paged>}
+          </div>
+        )}
       </div>}
     </section>
   );
@@ -1453,10 +1493,9 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
   const tagCount = (t: string) => F!.tagCounts[t] ?? 0;
   const usedTags = Object.keys(T).filter((t) => tagCount(t) > 0);
   const filtering = !!(q || tags.length || group || org || loc || src || hs);
-  const deadCount = F!.dead;
   return (
     <div className="space-y-4">
-      <ReachabilityChecks meta={meta} deadCount={deadCount} onFinished={res.reload} />
+      <ReachabilityChecks meta={meta} onFinished={res.reload} />
       <div className="grid gap-3 sm:grid-cols-5">
         {GROUP_ORDER.map((g) => {
           const n = F!.groupCounts[g] ?? 0;
@@ -1640,7 +1679,7 @@ function ImportView({ meta }: { meta: Meta }) {
             {preview.saved && p.added.length > 0 && meta.cloud && <span className="ml-auto"><CloudScanButton label={`Scan the new site${p.added.length === 1 ? "" : "s"}`} user={meta.user} /></span>}
             {preview.saved && p.added.length > 0 && meta.localMode && (
               <span className="ml-auto"><ScanNowButton initialScope="new" label={`Scan the ${p.added.length} new site${p.added.length === 1 ? "" : "s"}`} totalSites={p.sites.length}
-                defaultMaxPages={meta.settings.maxPages} defaultQuickCheck={meta.settings.quickCheck ?? true} /></span>
+                defaultMaxPages={meta.settings.maxPages} defaultReachabilityCheck={meta.settings.reachabilityCheck ?? true} /></span>
             )}
           </div>
           <div className="space-y-1">
@@ -1679,6 +1718,26 @@ function ImportView({ meta }: { meta: Meta }) {
         </table>
         {sites.bottomPager}</div>
       </Card>
+    </div>
+  );
+}
+
+/** A run's log: newest at the bottom, warnings and errors highlighted, with a filter and the diagnostics download. */
+function RunLog({ run }: { run: Run }) {
+  const [problems, setProblems] = useState(false);
+  const lines = (run.log ?? []).filter((l) => !problems || /\b(WARN|ERROR)\b/.test(l)).slice(-300);
+  const warn = (run.log ?? []).filter((l) => /\bWARN\b/.test(l)).length, err = (run.log ?? []).filter((l) => /\bERROR\b/.test(l)).length;
+  return (
+    <div className="mt-2">
+      <div className="mb-1 flex flex-wrap items-center gap-3 text-xs text-zinc-600">
+        <label className="inline-flex items-center gap-1"><input type="checkbox" checked={problems} onChange={(e) => setProblems(e.target.checked)} /> Warnings and errors only</label>
+        <span>{err} error(s), {warn} warning(s)</span>
+        <a href={`/api/runs/${encodeURIComponent(run.id)}/diagnostics`} download className="ml-auto underline">Download diagnostics</a>
+      </div>
+      <pre className="max-h-72 overflow-auto rounded bg-zinc-900 p-2 text-[11px] text-zinc-100">
+        {lines.map((l, i) => <div key={i} className={/\bERROR\b/.test(l) ? "text-red-300" : /\bWARN\b/.test(l) ? "text-amber-200" : ""}>{l}</div>)}
+        {!lines.length && <div className="text-zinc-400">{problems ? "No warnings or errors." : "No log yet."}</div>}
+      </pre>
     </div>
   );
 }

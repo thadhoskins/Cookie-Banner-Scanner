@@ -1,20 +1,40 @@
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Response } from "playwright";
 import type { RedirectHop } from "./types";
+import { freemem } from "node:os";
 import { CHROME_MAJOR_FALLBACK, SETTINGS } from "./config";
+import { errorInfo, logger } from "./log";
 import type { Jurisdiction, Site } from "./types";
 
 let browserPromise: Promise<Browser> | null = null;
 let userAgent: string | null = null;
+let closing = false;
 
-/** One shared browser per process; each scenario gets its own fresh context. */
+/**
+ * One shared browser per process; each scenario gets its own fresh context. If the browser
+ * crashes or is killed, the next caller gets a new one (and the crash is logged).
+ */
 export async function getBrowser(): Promise<Browser> {
   if (!browserPromise) {
     const channel = SETTINGS.browserChannel === "bundled" ? undefined : SETTINGS.browserChannel;
-    browserPromise = chromium.launch({
+    const started = Date.now();
+    const p = chromium.launch({
       channel,
       headless: !SETTINGS.headful,
       args: ["--disable-blink-features=AutomationControlled", ...SETTINGS.extraArgs],
-    }).catch((e) => { browserPromise = null; throw e; });
+    }).then((b) => {
+      logger.info("browser.launch", `Browser started: ${channel ?? "bundled Chromium"} ${b.version()}`, { ms: Date.now() - started, data: { channel: channel ?? "bundled", version: b.version(), headless: !SETTINGS.headful } });
+      b.on("disconnected", () => {
+        if (closing) return;
+        logger.error("browser.crash", "The browser closed unexpectedly (crashed, killed or out of memory). Sites in progress fail; the next site starts a new browser.", { data: { version: b.version(), freeMemoryMb: Math.round(freemem() / 1e6) } });
+        if (browserPromise === p) browserPromise = null;
+      });
+      return b;
+    }).catch((e) => {
+      browserPromise = null;
+      logger.error("browser.launch", `The browser did not start: ${String(e?.message || e).split("\n")[0]}`, { ms: Date.now() - started, err: errorInfo(e), data: { channel: channel ?? "bundled" } });
+      throw e;
+    });
+    browserPromise = p;
   }
   return browserPromise;
 }
@@ -23,7 +43,8 @@ export async function closeBrowser() {
   if (browserPromise) {
     const b = await browserPromise.catch(() => null);
     browserPromise = null;
-    await b?.close().catch(() => undefined);
+    closing = true;
+    try { await b?.close().catch(() => undefined); } finally { closing = false; }
   }
 }
 

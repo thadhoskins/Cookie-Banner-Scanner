@@ -206,7 +206,7 @@ Then edit `dev.json`:
 | `domain` | no | `null`, or `{ "name": "monitor.example.com", "certificateArn": "arn:aws:acm:us-east-1:…" }`. Without it, the dashboard is served at its CloudFront address. See §8. |
 | `oidc` | yes | Sign-in settings; see the next table. |
 | `scanners` | yes | One entry per location; see "Each scanner" below. The scanner stacks are built from this list, and the hub approves these scanners automatically when they register (§7.6). |
-| `homePass` | no | The location used for "Scan this site", rechecks of dead sites and other one-site scans. Default `us`. It needs a scanner. |
+| `homePass` | no | The location used for "Scan this site", scans that confirm a reachability check of offline sites, and other one-site scans. Default `us`. It needs a scanner. |
 | `schedule` | no | The full sweep: an [EventBridge Scheduler expression](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) and an IANA time zone. `null` for no schedule. The default runs Mondays at 03:17 Central time, within a 30-minute flexible window. |
 | `nat` | no | `instance` (default): a t4g.nano NAT instance, about $7 a month including its public IP, but a single instance that you look after. `gateway`: a managed NAT gateway, about $36 a month plus data, with nothing to maintain. |
 | `alertEmail` | no | Gets alarm and budget emails. AWS sends one confirmation email per topic (hub and each scanner), and each must be confirmed. |
@@ -656,8 +656,7 @@ Work through these checks after the first deploy, and after any change to the in
 | Scans page → scan form | admin | Chosen locations; all active sites, or only sites never scanned there; the page limit; and whether to rediscover pages. |
 | Site list → **Scan the new sites** | admin | Sites added by the last import, from every location. |
 | A site's page → **Scan this site** | admin | One site, from the `homePass` location, through the priority queue. |
-| Unreachable → **Recheck dead sites** | admin | Dead sites, as one scan from the `homePass` location. A site that answers is live again. |
-| Unreachable → **Check reachability** | admin | A quick HTTP check of every active site from the hub (no browser), in the background. |
+| Unreachable → **Reachability check** (offline, dead, all, or a pasted list) and a site's page → **Check reachability** | admin | The reachability check, in the background on the tasks Lambda: one plain HTTP request per site from the hub (no browser there). No DNS or a refused connection counts a failure. Other results from a plain request alone are *unconfirmed* and move nothing, except that an **offline** site they don't settle is confirmed by a scan from the `homePass` location, which loads it in a browser and brings it back if it works. |
 | `npm run cloud -- sweep --env dev [--pass eu] [--new] [--pages 10]` | operator | The same as the schedule, from the command line. |
 
 ### 11.2 What happens
@@ -691,13 +690,79 @@ Jobs expire 72 hours after they are sent (`JOB_TTL_HOURS`). A run that sat pause
 |---|---|
 | The API and sign-in | CloudWatch Logs, the log group of `ccm-<env>-api` |
 | Scheduled sweeps, reachability, imports | the log group of `ccm-<env>-tasks` |
-| Reports applied or refused | the log group of `ccm-<env>-ingest`. One JSON line per report: `{"msg":"report", …}`; `"bad report dropped"`; `"report failed, will retry"`. |
-| A scanner's work | `/ccm-<env>/scanner/<id>` in the scanner's region: one stream per task, one line per site |
+| Reports applied or refused | the log group of `ccm-<env>-ingest`: one event per report, `ingest.<report type>` (warn when it wasn't applied), `ingest.bad` (dropped), `ingest.retry` |
+| A scanner's work | `/ccm-<env>/scanner/<id>` in the scanner's region: one stream per task |
+| A whole run | the Scans page → **Diagnostics** on the run: the run, its log on the hub and its failures, as one file |
 | Running scanner tasks | ECS → cluster `ccm-<env>-<id>` → Tasks |
 | Queues | SQS in each region: messages visible and in flight on `-jobs.fifo` and `-now.fifo`; the dead-letter queues |
 | Scanner status | the Scans page: last seen, egress location, tasks, jobs |
 
 Function logs are kept for 3 months, scanner logs for 1 month.
+
+**The log format.** Every log line, in every function and scanner, is one JSON event:
+
+```json
+{"t":"2026-12-18T10:41:07.512Z","level":"error","event":"site.failed","msg":"https://www.example.com/ failed during \"S1: reloading to check the choice is remembered\": page.goto: Timeout 45000ms exceeded.",
+ "scanner":"eu","passId":"eu","task":"…","runId":"…-eu","siteId":"www-example-com","host":"www.example.com","ms":61234,
+ "err":{"name":"TimeoutError","message":"…","stack":["at …"]},"data":{"cause":"Timeout","lastStep":"S1: …","attempt":2,"willRetry":true,"slowestSteps":[…]}}
+```
+
+- `level`: `debug`, `info`, `warn`, `error`. `LOG_LEVEL` sets the lowest level written (default `info`; `debug` adds every scan step with its time).
+- `event`: what happened. The useful ones:
+
+| Event | Level | Has |
+|---|---|---|
+| `location.check` | info; error (scanner) or warn (local) when it fails | `data.services`: each service's country, region, HTTP status, tries, time and error; `reused`, `ipChanged`, `reason` |
+| `site.start`, `site.done` | info | `ms`; `data`: status, findings, CMP, pages, each scenario's time, page errors, slowest steps |
+| `site.failed` | error | `err` with stack; `data.cause` (a short label such as `Timeout` or `net::ERR_NAME_NOT_RESOLVED`), `lastStep`, `attempt`, `willRetry` |
+| `site.step` | debug | each step and how long the previous one took |
+| `page.error` | warn | a page that didn't load in a scenario |
+| `browser.launch`, `browser.crash` | info, error | browser version; free memory at the crash |
+| `scanner.ready`, `scanner.exit` | info | versions and settings; outcomes by kind |
+| `job.refused`, `job.retry`, `job.failed`, `report.failed`, `control.failed` | warn, error | the job and the reason |
+| `ingest.*`, `dlq.*`, `api.error`, `api.exception`, `api.slow` | | hub side |
+
+- Ids: `runId`, `passId`, `siteId`, `host`, `scanner`, `task`. `ms`: how long it took.
+- Never logged: secrets (token, password, cookie and session fields are replaced with `[redacted]`), cookie values, and full IP addresses (the last part is masked: `203.0.113.x`).
+
+**CloudWatch Logs Insights queries.** Logs Insights reads the JSON fields. Pick the scanner's log group in its region (or the hub's function groups) and paste one of these:
+
+Everything for one run, in order:
+```
+fields @timestamp, level, event, siteId, msg
+| filter runId = "<run id>"
+| sort @timestamp asc
+| limit 1000
+```
+
+Failures by cause, last 7 days:
+```
+filter event = "site.failed"
+| stats count(*) as failures by data.cause, data.lastStep
+| sort failures desc
+```
+
+Every location check, with what each service said:
+```
+fields @timestamp, level, data.reason, data.reused, data.ipChanged, data.services.0.name, data.services.0.error, data.services.1.name, data.services.1.error
+| filter event = "location.check"
+| sort @timestamp desc
+```
+
+The slowest sites:
+```
+filter event = "site.done"
+| fields siteId, ms / 1000 as seconds, data.status, data.pageErrorCount
+| sort seconds desc
+| limit 25
+```
+
+Browser crashes and scanner errors:
+```
+fields @timestamp, event, msg, data.freeMemoryMb
+| filter event in ["browser.crash", "scanner.error", "job.unfinished"]
+| sort @timestamp desc
+```
 
 ### 12.2 Alarms
 
@@ -728,7 +793,7 @@ If Spot has no capacity, the hub starts on-demand tasks instead. To always use o
 
 ### 12.4 Location check failed
 
-Every task checks its public IP's location before it takes work, using several geolocation services. The location must match the scanner's pass:
+Every task checks its public IP's location before it takes work, using several geolocation services, and again every 50 jobs. Each service is tried up to 3 times. On the later checks, if the task's public IP (from `checkip.amazonaws.com`) is unchanged, the verified location is reused for up to an hour without asking the services, and kept if the services can't be reached. A Fargate task keeps its IP for its whole life, so in practice only the first check asks the services. The location must match the scanner's pass:
 - `us`: the US, outside California;
 - `california`: the US state of California;
 - `eu`: an EU country.
@@ -742,7 +807,7 @@ Causes and fixes:
 - **A geolocation database moved AWS's IP range.** This happens occasionally, mostly for California: a us-west-1 IP may geolocate to another state.
   - Look at the log line to see which service said what.
   - If only one service disagrees, you can name the services to use with `EGRESS_SERVICES` in the scanner's `environment` (§19.2), then deploy and resume the paused runs.
-- **The services could not be reached** ("Could not determine location"). Check the scanner's network; the task needs outbound HTTPS.
+- **The services could not be reached** ("Could not determine location"). The reason lists each service's error, for example `HTTP 429 (rate limited)` or `timed out after 10 s (3 tries)`. Check the scanner's network; the task needs outbound HTTPS. A new task (the next batch) gets a new IP and tries again.
 - **Don't** set `SKIP_EGRESS_CHECK`. The deployment refuses it, because results from the wrong place would be wrong.
 
 ### 12.5 Rescoring after a rules or knowledge-base change
@@ -789,7 +854,7 @@ npm run cdk -- deploy --all -c env=dev --outputs-file cdk-outputs-dev.json
   - Running tasks finish with the old image; new tasks use the new one.
 - **Order:**
   - Hub–scanner messages carry a protocol version. The hub reads every version listed in `SUPPORTED_VERSIONS` in `scanner/cloud/protocol.ts`; today that is version 1 only. A change that needs a new version adds it there, and is deployed to the hub before the scanners.
-  - A message from an unsupported version is dropped and logged as "bad report dropped".
+  - A message from an unsupported version is dropped and logged as `ingest.bad` ("Bad report dropped").
   - See [SCANNERS.md §3.7](SCANNERS.md).
 
 Deploy at a quiet time, or pause running runs first. A deploy doesn't lose work: jobs wait in the queues.
@@ -998,10 +1063,10 @@ You can add or override these through `hubEnvironment`:
 | `JOB_TTL_HOURS` | 72 | Jobs expire this long after they are sent. |
 | `DARK_PATTERN_CHECKS` | `true` | Banner design checks. Sent with each job, so set it here, not on the scanners. |
 | `LINK_CHECKS` | `true` | Privacy and cookie policy link checks. Sent with each job. |
-| `QUICK_CHECK` | `true` | A fast HTTP check before starting a browser, so dead sites are skipped cheaply. Sent with each job. |
+| `REACHABILITY_CHECK` | `true` | The default of the scan forms' *Check reachability first* box: each scanner checks the site (plain request, then a browser load) before scanning it, and stores sites that are down as not live without scanning. The form's choice is sent with each job (as `options.quickCheck`, its protocol name). `QUICK_CHECK` is the old name. |
 | `SESSION_HOURS` | 8 | Sign-in session length. |
-| `QUICK_CHECK_TIMEOUT_MS` | 12000 | Reachability check: timeout per site. |
-| `QUICK_CHECK_CONCURRENCY` | 16 | Reachability check: sites at once. |
+| `QUICK_CHECK_TIMEOUT_MS` | 12000 | Reachability check: timeout of the plain request. |
+| `QUICK_CHECK_CONCURRENCY` | 16 | Reachability check: sites at once (browser loads use `SCAN_CONCURRENCY`). |
 | `INVENTORY_ALWAYS_INCLUDE` | `trimble.com,www.trimble.com` | Hosts always kept by inventory filters. |
 
 ### 19.2 Scanner settings (task environment)
@@ -1017,6 +1082,10 @@ You can add these through a scanner's `environment`:
 | `MAX_PAGES` | 10 | Pages per site when a scan was started without a page count. |
 | `SCANNER_MARKER_HEADER` | `true` | Send the header that identifies the scanner. |
 | `EGRESS_SERVICES` | built in | The geolocation services used for the location check, comma-separated. |
+| `LOG_LEVEL` | `info` | `debug` adds every scan step with its time; `warn` keeps only problems. |
+| `IP_ECHO_URL` | `https://checkip.amazonaws.com` | Public IP echo. While the IP is unchanged, a verified location is reused. Empty: off. |
+| `EGRESS_REUSE_MINUTES` | 60 | How long a verified location is reused while the IP is unchanged. |
+| `EGRESS_ATTEMPTS`, `EGRESS_RETRY_MS` | 3, 2000 | Tries per geolocation service, and the wait between them. |
 | `OT_CDN_HOSTS`, `OT_GEO_HOSTS` | | Extra OneTrust script and geolocation hosts. |
 | `TRACKER_HOSTS_EXTRA` | | Extra tracker hosts, comma-separated. |
 | `CHROMIUM_EXTRA_ARGS` | | Extra Chromium flags. |

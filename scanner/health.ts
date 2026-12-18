@@ -17,7 +17,8 @@ import { REACH_TAGS, classifyScan, type ReachTag } from "./reachability";
 import type { SiteScan } from "./types";
 
 export type HealthState = "active" | "failing" | "dead";
-export type HealthSource = "scan" | "quick-check" | "recheck" | "manual";
+/** "check" is the reachability check (reachcheck.ts); "quick-check" and "recheck" are its older forms, kept in history. */
+export type HealthSource = "scan" | "check" | "quick-check" | "recheck" | "manual";
 export type HealthOutcome = "ok" | "fail" | "neutral";
 
 export interface HealthEvent {
@@ -72,7 +73,7 @@ export function eventForScan(scan: SiteScan): HealthEvent {
   const c = classifyScan(scan);
   const outcome: HealthOutcome = c.reachable ? "ok" : c.tags.some((t) => FAIL.has(t)) ? "fail" : c.tags.some((t) => ANSWERED.has(t)) ? "ok" : "neutral";
   return {
-    at: scan.finishedAt, source: scan.quickCheck ? "quick-check" : "scan", outcome, jurisdiction: scan.jurisdiction, runId: scan.runId,
+    at: scan.finishedAt, source: scan.quickCheck ? "check" : "scan", outcome, jurisdiction: scan.jurisdiction, runId: scan.runId,
     tags: c.tags, detail: c.reachable ? undefined : c.reason,
   };
 }

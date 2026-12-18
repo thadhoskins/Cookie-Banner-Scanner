@@ -218,7 +218,7 @@ test("wrong location: the scanner stops, the hub pauses the run; resume starts t
   const lines: string[] = [];
   const r = await runWorker({ now: w.q.eu.now, jobs: w.q.eu.jobs, reports: w.reports, blobs: w.blobs, checkEgress: async () => egressAt("US", "VA"), scan: fakeScan(), log: (l) => lines.push(l) }, cfg()).done;
   assert.equal(r.exit, "egress-mismatch");
-  assert.ok(lines.some((l) => l.startsWith("Location check FAILED: ")), "the phrase the location alarm looks for");
+  assert.ok(lines.some((l) => l.includes("Location check FAILED: ")), "the phrase the location alarm looks for");
   assert.equal(r.jobsDone, 0);
   assert.equal(w.q.eu.jobs.size, 2, "jobs stay on the queue");
   const notes = await w.ingestAll();

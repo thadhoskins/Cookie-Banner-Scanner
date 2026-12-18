@@ -5,9 +5,9 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { PASSES, SETTINGS, pass as passDef } from "../config";
-import { deadSiteIds, recordEvent, transition } from "../health";
+import { deadSiteIds, isOffline, loadHealth } from "../health";
 import { withLock } from "../lock";
-import { quickCheck, quickCheckEvent, type CheckRow, type CheckScope } from "../quickcheck";
+import { checkReachability, recordCheck, selectSites, selectionCounts, type CheckSelection, type ReachCheck } from "../reachcheck";
 import { loadSites } from "../sites";
 import { loadLatest } from "../store";
 import type { RunInfo, Site } from "../types";
@@ -66,7 +66,7 @@ export function unscanned(passId: string, sites = loadSites()): Site[] {
   return sites.filter((s) => s.trimbleOwned && !dead.has(s.id) && !done.has(s.id));
 }
 
-export interface ScanRequestBody { passIds?: string[]; passId?: string; siteIds?: string[]; scope?: "all" | "new"; maxPages?: number; freshCrawl?: boolean; quickCheck?: boolean }
+export interface ScanRequestBody { passIds?: string[]; passId?: string; siteIds?: string[]; scope?: "all" | "new"; maxPages?: number; freshCrawl?: boolean; reachabilityCheck?: boolean; quickCheck?: boolean }
 
 /** POST /api/runs in cloud mode, and scheduled sweeps. One run per location. */
 export async function startScans(body: ScanRequestBody, origin: "manual" | "schedule" = "manual"): Promise<RunInfo[]> {
@@ -75,7 +75,8 @@ export async function startScans(body: ScanRequestBody, origin: "manual" | "sche
   let sites = loadSites();
   if (!sites.length) throw Object.assign(new Error("No sites to scan. Import a site list first."), { status: 400 });
   const chosen = Array.isArray(body.siteIds) && body.siteIds.length > 0;
-  const opts = { maxPages: body.maxPages ? Number(body.maxPages) : undefined, freshCrawl: !!body.freshCrawl, quickCheck: typeof body.quickCheck === "boolean" ? body.quickCheck : undefined };
+  const reach = body.reachabilityCheck ?? body.quickCheck; // quickCheck: the old name
+  const opts = { maxPages: body.maxPages ? Number(body.maxPages) : undefined, freshCrawl: !!body.freshCrawl, quickCheck: typeof reach === "boolean" ? reach : undefined };
   if (chosen) {
     const want = new Set(body.siteIds);
     sites = sites.filter((s) => want.has(s.id));
@@ -94,15 +95,35 @@ export async function startScans(body: ScanRequestBody, origin: "manual" | "sche
   return startCloudRuns(d, { passIds, sites, origin, ...opts });
 }
 
-/** "Recheck now" and "Recheck dead sites": a scan from the home scanner, dead sites included. */
+/** Confirming that offline sites work again: a scan from the home scanner (browser), offline sites included. */
 export async function recheckScan(sites: Site[]): Promise<RunInfo[]> {
   const d = await hubDeps();
   return startCloudRuns(d, { passIds: [homePass()], sites, origin: "recheck", adhoc: true, quickCheck: true });
 }
 
-// ---------------------------------------------------------------- reachability check (quick check of active sites)
+// ---------------------------------------------------------------- reachability check
 
-export interface CheckJob { id: string; scope: CheckScope; state: "running" | "done" | "failed" | "cancelled"; startedAt: string; finishedAt?: string; total: number; rows: CheckRow[]; error?: string; runIds?: string[] }
+/** A check result as stored in the job: without the raw browser answer. */
+export type CheckRow = Omit<ReachCheck, "browser">;
+
+export interface CheckJob {
+  id: string;
+  label: string;
+  state: "running" | "done" | "failed" | "cancelled";
+  startedAt: string;
+  finishedAt?: string;
+  total: number;
+  /** In-list site ids, and pasted addresses that are not in the list. */
+  siteIds: string[];
+  adhoc?: string[];
+  rows: CheckRow[];
+  error?: string;
+  /** Scans from the home scanner that confirm offline sites the plain request found answering. */
+  runIds?: string[];
+  confirming?: number;
+  /** Not found in the list and not a valid address. */
+  unknown?: string[];
+}
 const checkFile = () => path.join(SETTINGS.dataDir, "checks", "current.json");
 const cancelFile = () => path.join(SETTINGS.dataDir, "checks", "cancel");
 
@@ -114,6 +135,7 @@ function saveCheck(job: CheckJob) {
   fs.renameSync(tmp, checkFile());
 }
 export function cancelCheck() { fs.mkdirSync(path.dirname(cancelFile()), { recursive: true }); fs.writeFileSync(cancelFile(), new Date().toISOString()); }
+export function checkCounts() { return selectionCounts(loadSites(), loadHealth()); }
 
 /** How the background part runs: by default an asynchronous invocation of the tasks Lambda (or this one). */
 let runner: (id: string) => Promise<void> = async (id) => {
@@ -122,50 +144,70 @@ let runner: (id: string) => Promise<void> = async (id) => {
 };
 export function setCheckRunner(r: (id: string) => Promise<void>) { runner = r; }
 
-export async function startCheck(scope: CheckScope): Promise<CheckJob> {
+/** Start a reachability check of the chosen sites (ids, a preset, a pasted list). */
+export async function startCheck(sel: CheckSelection): Promise<CheckJob> {
   const cur = loadCheck();
   // A check that has not written for 15 minutes died with its invocation.
   if (cur?.state === "running" && Date.now() - fs.statSync(checkFile()).mtimeMs < 15 * 60_000) throw Object.assign(new Error("A check is already running"), { status: 409, job: cur });
-  const dead = deadSiteIds();
-  const sites = loadSites().filter((s) => s.trimbleOwned && (scope === "dead" ? dead.has(s.id) : !dead.has(s.id)));
-  if (!sites.length) throw Object.assign(new Error(scope === "dead" ? "No sites are marked dead." : "No sites to check. Import a site list first."), { status: 400 });
-  const job: CheckJob = { id: new Date().toISOString(), scope, state: "running", startedAt: new Date().toISOString(), total: sites.length, rows: [] };
+  const { sites, label, unknown } = selectSites(sel, loadSites(), loadHealth());
+  if (!sites.length) throw Object.assign(new Error(unknown.length ? `Not in the site list and not an address: ${unknown.join(", ")}` : "No sites match. Import a site list first, or choose other sites."), { status: 400 });
+  const job: CheckJob = {
+    id: new Date().toISOString(), label, state: "running", startedAt: new Date().toISOString(), total: sites.length,
+    siteIds: sites.filter((s) => s.inList !== false).map((s) => s.id), adhoc: sites.filter((s) => s.inList === false).map((s) => s.url), rows: [], unknown,
+  };
   fs.rmSync(cancelFile(), { force: true });
-  if (scope === "dead") {
-    // Dead sites need a browser load to come back: a scan from the home scanner does both.
-    const runs = await recheckScan(sites);
-    job.state = "done"; job.finishedAt = new Date().toISOString(); job.runIds = runs.map((r) => r.id);
-    saveCheck(job);
-    return job;
-  }
   saveCheck(job);
   await runner(job.id);
   return job;
 }
 
-/** The background part: a plain request to each active site, from the hub's network. */
+/**
+ * The background part: a plain request to each site, from the hub's network (no browser there).
+ * No DNS and refused are certain, and recorded. For offline sites anything else is settled by a scan
+ * from the home scanner, which loads them in a browser and brings them back if they work.
+ */
 export async function runCheck(id: string): Promise<CheckJob | null> {
   const job = loadCheck();
   if (!job || job.id !== id || job.state !== "running") return job;
-  const dead = deadSiteIds();
-  const sites = loadSites().filter((s) => s.trimbleOwned && !dead.has(s.id));
+  const all = loadSites();
+  const byId = new Map(all.map((s) => [s.id, s]));
+  const sites = [
+    ...job.siteIds.map((i) => byId.get(i)).filter((s): s is Site => !!s),
+    ...selectSites({ list: job.adhoc ?? [] }, all, {}).sites.filter((s) => s.inList === false),
+  ];
   let lastSave = 0;
+  const trim = ({ browser: _b, ...r }: ReachCheck): CheckRow => r;
   try {
-    const results = await quickCheck(sites, {
+    const results = await checkReachability(sites, {
+      browser: false, record: false,
       cancelled: () => fs.existsSync(cancelFile()),
-      onProgress: (_d, _t, r) => {
-        job.rows.push({ siteId: r.site.id, url: r.site.url, name: r.site.name, at: r.at, detail: r.probe.detail, result: r.skip ? "down" : r.probe.failure ? "no-answer" : "answers", state: "active", failures: 0 });
+      onResult: (c) => {
+        job.rows.push(trim(c));
         if (Date.now() - lastSave > 2000) { lastSave = Date.now(); saveCheck(job); }
       },
     });
     // Health is shared with ingest: apply every check result under its lock.
+    const confirm: Site[] = [];
     await withLock("health", () => {
-      for (const r of results) {
-        const { before, after } = recordEvent(r.site.id, quickCheckEvent(r));
-        const row = job.rows.find((x) => x.siteId === r.site.id);
-        if (row) { row.state = after.state; row.failures = after.failures; row.change = transition(before, after); }
+      const health = loadHealth();
+      for (const c of results) {
+        if (!c.inList) continue;
+        const wasOffline = isOffline(health[c.siteId]);
+        const r = recordCheck(c);
+        const i = job.rows.findIndex((x) => x.siteId === c.siteId);
+        // Only no DNS and refused are certain without a browser; for an offline site anything else
+        // (an answer, a 404, a reset, a timeout) is settled by a browser scan from the home scanner.
+        if (wasOffline && !c.confirmed && byId.get(c.siteId)) {
+          confirm.push(byId.get(c.siteId)!);
+          r.change = `${c.verdict === "down" ? "no page for a plain request" : "answers a plain request"}: confirming with a scan from the home scanner`;
+        }
+        if (i >= 0) job.rows[i] = trim(r);
       }
     });
+    if (confirm.length && !fs.existsSync(cancelFile())) {
+      job.confirming = confirm.length;
+      job.runIds = (await recheckScan(confirm)).map((r) => r.id);
+    }
     job.state = fs.existsSync(cancelFile()) ? "cancelled" : "done";
   } catch (e: any) { job.state = "failed"; job.error = String(e?.message || e); }
   job.finishedAt = new Date().toISOString();

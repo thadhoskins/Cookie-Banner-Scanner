@@ -13,6 +13,7 @@ process.env.OT_CDN_HOSTS = "cdn.cookielaw.test";
 process.env.OT_GEO_HOSTS = "geolocation.onetrust.test";
 process.env.TRACKER_HOSTS_EXTRA = "tracker.test/fbq.js=Test Ads:marketing,tracker.test=Test Analytics:analytics,ads.test=Test Ads:marketing";
 process.env.EGRESS_SERVICES = `onetrust=http://127.0.0.1:${fx.port}/egress/otgeo,ipinfo=http://127.0.0.1:${fx.port}/egress/ipinfo`;
+process.env.IP_ECHO_URL = ""; // offline: no public IP echo in tests
 process.env.SETTLE_MS = "1200";
 process.env.MAX_PAGES = "4";
 // Dead after 2 failures, with no minimum span, so the test needn't wait days.
@@ -247,18 +248,35 @@ test("a pass pauses when the location is wrong, then resumes", async () => {
   assert.equal(r2.state, "done", r2.log.join("\n"));
   assert.equal(r2.completed.length, 2);
   assert.ok(loadLatest().some((s) => s.runId === r.id && s.jurisdiction === "EU"));
+
+  // The structured log has the whole story: the failed and passed location checks with each
+  // service's answer, each site's start and result with timings, and the pause and the end.
+  const { readLogs } = await import("../../scanner/log");
+  const ev = readLogs({ runId: r.id });
+  const checks = ev.filter((e) => e.event === "location.check");
+  assert.equal(checks[0].level, "warn");
+  assert.deepEqual((checks[0].data!.services as any[]).map((x) => x.country), ["US", "US"]);
+  assert.ok((checks[0].data!.services as any[]).every((x) => typeof x.ms === "number" && x.attempts === 1));
+  assert.ok(checks.some((e) => e.level === "info" && e.data!.ok === true));
+  assert.ok(ev.some((e) => e.event === "run.pause" && e.data!.why === "location"));
+  assert.ok(ev.some((e) => e.event === "run.start") && ev.some((e) => e.event === "run.resume"));
+  const done = ev.filter((e) => e.event === "site.done");
+  assert.deepEqual(done.map((e) => e.siteId).sort(), [site("site-a").id, site("site-b").id].sort());
+  assert.ok(done.every((e) => typeof e.ms === "number" && Array.isArray(e.data!.scenarios)));
+  assert.ok(ev.some((e) => e.event === "run.done"));
+  assert.ok(r2.log.some((l) => /WARN Location check: .*needs one of/.test(l)), "the run's own log marks the warning");
 });
 
-test("dead sites: the quick check skips a site that refuses connections, it is marked dead, then a recheck brings it back", async () => {
+test("dead sites: the reachability check skips a site that refuses connections, it is marked dead, then a check brings it back", async () => {
   const health = await import("../../scanner/health");
-  const { checkSites, recheckSite } = await import("../../scanner/quickcheck");
+  const { checkReachability } = await import("../../scanner/reachcheck");
   const flaky = site("flaky");
   fx.geo.country = "DE"; fx.geo.state = "";
   await fx.flaky.set("down");
 
   const r1 = await startPass({ passId: "eu", sites: [flaky, site("site-b")] }).done;
   assert.equal(r1.state, "done", r1.log.join("\n"));
-  assert.ok(r1.log.some((l) => /\[quick check\] .*flaky\.test.* skipped: .*connection refused/.test(l)), r1.log.join("\n"));
+  assert.ok(r1.log.some((l) => /\[reachability\] .*flaky\.test.* skipped, down: .*connection refused/.test(l)), r1.log.join("\n"));
   const skipped = loadLatest().find((s) => s.siteId === flaky.id && s.jurisdiction === "EU")!;
   assert.equal(skipped.runId, r1.id);
   assert.equal(skipped.status, "not-live");
@@ -279,37 +297,54 @@ test("dead sites: the quick check skips a site that refuses connections, it is m
   assert.deepEqual(r3.siteIds, [], "passes skip dead sites");
   assert.ok(r3.log.some((l) => /Skipped 1 site\(s\) marked dead/.test(l)));
 
-  // Still down: the recheck says so and the site stays dead.
-  const still = await recheckSite(flaky);
-  assert.equal(still.back, false);
-  assert.equal(still.health.state, "dead");
+  // Still down: the check says so and the site stays dead.
+  const [still] = await checkReachability([flaky]);
+  assert.equal(still.verdict, "down");
+  assert.equal(still.state, "dead");
 
   // Answers, but with a parked page: the browser load catches it.
   await fx.flaky.set("parked");
-  const parked = await recheckSite(flaky);
-  assert.equal(parked.back, false, parked.detail);
+  const [parked] = await checkReachability([flaky]);
+  assert.equal(parked.verdict, "down", parked.detail);
   assert.match(parked.detail, /Parked/);
-  assert.equal(parked.health.state, "dead");
+  assert.ok(parked.tags.includes("parked"));
+  assert.equal(parked.confirmed, true);
+  assert.equal(parked.state, "dead");
 
-  // Back for real: "Recheck dead sites" restores it.
+  // Back for real: checking the dead list restores it.
   await fx.flaky.set("up");
-  const rows = await checkSites([flaky], "dead");
-  assert.equal(rows[0].result, "back", rows[0].detail);
+  const { selectSites } = await import("../../scanner/reachcheck");
+  const sel = selectSites({ filter: "dead" }, [flaky, site("site-b")], health.loadHealth());
+  assert.deepEqual(sel.sites.map((x) => x.id), [flaky.id]);
+  const [back] = await checkReachability(sel.sites);
+  assert.equal(back.verdict, "live", back.detail);
+  assert.match(back.change ?? "", /^back: restored/);
   assert.equal(health.getHealth(flaky.id).state, "active");
+  assert.equal(health.getHealth(flaky.id).events.at(-1)!.source, "check");
 
-  // Marked dead by hand: a recheck that finds it working leaves it dead; Bring back restores it.
+  // Marked dead by hand: a check that finds it working leaves it dead; Bring back restores it.
   health.setManual(flaky.id, "mark-dead", "retired");
-  const manual = await recheckSite(flaky);
-  assert.equal(manual.back, true);
-  assert.equal(manual.restored, false);
-  assert.equal(manual.health.state, "dead");
+  const [manual] = await checkReachability([flaky]);
+  assert.equal(manual.verdict, "live");
+  assert.equal(manual.state, "dead");
+  assert.match(manual.change ?? "", /Bring back/);
   assert.equal(health.setManual(flaky.id, "restore").state, "active");
 
-  // The quick check on its own (the "Check reachability" button) counts refused as a failure.
+  // A compliance scan can skip the check: the site is scanned in full.
+  // (site-b, so flaky.test keeps its not-live result for the next test.)
+  const r4 = await startPass({ passId: "eu", sites: [site("site-b")], reachabilityCheck: false }).done;
+  assert.ok(!r4.log.some((l) => /\[reachability\]|reach\./.test(l)), "no check when it is turned off");
+  const scanned = loadLatest().find((x) => x.siteId === site("site-b").id && x.jurisdiction === "EU")!;
+  assert.equal(scanned.runId, r4.id);
+  assert.equal(scanned.quickCheck, undefined);
+  assert.ok(scanned.scenarios.length > 0, "a full scan");
+
+  // The check on its own counts down as a failure (the next test relies on one failure).
   await fx.flaky.set("down");
-  const quick = await checkSites([flaky, site("site-b")], "active");
-  assert.deepEqual(quick.map((r) => [r.siteId === flaky.id ? "flaky" : "b", r.result]).sort(), [["b", "answers"], ["flaky", "down"]]);
+  const both = await checkReachability([flaky, site("site-b")]);
+  assert.deepEqual(both.map((r) => [r.siteId === flaky.id ? "flaky" : "b", r.verdict]).sort(), [["b", "live"], ["flaky", "down"]]);
   assert.equal(health.getHealth(flaky.id).state, "failing");
+  assert.equal(health.getHealth(flaky.id).failures, 1);
   await fx.flaky.set("up");
 });
 
@@ -386,6 +421,27 @@ test("the API pages long lists and hides offline sites by default (Sites, Site l
     assert.ok(runs.total >= 3 && runs.rows.length <= 25);
     const hist = await get(`/api/sites/${site("site-a").id}/history?page=0&size=25`);
     assert.ok(hist.total >= 1 && hist.rows[0].runId);
+
+    // Reachability check on its own: preset counts, a pasted list (one listed site, one not), one site.
+    const post = async (p: string, body: unknown) => { const r = await fetch(base + p, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() as any }; };
+    const before = await get("/api/reachability/check");
+    assert.equal(before.counts.offline, 1, JSON.stringify(before.counts));
+    assert.ok(before.counts.all >= 2 && before.counts.online === before.counts.all - 1);
+    const started = await post("/api/reachability/check", { list: `${site("site-b").url}\nnot-listed.invalid` });
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    assert.equal(started.body.job.total, 2);
+    let job = started.body.job;
+    for (let i = 0; i < 120 && job.state === "running"; i++) { await new Promise((r) => setTimeout(r, 500)); job = (await get("/api/reachability/check")).job; }
+    assert.equal(job.state, "done", JSON.stringify(job));
+    const byUrl = Object.fromEntries(job.rows.map((r: any) => [r.inList ? r.siteId : "adhoc", r]));
+    assert.equal(byUrl[site("site-b").id].verdict, "live", JSON.stringify(job.rows));
+    assert.equal(byUrl.adhoc.verdict, "down");
+    assert.equal(byUrl.adhoc.inList, false);
+    assert.equal((await post("/api/reachability/check", { list: "not a host" })).status, 400);
+    const one = await post(`/api/sites/${site("site-b").id}/check`, {});
+    assert.equal(one.status, 200, JSON.stringify(one.body));
+    assert.equal(one.body.check.verdict, "live");
+    assert.equal(one.body.health.events.at(-1).source, "check");
   } finally {
     server.kill();
   }
