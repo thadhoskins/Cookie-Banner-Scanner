@@ -22,4 +22,4 @@ npm test
 npm run dev
 ```
 
-Load websites, review the monthly schedule, then schedule the scans. Spreading the first run is on by default so the sites do not all scan on the same day. Scanner region is East US or North Europe.
+Load websites, review the monthly schedule, then schedule the scans. Spreading the first run is on by default and evenly distributes selected sites across the next 7 days. Schedules are sent in batches of at most 5 domains (OneTrust’s per-request limit). Use the list filter to show only sites that still need a schedule, or only sites just set up in this session (for manual batches). Scanner region is East US or North Europe.

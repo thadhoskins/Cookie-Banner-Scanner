@@ -13,6 +13,10 @@ export type Website = {
   status: string;
   lastScannedDate: string | null;
   scheduledDateOfNextScan: string | null;
+  /** Present only when OneTrust includes it on the list response (often omitted). */
+  intervalType: string | null;
+  /** Present only when OneTrust includes it on the list response (often omitted). */
+  timeInterval: number | null;
   orgName: string;
   externalOrgId: string;
 };
@@ -137,6 +141,19 @@ function optionalDate(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function optionalIntervalType(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim().toUpperCase() : null;
+}
+
+function optionalTimeInterval(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 export async function listWebsites(config: OneTrustConfig, fetchImpl: typeof fetch = fetch): Promise<Website[]> {
   const token = await accessToken(config, fetchImpl);
   const websites: Website[] = [];
@@ -166,6 +183,8 @@ export async function listWebsites(config: OneTrustConfig, fetchImpl: typeof fet
         status: textField(row.status),
         lastScannedDate: optionalDate(row.lastScannedDate),
         scheduledDateOfNextScan: optionalDate(row.scheduledDateOfNextScan),
+        intervalType: optionalIntervalType(row.intervalType),
+        timeInterval: optionalTimeInterval(row.timeInterval),
         orgName: textField(row.orgName),
         externalOrgId: textField(row.externalOrgId),
       });
@@ -176,7 +195,8 @@ export async function listWebsites(config: OneTrustConfig, fetchImpl: typeof fet
   return websites;
 }
 
-const SCHEDULE_BATCH = 50;
+/** OneTrust rejects more than 5 domains per schedule request. */
+const SCHEDULE_BATCH = 5;
 
 export async function scheduleWebsites(
   config: OneTrustConfig,
@@ -235,7 +255,7 @@ export async function scheduleWebsites(
       if (typeof record.entityId === "string") byId.set(record.entityId.toLowerCase(), record);
     }
     for (const item of batch) {
-      const row = byId.get(item.domainId);
+      const row = byId.get(item.domainId.toLowerCase());
       outcomes.push({
         domainId: item.domainId,
         domainName: names.get(item.domainId) ?? item.domainId,

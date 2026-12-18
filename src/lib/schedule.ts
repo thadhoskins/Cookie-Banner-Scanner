@@ -32,9 +32,19 @@ export function isScanRegion(value: unknown): value is ScanRegion {
   return value === "eastus" || value === "northeurope";
 }
 
-export function staggeredScanDate(index: number, now: Date): string {
+/** First runs are spread across this many days when stagger is on. */
+export const STAGGER_DAYS = 7;
+
+/**
+ * Place `index` of `total` selected sites evenly across the next `STAGGER_DAYS` days
+ * (starting tomorrow 09:00 UTC). Count drives the spacing so a small batch still
+ * covers the week instead of stacking on day zero.
+ */
+export function staggeredScanDate(index: number, total: number, now: Date): string {
+  const count = Math.max(total, 1);
+  const dayOffset = Math.min(STAGGER_DAYS - 1, Math.floor((index * STAGGER_DAYS) / count));
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 9, 0, 0));
-  start.setUTCDate(start.getUTCDate() + (index % 28));
+  start.setUTCDate(start.getUTCDate() + dayOffset);
   return start.toISOString().slice(0, 19);
 }
 
@@ -43,6 +53,7 @@ export function buildSchedulePayload(
   options: { geoLocation: ScanRegion; stagger: boolean; emailRecipient: string; now?: Date },
 ): SchedulePayloadItem[] {
   const now = options.now ?? new Date();
+  const total = domains.length;
   return domains.map((domain, index) => {
     const item: SchedulePayloadItem = {
       domainId: domain.domainId,
@@ -50,10 +61,24 @@ export function buildSchedulePayload(
       intervalType: "MONTH",
       timeInterval: 1,
     };
-    if (options.stagger) item.nextScanDate = staggeredScanDate(index, now);
+    if (options.stagger) item.nextScanDate = staggeredScanDate(index, total, now);
     if (options.emailRecipient) item.emailRecipient = options.emailRecipient;
     return item;
   });
+}
+
+/** True when the site has no next scan, or reports an interval other than one scan per month. */
+export function needsMonthlySchedule(site: {
+  scheduledDateOfNextScan: string | null;
+  intervalType?: string | null;
+  timeInterval?: number | null;
+}): boolean {
+  if (!site.scheduledDateOfNextScan) return true;
+  const hasInterval =
+    (typeof site.intervalType === "string" && site.intervalType.length > 0) ||
+    (typeof site.timeInterval === "number" && Number.isFinite(site.timeInterval));
+  if (!hasInterval) return false;
+  return !(site.intervalType === "MONTH" && site.timeInterval === 1);
 }
 
 function cleanName(value: unknown, fallback: string): string {

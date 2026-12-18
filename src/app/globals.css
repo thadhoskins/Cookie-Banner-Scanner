@@ -160,6 +160,45 @@ tr.selected td { background: #f3faf6; }
 .summary { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; color: var(--muted); font-size: 14px; margin: 0 0 10px; }
 .summary .check { min-height: 0; color: var(--ink); font-size: 14px; }
 
+.filters {
+  display: grid;
+  grid-template-columns: 280px 1fr auto;
+  gap: 16px;
+  align-items: end;
+  margin: 0 0 12px;
+}
+
+.flags { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+
+.flag {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.flag.inline { margin-left: 8px; vertical-align: middle; }
+
+.flag.just {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.flag.needs {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.flag.muted {
+  background: #eeeae2;
+  color: var(--muted);
+  font-weight: 500;
+}
+
 .review { padding: 16px 18px; margin-top: 16px; }
 
 .review h2 { margin: 0 0 8px; font-size: 18px; }
@@ -181,8 +220,8 @@ tr.selected td { background: #f3faf6; }
 }
 
 @media (max-width: 800px) {
-  .masthead, .controls, .dock, .review dl { display: block; }
-  .controls > * { margin-bottom: 12px; }
+  .masthead, .controls, .filters, .dock, .review dl { display: block; }
+  .controls > *, .filters > * { margin-bottom: 12px; }
   .pill { margin-top: 12px; }
   .dock .actions { justify-content: stretch; }
   .dock .button { width: 100%; margin-top: 8px; }
