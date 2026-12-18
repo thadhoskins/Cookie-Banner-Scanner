@@ -62,6 +62,11 @@ async function frontEnd() {
     const r = rescoreAll();
     console.log(`Re-scored ${r.files} stored scan(s) with rules ${RULE_SET_VERSION}.`);
   }
+  // Sites that already have the failures for "dead" (from before the rule changed) are dead now.
+  const { reapplyRules, healthRules } = await import("./scanner/health");
+  const dead = reapplyRules();
+  if (dead.length) logger.info("health.rules", `Marked ${dead.length} site(s) dead: ${healthRules().failures}+ failed scans or checks in a row`, { data: { sites: dead } });
+  if (process.env.DEAD_AFTER_DAYS) logger.warn("config.ignored", "DEAD_AFTER_DAYS is no longer used: a site is marked dead after DEAD_AFTER_FAILURES failures in a row, however long that took.");
 }
 
 await frontEnd();

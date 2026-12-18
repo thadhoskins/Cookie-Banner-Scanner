@@ -148,7 +148,7 @@ function StatusBadge({ status }: { status?: Status }) {
   );
 }
 /** Dead / failing marker; nothing for an active site. */
-type HealthRulesT = { failures: number; days: number; offline?: number };
+type HealthRulesT = { failures: number; offline?: number };
 const isOffline = (h?: Health, rules?: HealthRulesT) => !!h && (h.state === "dead" || h.failures >= (rules?.offline ?? 3));
 const OFFLINE_HELP = (rules?: HealthRulesT) => `Offline: the site failed to load ${rules?.offline ?? 3} scans or checks in a row. Sites and Site list hide offline sites unless you choose to show them. It stays offline until a scan or check reaches it again.`;
 
@@ -162,9 +162,9 @@ function OnlineSelect({ value, onChange, all, offline }: { value: string; onChan
 function HealthBadge({ h, rules }: { h?: Health; rules?: HealthRulesT }) {
   if (!h || h.state === "active") return null;
   if (h.state === "dead") return <span title={h.deadReason} className="inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-white whitespace-nowrap"><Ban size={11} aria-hidden /> Dead{h.deadBy === "manual" ? " (by hand)" : ""}</span>;
-  if (isOffline(h, rules)) return <span title={`${OFFLINE_HELP(rules)} Failed ${h.failures} time(s) in a row${h.firstFailureAt ? ` since ${fmtDate(h.firstFailureAt)}` : ""}; marked dead after ${rules?.failures ?? 3}${(rules?.days ?? 2) > 0 ? ` over ${rules?.days ?? 2}+ days` : ""}.`}
+  if (isOffline(h, rules)) return <span title={`${OFFLINE_HELP(rules)} Failed ${h.failures} time(s) in a row${h.firstFailureAt ? ` since ${fmtDate(h.firstFailureAt)}` : ""}; marked dead after ${rules?.failures ?? 3}.`}
     className="inline-flex items-center gap-1 rounded-full bg-zinc-200 px-2 py-0.5 text-[11px] font-medium text-zinc-700 whitespace-nowrap"><WifiOff size={11} aria-hidden /> Offline</span>;
-  return <span title={`Failed ${h.failures} time(s) in a row${h.firstFailureAt ? ` since ${fmtDate(h.firstFailureAt)}` : ""}. Tagged offline after ${rules?.offline ?? 3}, marked dead after ${rules?.failures ?? 3}${(rules?.days ?? 2) > 0 ? ` over ${rules?.days ?? 2}+ days` : ""}.`}
+  return <span title={`Failed ${h.failures} time(s) in a row${h.firstFailureAt ? ` since ${fmtDate(h.firstFailureAt)}` : ""}. Tagged offline after ${rules?.offline ?? 3}, marked dead after ${rules?.failures ?? 3}.`}
     className="inline-flex items-center gap-1 rounded-full bg-[#fff4d6] px-2 py-0.5 text-[11px] font-medium text-[#7a5200] ring-1 ring-[#e8c46b] whitespace-nowrap"><AlertTriangle size={11} aria-hidden /> Failing {h.failures} of {rules?.failures ?? 3}</span>;
 }
 
@@ -660,7 +660,7 @@ function HealthPanel({ meta, siteId, onChange }: { meta: Meta; siteId: string; o
   const h = useLoad<Health>(`/api/sites/${encodeURIComponent(siteId)}/health`);
   const [busy, setBusy] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const rules = meta.settings.dead ?? { failures: 3, days: 2 };
+  const rules = meta.settings.dead ?? { failures: 3 };
   const act = async (what: string, fn: () => Promise<string>) => {
     setBusy(what); setMsg(null);
     try { setMsg({ ok: true, text: await fn() }); } catch (e: any) { setMsg({ ok: false, text: e.message }); }
@@ -691,7 +691,7 @@ function HealthPanel({ meta, siteId, onChange }: { meta: Meta; siteId: string; o
         {d.state === "active" ? <span className="text-xs text-zinc-600">Active{d.lastOkAt ? ` · last answered ${fmtDate(d.lastOkAt)}` : ""}{d.restoredAt ? ` · brought back ${fmtDate(d.restoredAt)}` : ""}</span>
           : <HealthBadge h={d} rules={rules} />}
         {d.state === "dead" && <span className="text-xs text-zinc-700">since {fmtDate(d.deadSince)}. Passes skip this site.</span>}
-        {d.state === "failing" && <span className="text-xs text-zinc-700">since {fmtDate(d.firstFailureAt)}. Marked dead after {rules.failures} failures in a row{rules.days > 0 ? ` over ${rules.days}+ days` : ""}.</span>}
+        {d.state === "failing" && <span className="text-xs text-zinc-700">since {fmtDate(d.firstFailureAt)}. Marked dead at {rules.failures} failures in a row.</span>}
         <span className="ml-auto flex flex-wrap gap-2">
           {(meta.localMode || meta.cloud) && <button type="button" className={btn} disabled={!!busy} onClick={recheck} title={meta.cloud ? "A plain request from the hub; if the site is offline and that doesn't settle it, a scan from the home scanner. Brings back an offline or dead site that works." : "A plain request, then a browser load of the start page: live, redirected, blocked or down. Brings back an offline or dead site that works."}>
             <RefreshCw size={12} className={busy === "recheck" ? "animate-spin" : ""} /> {busy === "recheck" ? "Checking…" : "Check reachability"}</button>}
@@ -1317,7 +1317,7 @@ function RunsView({ meta }: { meta: Meta }) {
 
 type ReachGroup = "list" | "dead" | "offline" | "blocked" | "other";
 interface ReachLocation { redirects?: Hop[]; jurisdiction: string; reachable: boolean; tags: string[]; reason?: string; status?: number; finalUrl?: string; finishedAt: string; runId: string }
-interface ReachRow { health?: Health; key: string; source: "scan" | "list" | "inventory"; siteId?: string; url: string; host: string; name: string; organization: string; owners: string[]; tags: string[]; groups: ReachGroup[]; reason: string; locations: ReachLocation[]; lastChecked?: string; row?: number }
+interface ReachRow { health?: Health & { failedTotal?: number; recorded?: number }; key: string; source: "scan" | "list" | "inventory"; siteId?: string; url: string; host: string; name: string; organization: string; owners: string[]; tags: string[]; groups: ReachGroup[]; reason: string; locations: ReachLocation[]; lastChecked?: string; row?: number }
 interface ReachReport { rows: ReachRow[]; notScanned: number; listSize: number; tags: Record<string, { label: string; group: ReachGroup; help: string }>; groups: Record<ReachGroup, { label: string; help: string }> }
 const GROUP_CLS: Record<ReachGroup, string> = {
   list: "bg-violet-50 text-violet-800 ring-violet-200",
@@ -1374,7 +1374,7 @@ function ReachabilityChecks({ meta, onFinished }: { meta: Meta; onFinished: () =
     catch (e: any) { setErr(e.message); }
   };
   const pastedList = pasted.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
-  const rules = meta.settings.dead ?? { failures: 3, days: 2 };
+  const rules = meta.settings.dead ?? { failures: 3 };
   const can = !!(meta.localMode || meta.cloud) && !running;
   const byVerdict = job ? job.rows.reduce<Partial<Record<Verdict, number>>>((m, r) => ((m[r.verdict] = (m[r.verdict] ?? 0) + 1), m), {}) : {};
   const changed = job ? job.rows.filter((r) => r.change).length : 0;
@@ -1406,7 +1406,7 @@ function ReachabilityChecks({ meta, onFinished }: { meta: Meta; onFinished: () =
         <p className="text-xs text-zinc-600">
           One plain request to each site, then a browser load of the start page{meta.cloud ? " (in the cloud the hub sends the plain request; offline sites it can't settle are confirmed by a scan from the home scanner)" : ""}.
           Results count toward site health: down counts a failure; live, redirected and blocked count as working and bring an offline or dead site back.
-          A site is offline after {meta.settings.dead?.offline ?? 3} failures in a row and dead after {rules.failures}{rules.days > 0 ? ` spread over at least ${rules.days} day${rules.days === 1 ? "" : "s"}` : ""}.
+          A site is offline after {meta.settings.dead?.offline ?? 3} failures in a row and dead at {rules.failures} failures in a row.
           Scans can run the same check first (the "Check reachability first" box).
         </p>
         <div className="flex flex-wrap items-center gap-2">
@@ -1466,6 +1466,19 @@ function ReachabilityChecks({ meta, onFinished }: { meta: Meta; onFinished: () =
 
 const healthText = (h?: Health, rules?: HealthRulesT) =>
   !h || h.state === "active" ? "Active" : h.state === "dead" ? `Dead since ${fmtDate(h.deadSince)}${h.deadBy === "manual" ? " (by hand)" : ""}` : `${isOffline(h, rules) ? "Offline · " : ""}Failing ${h.failures} of ${rules?.failures ?? 3}`;
+
+/** Failed scans and checks: in a row (what marks a site offline and dead), and among the recent ones. */
+function FailedScans({ h, rules }: { h?: Health & { failedTotal?: number; recorded?: number }; rules?: HealthRulesT }) {
+  const n = h?.failures ?? 0;
+  const limit = rules?.failures ?? 3;
+  const cls = h?.state === "dead" ? "text-zinc-800" : n >= (rules?.offline ?? 3) ? "text-[#a12324]" : n > 0 ? "text-[#7a5200]" : "text-zinc-500";
+  return (
+    <span title={`${n} failed scan(s) or check(s) in a row since the last success. Offline at ${rules?.offline ?? 3}, dead at ${limit}.${h?.recorded ? ` ${h.failedTotal ?? 0} of the last ${h.recorded} scans and checks failed.` : ""}`}>
+      <span className={`font-semibold tabular-nums ${cls}`}>{n}</span> <span className="text-zinc-500">in a row</span>
+      {!!h?.recorded && <div className="mt-0.5 text-[11px] text-zinc-500">{h.failedTotal ?? 0} of last {h.recorded}</div>}
+    </span>
+  );
+}
 
 function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void }) {
   const [hs, setHs] = useState<"" | "active" | "failing" | "dead">("");
@@ -1540,6 +1553,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                   <Th label="Site" k="site" sort={sort} setSort={setSort} />
                   <Th label="Organization" k="org" sort={sort} setSort={setSort} />
                   <Th label="Status" k="health" sort={sort} setSort={setSort} />
+                  <Th label="Failed scans" k="failures" sort={sort} setSort={setSort} />
                   <Th label="Tags" k="group" sort={sort} setSort={setSort} />
                   <th className="px-3 py-2 text-left text-xs font-semibold text-zinc-600">By location</th>
                   <th className="px-3 py-2 text-left text-xs font-semibold text-zinc-600">Details</th>
@@ -1569,6 +1583,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                           : r.health?.state && r.health.state !== "active" ? <><HealthBadge h={r.health} rules={meta.settings.dead} /><div className="mt-0.5 text-[11px] text-zinc-500">{r.health.state === "dead" ? `since ${fmtDate(r.health.deadSince)}` : `since ${fmtDate(r.health.firstFailureAt)}`}</div></>
                           : r.health?.restoredAt && r.health.restoredAt > (r.lastChecked ?? "") ? <span className="text-[#006c10]" title="A recheck or someone brought it back after this scan. The next pass scans it again.">Back {fmtDate(r.health.restoredAt)}<div className="text-[11px] text-zinc-500">not rescanned yet</div></span>
                           : <span className="text-zinc-600">{healthText(r.health, meta.settings.dead)}</span>}</td>
+                        <td className="px-3 py-2 text-xs whitespace-nowrap">{r.source !== "scan" ? <span className="text-zinc-400">—</span> : <FailedScans h={r.health} rules={meta.settings.dead} />}</td>
                         <td className="px-3 py-2"><div className="flex max-w-xs flex-wrap gap-1">{r.tags.map((t) => <TagChip key={t} tag={t} info={T[t]} on={tags.includes(t)} onClick={() => toggle(t)} />)}</div></td>
                         <td className="px-3 py-2 text-xs">
                           {r.locations.length === 0 ? <span className="text-zinc-400">not scanned</span> : r.locations.map((l) => (
@@ -1583,7 +1598,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                       </tr>
                       {chains.size > 0 && (
                         <tr className={`border-b border-zinc-100 ${rowCls}`} onClick={open}>
-                          <td colSpan={7} className="px-3 pb-2.5 pt-0">
+                          <td colSpan={8} className="px-3 pb-2.5 pt-0">
                             {[...chains.values()].map((c, i) => (
                               <div key={i} className="rounded bg-zinc-50 px-2 py-1.5 text-xs text-zinc-700">
                                 <div className="mb-0.5 text-[11px] text-zinc-500">Redirect chain{r.locations.length > 1 ? ` (${c.where.join(", ")})` : ""}</div>
@@ -1596,7 +1611,7 @@ function UnreachableView({ meta, go }: { meta: Meta; go: (to: string) => void })
                     </Fragment>
                   );
                 })}
-                {res.data.total === 0 && <tr><td colSpan={7} className="px-3 py-4 text-sm text-zinc-500">Nothing matches these filters.</td></tr>}
+                {res.data.total === 0 && <tr><td colSpan={8} className="px-3 py-4 text-sm text-zinc-500">Nothing matches these filters.</td></tr>}
               </tbody>
             </table>
             {pg.bottomPager}

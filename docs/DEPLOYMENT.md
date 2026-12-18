@@ -1057,8 +1057,7 @@ You can add or override these through `hubEnvironment`:
 | Name | Default | Meaning |
 |---|---|---|
 | `STATUS_MODE` | `all` | `confirmed`: count only confirmed findings in site status by default. |
-| `DEAD_AFTER_FAILURES` | 3 | Failures before a site is marked dead… |
-| `DEAD_AFTER_DAYS` | 2 | …spread over at least this many days. |
+| `DEAD_AFTER_FAILURES` | 3 | Failures in a row that mark a site dead, however long they took. (`DEAD_AFTER_DAYS` is no longer used.) |
 | `OFFLINE_AFTER_FAILURES` | 3 | Failures in a row before a site counts as offline. |
 | `JOB_TTL_HOURS` | 72 | Jobs expire this long after they are sent. |
 | `DARK_PATTERN_CHECKS` | `true` | Banner design checks. Sent with each job, so set it here, not on the scanners. |

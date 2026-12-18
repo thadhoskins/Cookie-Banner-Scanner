@@ -38,7 +38,7 @@ should be confirmed or overridden.
 | Crawl size | **Configurable** globally and per site; **default 10 pages** (§5.1a). |
 | Hosting | **AWS, serverless and cost-optimized** (§3): static dashboard on S3 + CloudFront, API on API Gateway + Lambda, EFS + S3 storage (v0.19; DynamoDB in the original design), and regional scanners on Fargate Spot that scale to zero. Deployment guide: [`DEPLOYMENT.md`](DEPLOYMENT.md). About **$10/month idle** and **$20–40/month with weekly sweeps** of 500 sites as built (v0.19; the NAT for the hub functions is most of the idle cost). |
 | Retention | **Indefinite** for results and evidence (§9). |
-| Dead sites | **Marked dead after repeated failed scans** (default 3 in a row over 2+ days), **not deleted**. Passes skip them. A recheck, for one site or all, restores those that work again. People can mark a site dead by hand (§5.6a). |
+| Dead sites | **Marked dead after repeated failed scans** (default 3 in a row), **not deleted**. Passes skip them. A reachability check that finds one working brings it back. People can mark a site dead by hand (§5.6a). |
 | Offline sites | **Tagged offline after 3 failed scans or checks in a row** (unreachable; `OFFLINE_AFTER_FAILURES`), with no minimum span. Dead sites are offline too. Sites and Site list **hide offline sites by default**, with a Show filter for online, offline or all. Offline sites are still scanned; one success brings them back (§5.6a). |
 | Scan frequency | **Set from per-site cost** (§5.7): about **$0.01 of compute per site per full scan**, so cost isn't the limit; traffic impact is. |
 
@@ -905,9 +905,12 @@ A success resets the count. Because every location's scan adds events, a site th
 from one location breaks the run, so geo-blocking alone never marks a site dead.
 
 **State.** `active`, then `failing` (1 or more failures in a row), then `dead` after
-`DEAD_AFTER_FAILURES` (3) failures spanning at least `DEAD_AFTER_DAYS` (2) days. Requiring
-the days as well as the count matters: three passes run on the same day, so a one-day
-outage would otherwise mark a site dead. Dead sites are not deleted. Passes skip them
+`DEAD_AFTER_FAILURES` (3) failures in a row, however long they took. (An earlier rule also
+required the failures to span 2+ days; it let sites pile up failures without being marked
+dead, so it was dropped. Records over the limit are read as dead, and saved that way at
+start-up.) Because any success resets the count, and every location adds events, a one-day
+outage seen from every location can now mark a site dead; the next check or scan that
+reaches it brings it back. Dead sites are not deleted. Passes skip them
 (unless picked one by one), and the Sites list hides them by default. A person can mark a
 site dead by hand, with a note.
 

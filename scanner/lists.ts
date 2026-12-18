@@ -148,7 +148,9 @@ export function queryUnreachable(rows: UnreachableRow[], q: Query) {
   });
   const [k, d] = sortOf(q, "group");
   const v = (r: UnreachableRow): string | number => k === "site" ? (r.url || r.name) : k === "org" ? (r.organization || "~") : k === "tags" ? -r.tags.length
-    : k === "last" ? -Date.parse(r.lastChecked ?? "1970") : k === "health" ? ({ dead: 0, failing: 1, active: 2 }[r.health?.state ?? "active"] * 100 - (r.health?.failures ?? 0))
+    : k === "last" ? -Date.parse(r.lastChecked ?? "1970")
+    : k === "failures" ? -((r.health?.failures ?? 0) * 1000 + (r.health?.failedTotal ?? 0))
+    : k === "health" ? ({ dead: 0, failing: 1, active: 2 }[r.health?.state ?? "active"] * 100 - (r.health?.failures ?? 0))
     : Math.min(...r.groups.map((g) => GROUP_ORDER.indexOf(g)));
   filtered.sort(byKey(v, (r) => r.url || r.name, d));
   const tagCounts: Record<string, number> = {};

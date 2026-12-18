@@ -13,6 +13,15 @@ npm version minor --no-git-tag-version
 
 (`patch` or `major` instead of `minor` as fits.) Commit both files with the change.
 
+## 0.6.0 — 2026-12-18
+
+- **Dead after 3 failures in a row, full stop.** The rule no longer also requires the failures
+  to span 2+ days, which let sites pile up failures ("5 of 3") without being marked dead.
+  `DEAD_AFTER_DAYS` is no longer used. Sites already at or over the limit are marked dead when
+  the server starts (and read that way in the cloud).
+- **Unreachable tab: a Failed scans column**, sortable: each site's failed scans and checks in a
+  row, and how many of its last ones failed. The CSV export has the same numbers.
+
 ## 0.5.0 — 2026-12-18
 
 - **One reachability check** replaces the quick check, "Check reachability" and "Recheck".

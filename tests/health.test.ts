@@ -13,26 +13,40 @@ const { buildUnreachable } = await import("../scanner/reachability");
 import type { SiteScan } from "../scanner/types";
 import type { HealthEvent, HealthSource } from "../scanner/health";
 
-const rules = { failures: 3, days: 2 };
+const rules = { failures: 3 };
 const fail = (at: string, tags = ["dns"] as HealthEvent["tags"]): HealthEvent => ({ at, source: "scan", outcome: "fail", tags, detail: "name does not resolve" });
 const ok = (at: string, source: HealthSource = "scan"): HealthEvent => ({ at, source, outcome: "ok", tags: [] });
 const run = (events: HealthEvent[], start = h.newHealth("s")) => events.reduce((x, e) => h.applyEvent(x, e, rules), start);
 
-test("three failures on one day: failing, not dead", () => {
-  const x = run([fail("2026-12-01T08:00:00Z"), fail("2026-12-01T09:00:00Z"), fail("2026-12-01T10:00:00Z")]);
-  assert.equal(x.state, "failing");
-  assert.equal(x.failures, 3);
-});
-
-test("three failures in a row over two days: dead; a success restores it", () => {
-  const x = run([fail("2026-12-01T08:00:00Z"), fail("2026-12-02T08:00:00Z"), fail("2026-12-03T08:00:00Z")]);
+test("two failures: failing; the third in a row marks it dead, even on the same day", () => {
+  const two = run([fail("2026-12-01T08:00:00Z"), fail("2026-12-01T09:00:00Z")]);
+  assert.equal(two.state, "failing");
+  assert.equal(two.failures, 2);
+  const x = h.applyEvent(two, fail("2026-12-01T10:00:00Z"), rules);
   assert.equal(x.state, "dead");
+  assert.equal(x.failures, 3);
   assert.equal(x.deadBy, "auto");
+  assert.equal(x.deadSince, "2026-12-01T10:00:00Z");
   assert.match(x.deadReason!, /3 failed scans\/checks in a row since 2026-12-01/);
-  const y = h.applyEvent(x, ok("2026-12-04T08:00:00Z", "recheck"), rules);
+  const more = h.applyEvent(x, fail("2026-12-02T10:00:00Z"), rules);
+  assert.equal(more.state, "dead");
+  assert.equal(more.deadSince, "2026-12-01T10:00:00Z", "more failures keep it dead, from the first time");
+  const y = h.applyEvent(more, ok("2026-12-04T08:00:00Z", "check"), rules);
   assert.equal(y.state, "active");
   assert.equal(y.failures, 0);
   assert.equal(y.restoredAt, "2026-12-04T08:00:00Z");
+});
+
+test("records over the limit from before the rule changed are dead when read", () => {
+  // Stored by the old rule (3 failures over 2+ days): 5 failures in a row, still "failing".
+  const old = { ...run([fail("2026-12-01T08:00:00Z"), fail("2026-12-01T09:00:00Z")]), state: "failing" as const, failures: 5, lastFailureAt: "2026-12-01T12:00:00Z" };
+  const x = h.applyRules(old, rules);
+  assert.equal(x.state, "dead");
+  assert.equal(x.deadSince, "2026-12-01T12:00:00Z");
+  assert.match(x.deadReason!, /5 failed scans\/checks in a row/);
+  assert.equal(h.applyRules({ ...old, failures: 2 }, rules).state, "failing");
+  const manual = h.applyManual(h.newHealth("s"), "mark-dead", "retired");
+  assert.equal(h.applyRules(manual, rules), manual, "dead records are left alone");
 });
 
 test("a success in between resets the count (reachable from another location means not dead)", () => {
@@ -48,7 +62,7 @@ test("neutral events change nothing; marked dead by hand stays dead until brough
   const m = h.applyManual(h.newHealth("s"), "mark-dead", "retired", "2026-12-01T08:00:00Z");
   assert.equal(m.state, "dead");
   assert.equal(m.deadBy, "manual");
-  assert.equal(h.applyEvent(m, ok("2026-12-02T08:00:00Z", "recheck"), rules).state, "dead");
+  assert.equal(h.applyEvent(m, ok("2026-12-02T08:00:00Z", "check"), rules).state, "dead");
   const back = h.applyManual(m, "restore", undefined, "2026-12-03T08:00:00Z");
   assert.equal(back.state, "active");
   assert.equal(back.deadReason, undefined);
@@ -151,4 +165,34 @@ test("offline: 3 failed scans or checks in a row (the default), or dead; one suc
   assert.equal(h.isOffline({ state: "active", failures: 0 }), false);
   assert.equal(h.isOffline({ state: "failing", failures: 2 }, 2), true);
   assert.equal(h.healthRules().offline, 3);
+});
+
+test("stored records over the limit read as dead, and start-up saves them that way", () => {
+  const f = path.join(process.env.DATA_DIR!, "sites", "health.json");
+  const all = h.loadHealth();
+  all["old-five"] = { siteId: "old-five", state: "failing", failures: 5, firstFailureAt: "2026-12-01T08:00:00Z", lastFailureAt: "2026-12-01T12:00:00Z", events: [fail("2026-12-01T12:00:00Z")] };
+  all["old-one"] = { siteId: "old-one", state: "failing", failures: 1, events: [] };
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, JSON.stringify(all));
+  assert.equal(h.getHealth("old-five").state, "dead", "read through the current rule");
+  assert.ok(h.deadSiteIds().has("old-five"));
+  assert.deepEqual(h.reapplyRules(), [{ siteId: "old-five", failures: 5 }]);
+  assert.equal(JSON.parse(fs.readFileSync(f, "utf8"))["old-five"].state, "dead", "saved");
+  assert.equal(h.getHealth("old-one").state, "failing");
+  assert.deepEqual(h.reapplyRules(), [], "nothing left to change");
+});
+
+test("the Unreachable report shows failed scans: in a row and among the recent ones; sortable", async () => {
+  const { queryUnreachable } = await import("../scanner/lists");
+  const mk = (id: string) => ({ id, url: `https://${id}.example.com/`, host: `${id}.example.com`, name: id, businessUnit: "", ownerNames: [], trimbleOwned: true }) as any;
+  const two = run([fail("2026-12-01T08:00:00Z"), ok("2026-12-01T09:00:00Z"), fail("2026-12-02T08:00:00Z"), fail("2026-12-03T08:00:00Z")]);
+  const one = run([fail("2026-12-03T08:00:00Z")]);
+  const down = (siteId: string) => scan({ live: false, reason: "name does not resolve" }, { siteId });
+  const rep = buildUnreachable([mk("two"), mk("one")], [down("two"), down("one")], [], { two, one });
+  const row = rep.rows.find((r) => r.siteId === "two")!;
+  assert.equal(row.health!.failures, 2);
+  assert.equal(row.health!.failedTotal, 3);
+  assert.equal(row.health!.recorded, 4);
+  const sorted = queryUnreachable(rep.rows, { sort: "failures", dir: "1" } as any).filtered.map((r) => r.siteId);
+  assert.deepEqual(sorted, ["two", "one"], "most failures in a row first");
 });

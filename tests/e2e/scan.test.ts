@@ -18,7 +18,6 @@ process.env.SETTLE_MS = "1200";
 process.env.MAX_PAGES = "4";
 // Dead after 2 failures, with no minimum span, so the test needn't wait days.
 process.env.DEAD_AFTER_FAILURES = "2";
-process.env.DEAD_AFTER_DAYS = "0";
 
 const { parseSitesCsv } = await import("../../scanner/sites");
 const { scanSite } = await import("../../scanner/scan");

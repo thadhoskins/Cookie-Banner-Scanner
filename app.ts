@@ -203,11 +203,11 @@ app.get("/api/unreachable", (req, res) => {
 
 app.get("/api/export/unreachable.csv", (_req, res) => {
   const cell = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
-  const head = ["url", "name", "organization", "owners", "groups", "tags", "reason", "redirect_chain", "locations", "last_checked", "source", "status", "failures_in_a_row", "dead_since"];
+  const head = ["url", "name", "organization", "owners", "groups", "tags", "reason", "redirect_chain", "locations", "last_checked", "source", "status", "failures_in_a_row", "failed_recent", "recorded_recent", "dead_since"];
   const lines = unreachable().rows.map((r) => [r.url, r.name, r.organization, r.owners.join("; "), r.groups.map((g) => REACH_GROUPS[g].label).join("; "),
     r.tags.map((t) => REACH_TAGS[t].label).join("; "), r.reason,
     [...new Set(r.locations.filter((l) => !l.reachable && l.redirects?.length).map((l) => describeChain(l.redirects!)))].join(" | "), r.locations.map((l) => `${l.jurisdiction}: ${l.reachable ? "reachable" : l.tags.map((t) => REACH_TAGS[t].label).join(" + ")}`).join("; "),
-    r.lastChecked ?? "", r.source, r.source === "scan" ? r.health?.state ?? "active" : "", r.health?.failures ?? "", r.health?.deadSince ?? ""].map(cell).join(","));
+    r.lastChecked ?? "", r.source, r.source === "scan" ? r.health?.state ?? "active" : "", r.health?.failures ?? "", r.health?.failedTotal ?? "", r.health?.recorded ?? "", r.health?.deadSince ?? ""].map(cell).join(","));
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", `attachment; filename="unreachable-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.send([head.join(","), ...lines].join("\n") + "\n");

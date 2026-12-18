@@ -188,7 +188,13 @@ export function saveListProblems(report: ImportReport, mode: ImportMode) {
 // ---------------------------------------------------------------- the report
 
 /** The health fields the report shows (kept loose so this module needn't import health.ts). */
-export interface RowHealth { state: "active" | "failing" | "dead"; failures: number; firstFailureAt?: string; deadSince?: string; deadBy?: "auto" | "manual"; deadReason?: string; restoredAt?: string }
+export interface RowHealth {
+  state: "active" | "failing" | "dead"; failures: number; firstFailureAt?: string; deadSince?: string; deadBy?: "auto" | "manual"; deadReason?: string; restoredAt?: string;
+  events?: { outcome: string }[];
+  /** Failed scans and checks among the recorded ones (the last 40), and how many are recorded. */
+  failedTotal?: number;
+  recorded?: number;
+}
 
 export interface UnreachableRow {
   key: string;
@@ -241,7 +247,11 @@ export function buildUnreachable(sites: Site[], latest: SiteScan[], problems: Li
       organization: site.businessUnit, owners: site.ownerNames, tags: t, groups: groupsOf(t),
       reason: [...new Set([...(dead && h.deadReason ? [h.deadReason] : []), ...bad.map((l) => l.reason).filter(Boolean)])].join(" · "),
       locations, lastChecked: locations.map((l) => l.finishedAt).sort().pop(),
-      health: h ? { state: h.state, failures: h.failures, firstFailureAt: h.firstFailureAt, deadSince: h.deadSince, deadBy: h.deadBy, deadReason: h.deadReason, restoredAt: h.restoredAt } : undefined,
+      health: h ? {
+        state: h.state, failures: h.failures, firstFailureAt: h.firstFailureAt, deadSince: h.deadSince, deadBy: h.deadBy, deadReason: h.deadReason, restoredAt: h.restoredAt,
+        failedTotal: h.events ? h.events.filter((e) => e.outcome === "fail").length : h.failedTotal,
+        recorded: h.events ? h.events.filter((e) => e.outcome !== "neutral").length : h.recorded,
+      } : undefined,
     });
   }
   const listed = new Set(sites.map((s) => s.url));

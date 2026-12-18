@@ -8,7 +8,6 @@ import path from "node:path";
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "ccm-reach-"));
 process.env.OFFLINE_AFTER_FAILURES = "3";
 process.env.DEAD_AFTER_FAILURES = "5";
-process.env.DEAD_AFTER_DAYS = "0";
 const h = await import("../scanner/health");
 const rc = await import("../scanner/reachcheck");
 import type { ReachCheck } from "../scanner/reachcheck";

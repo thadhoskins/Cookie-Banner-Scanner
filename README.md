@@ -387,10 +387,14 @@ deployment guide.)
   scanner error counts as neither.
 - Any answer resets the count. So a site that answers from one location and fails from
   another is never marked dead.
-- After **3 failures in a row spread over at least 2 days**, the site is marked **dead**.
-  Set `DEAD_AFTER_FAILURES` and `DEAD_AFTER_DAYS` to change this.
+- After **3 failures in a row**, the site is marked **dead**, however long that took.
+  Set `DEAD_AFTER_FAILURES` to change the number. (`DEAD_AFTER_DAYS` is no longer used.)
+  Sites that already had that many failures under the old rule are marked dead when the
+  server starts.
 
-A failing site shows *Failing 2 of 3* on the Sites list, the site page and here.
+A failing site shows *Failing 2 of 3* on the Sites list, the site page and here. The
+Unreachable tab's **Failed scans** column shows each site's failures in a row, and how many
+of its last scans and checks failed (up to 40 are kept). Sort by it to see the worst first.
 
 **Offline.** After **3 failures in a row** (`OFFLINE_AFTER_FAILURES`), a site is tagged
 **Offline**, whatever the number of days. Dead sites are offline too. **Sites** and **Site
@@ -526,7 +530,7 @@ See `.env.example`. Common settings: `MAX_PAGES`, `SCAN_CONCURRENCY`, `SETTLE_MS
 `BROWSER_CHANNEL` and `HEADFUL`.
 `DARK_PATTERN_CHECKS=false` skips the three banner-design visits, and `LINK_CHECKS=false`
 skips opening links, for a faster scan. `REACHABILITY_CHECK=false` unticks *Check
-reachability first* by default (the old name, `QUICK_CHECK`, still works). `DEAD_AFTER_FAILURES` (default 3) and `DEAD_AFTER_DAYS` (default 2) set when a site
+reachability first* by default (the old name, `QUICK_CHECK`, still works). `DEAD_AFTER_FAILURES` (default 3) sets when a site
 is marked dead, and `OFFLINE_AFTER_FAILURES` (default 3) when it is tagged offline.
 
 The cookie knowledge base is the Open Cookie Database (`kb/ocd-cookies.json`,

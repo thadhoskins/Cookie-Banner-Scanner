@@ -226,7 +226,7 @@ async function main() {
       const record = !flag("no-record");
       const browser = !flag("no-browser");
       console.log(`Reachability check of ${label}: ${sites.length} site(s)${browser ? "" : ", plain requests only"}${record ? "" : ", not recorded"}` +
-        ` (offline after ${rules.offline} failures in a row, dead after ${rules.failures}${rules.days ? ` over ${rules.days}+ days` : ""})...`);
+        ` (offline after ${rules.offline} failures in a row, dead at ${rules.failures})...`);
       const rows = await rc.checkReachability(sites, {
         record, browser, jurisdiction: opt("jurisdiction"),
         onResult: (c, d, t) => console.log(`${String(d).padStart(4)}/${t} ${rc.VERDICTS[c.verdict].label.padEnd(13)} ${c.url}  ${c.detail}${c.inList ? "" : "  (not in the list)"}${c.change ? `  → ${c.change}` : ""}`),
