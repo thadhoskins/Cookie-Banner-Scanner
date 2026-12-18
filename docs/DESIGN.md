@@ -1520,6 +1520,10 @@ features (until a vendor is approved).
 
 ### Phase 2+ — future (not scheduled)
 
+Smaller feature ideas, with what exists to build on and the open questions, are in
+[`IDEAS.md`](IDEAS.md): a scheduled recheck of the dead list, and Jira tickets for
+non-compliant sites.
+
 - **OneTrust API import** (§4.2).
 - **Privacy team rule review:** align the check catalog and severities
   with Trimble's cookie policy (§6.3).
@@ -1530,7 +1534,7 @@ features (until a vendor is approved).
   re-verify, and dispute → Privacy removes. Privacy oversight and revocation.
 - **Notifications:** new-issue and digest emails to owners and the Privacy
   team (e.g. Amazon SES).
-- **Ticketing:** Jira or ServiceNow export.
+- **Ticketing:** Jira tickets for non-compliant sites, to the site owner and marketing ([`IDEAS.md`](IDEAS.md) §2). ServiceNow as an alternative.
 - **Proxies** for sites that block cloud IPs, if the blocked rate from M0
   justifies it.
 - **Model features,** once a vendor is approved (§6.6).
