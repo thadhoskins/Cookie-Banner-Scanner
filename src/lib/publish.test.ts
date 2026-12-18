@@ -35,6 +35,21 @@ describe("publish helpers", () => {
     assert.equal(testOnly[0]?.publishTestFirst, false);
   });
 
+  it("accepts the same non-RFC4122-version hex domain ids as schedule", () => {
+    // Version nibble 0 and variant nibble c — rejected by strict RFC 4122 checks, accepted by schedule.
+    const looseId = "aaaaaaaa-aaaa-0aaa-caaa-aaaaaaaaaaaa";
+    const parsed = parsePublishBody({
+      domains: [{ domainId: looseId, domainName: "loose.example.com" }],
+      scriptType: "test",
+      publishTestFirst: false,
+      dryRun: true,
+      confirm: false,
+    });
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.value.domains[0]?.domainId, looseId.toLowerCase());
+  });
+
   it("publishes only after confirmation and publishes test before production", async () => {
     clearTokenCache();
     const calls: string[] = [];

@@ -29,7 +29,8 @@ export type PublishOutcome = {
   scriptType: PublishScriptType;
 };
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+/** Same shape as schedule: any 8-4-4-4-12 hex id (not RFC 4122 version/variant-restricted). */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function cleanName(value: unknown, fallback: string): string {
   if (typeof value !== "string") return fallback;
