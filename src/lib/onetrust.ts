@@ -1,0 +1,255 @@
+import { parseOneTrustHost } from "./hosts";
+import { buildSchedulePayload, type DomainRef, type ScheduleInput, type SchedulePayloadItem } from "./schedule";
+
+export type OneTrustConfig = {
+  host: string;
+  clientId: string;
+  clientSecret: string;
+};
+
+export type Website = {
+  domainId: string;
+  domainName: string;
+  status: string;
+  lastScannedDate: string | null;
+  scheduledDateOfNextScan: string | null;
+  orgName: string;
+  externalOrgId: string;
+};
+
+export type ScheduleOutcome = {
+  domainId: string;
+  domainName: string;
+  success: boolean;
+  message: string;
+  nextScanDate?: string;
+};
+
+export class OneTrustError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "OneTrustError";
+  }
+}
+
+type TokenCache = Map<string, { token: string; expiresAt: number }>;
+
+function tokenCache(): TokenCache {
+  const globalCache = globalThis as unknown as { onetrustTokens?: TokenCache };
+  globalCache.onetrustTokens ??= new Map();
+  return globalCache.onetrustTokens;
+}
+
+export function clearTokenCache(): void {
+  tokenCache().clear();
+}
+
+export function readConfig(): { ok: true; value: OneTrustConfig } | { ok: false; error: string; missing: string[] } {
+  const missing: string[] = [];
+  const hostRaw = process.env.ONETRUST_HOST;
+  const clientId = process.env.ONETRUST_CLIENT_ID?.trim() ?? "";
+  const clientSecret = process.env.ONETRUST_CLIENT_SECRET?.trim() ?? "";
+  if (!hostRaw?.trim()) missing.push("ONETRUST_HOST");
+  if (!clientId) missing.push("ONETRUST_CLIENT_ID");
+  if (!clientSecret) missing.push("ONETRUST_CLIENT_SECRET");
+  if (missing.length > 0) {
+    return { ok: false, error: "OneTrust credentials are not configured.", missing };
+  }
+  const host = parseOneTrustHost(hostRaw);
+  if (!host) {
+    return {
+      ok: false,
+      error: "ONETRUST_HOST must be the OneTrust app hostname, such as app.onetrust.com or app-eu.onetrust.com.",
+      missing: [],
+    };
+  }
+  return { ok: true, value: { host, clientId, clientSecret } };
+}
+
+async function errorMessage(response: Response): Promise<string> {
+  const text = await response.text();
+  try {
+    const body = JSON.parse(text) as { message?: unknown; error?: unknown; error_description?: unknown };
+    for (const value of [body.message, body.error_description, body.error]) {
+      if (typeof value === "string" && value.trim()) return value.trim().slice(0, 300);
+    }
+  } catch {
+    // OneTrust sometimes returns plain text.
+  }
+  const compact = text.replace(/\s+/g, " ").trim();
+  return compact.slice(0, 300) || `OneTrust returned HTTP ${response.status}.`;
+}
+
+async function request(
+  url: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch,
+): Promise<Response> {
+  const response = await fetchImpl(url, { ...init, redirect: "error" });
+  if (response.status !== 429) return response;
+  const waitSeconds = Number(response.headers.get("Retry-After") ?? "2");
+  const delay = Number.isFinite(waitSeconds) ? Math.min(Math.max(waitSeconds, 1), 30) : 2;
+  await new Promise((resolve) => setTimeout(resolve, delay * 1000));
+  return fetchImpl(url, { ...init, redirect: "error" });
+}
+
+async function accessToken(config: OneTrustConfig, fetchImpl: typeof fetch): Promise<string> {
+  const cacheKey = `${config.host}\n${config.clientId}`;
+  const cached = tokenCache().get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.token;
+
+  const form = new FormData();
+  form.set("grant_type", "client_credentials");
+  form.set("client_id", config.clientId);
+  form.set("client_secret", config.clientSecret);
+  const response = await request(`${origin(config.host)}/api/access/v1/oauth/token`, { method: "POST", body: form }, fetchImpl);
+  if (!response.ok) {
+    throw new OneTrustError(`OneTrust rejected the client credential. ${await errorMessage(response)}`, response.status);
+  }
+  const body = (await response.json()) as { access_token?: unknown; expires_in?: unknown; "ot-scopes"?: unknown; ot_scopes?: unknown };
+  if (typeof body.access_token !== "string" || body.access_token.length === 0) {
+    throw new OneTrustError("OneTrust did not return an access token.", 502);
+  }
+  const scopes = String(body["ot-scopes"] ?? body.ot_scopes ?? "");
+  const granted = scopes.split(",").map((scope) => scope.trim());
+  if (!granted.includes("COOKIE")) {
+    throw new OneTrustError("This client credential does not include the COOKIE scope.", 403);
+  }
+  const expiresIn = typeof body.expires_in === "number" ? body.expires_in : 600;
+  const ttl = Math.min(Math.max(expiresIn - 60, 60), 3600);
+  tokenCache().set(cacheKey, { token: body.access_token, expiresAt: Date.now() + ttl * 1000 });
+  return body.access_token;
+}
+
+function origin(host: string): string {
+  if (host.startsWith("127.0.0.1") || host.startsWith("localhost")) return `http://${host}`;
+  return `https://${host}`;
+}
+
+function textField(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function optionalDate(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+export async function listWebsites(config: OneTrustConfig, fetchImpl: typeof fetch = fetch): Promise<Website[]> {
+  const token = await accessToken(config, fetchImpl);
+  const websites: Website[] = [];
+  let page = 0;
+  let totalPages = 1;
+  while (page < totalPages && page < 30) {
+    const url = new URL(`${origin(config.host)}/api/cmp/v1/webscans`);
+    url.searchParams.set("page", String(page));
+    url.searchParams.set("size", "100");
+    url.searchParams.set("sortBy", "Url");
+    url.searchParams.set("direction", "ASC");
+    const response = await request(
+      url.toString(),
+      { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } },
+      fetchImpl,
+    );
+    if (!response.ok) throw new OneTrustError(`Could not list websites. ${await errorMessage(response)}`, response.status);
+    const body = (await response.json()) as { content?: unknown; totalPages?: unknown };
+    const content = Array.isArray(body.content) ? body.content : [];
+    for (const entry of content) {
+      if (!entry || typeof entry !== "object") continue;
+      const row = entry as Record<string, unknown>;
+      if (typeof row.domainId !== "string" || typeof row.domainName !== "string") continue;
+      websites.push({
+        domainId: row.domainId,
+        domainName: row.domainName,
+        status: textField(row.status),
+        lastScannedDate: optionalDate(row.lastScannedDate),
+        scheduledDateOfNextScan: optionalDate(row.scheduledDateOfNextScan),
+        orgName: textField(row.orgName),
+        externalOrgId: textField(row.externalOrgId),
+      });
+    }
+    totalPages = typeof body.totalPages === "number" ? body.totalPages : page + 1;
+    page += 1;
+  }
+  return websites;
+}
+
+const SCHEDULE_BATCH = 50;
+
+export async function scheduleWebsites(
+  config: OneTrustConfig,
+  input: ScheduleInput,
+  fetchImpl: typeof fetch = fetch,
+  now = new Date(),
+): Promise<{ dryRun: boolean; requests: SchedulePayloadItem[]; outcomes: ScheduleOutcome[] }> {
+  const requests = buildSchedulePayload(input.domains, {
+    geoLocation: input.geoLocation,
+    stagger: input.stagger,
+    emailRecipient: input.emailRecipient,
+    now,
+  });
+  if (input.dryRun) return { dryRun: true, requests, outcomes: [] };
+  if (!input.confirm) {
+    throw new OneTrustError("Confirm the schedule before applying it.", 400);
+  }
+
+  const token = await accessToken(config, fetchImpl);
+  const names = new Map(input.domains.map((domain) => [domain.domainId, domain.domainName]));
+  const outcomes: ScheduleOutcome[] = [];
+  for (let index = 0; index < requests.length; index += SCHEDULE_BATCH) {
+    const batch = requests.slice(index, index + SCHEDULE_BATCH);
+    const response = await request(
+      `${origin(config.host)}/api/cmp/v1/webscans/domains/schedule`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(batch),
+      },
+      fetchImpl,
+    );
+    if (!response.ok) {
+      const message = await errorMessage(response);
+      for (const item of batch) {
+        outcomes.push({
+          domainId: item.domainId,
+          domainName: names.get(item.domainId) ?? item.domainId,
+          success: false,
+          message,
+          nextScanDate: item.nextScanDate,
+        });
+      }
+      continue;
+    }
+    const body = (await response.json()) as unknown;
+    const rows = Array.isArray(body) ? body : [];
+    const byId = new Map<string, { success?: unknown; message?: unknown }>();
+    for (const row of rows) {
+      if (!row || typeof row !== "object") continue;
+      const record = row as { entityId?: unknown; success?: unknown; message?: unknown };
+      if (typeof record.entityId === "string") byId.set(record.entityId.toLowerCase(), record);
+    }
+    for (const item of batch) {
+      const row = byId.get(item.domainId);
+      outcomes.push({
+        domainId: item.domainId,
+        domainName: names.get(item.domainId) ?? item.domainId,
+        success: row?.success === true,
+        message: typeof row?.message === "string" ? row.message : row ? "OneTrust did not confirm this website." : "OneTrust omitted this website from the response.",
+        nextScanDate: item.nextScanDate,
+      });
+    }
+  }
+  return { dryRun: false, requests, outcomes };
+}
+
+export function publicConfig(config: OneTrustConfig): { host: string } {
+  return { host: config.host };
+}
+
+export type { DomainRef };
