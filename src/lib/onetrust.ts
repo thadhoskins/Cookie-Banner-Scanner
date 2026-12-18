@@ -7,6 +7,13 @@ import {
   type InventoryCookie,
   type UnknownCookieRow,
 } from "./cookies";
+import {
+  buildPublishRequests,
+  type PublishInput,
+  type PublishOutcome,
+  type PublishRequestItem,
+  type PublishScriptType,
+} from "./publish";
 import { needsScriptPublish, parseInstant, parsePublishStatus, type ScriptPublishRow } from "./scripts";
 import { buildSchedulePayload, type DomainRef, type ScheduleInput, type SchedulePayloadItem } from "./schedule";
 
@@ -678,8 +685,90 @@ export async function scheduleWebsites(
   return { dryRun: false, requests, outcomes };
 }
 
+/**
+ * Publish Cookie Consent scripts via PUT /api/cmp/v1/domains/publish.
+ * Empty body keeps the last publish settings (languages, autoblock, etc.).
+ * Production requires a recent test publish — when publishTestFirst is set, test is published first.
+ */
+export async function publishScripts(
+  config: OneTrustConfig,
+  input: PublishInput,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ dryRun: boolean; requests: PublishRequestItem[]; outcomes: PublishOutcome[] }> {
+  const requests = buildPublishRequests(input);
+  if (input.dryRun) return { dryRun: true, requests, outcomes: [] };
+  if (!input.confirm) {
+    throw new OneTrustError("Confirm the publish before applying it.", 400);
+  }
+
+  const outcomes: PublishOutcome[] = [];
+  for (let index = 0; index < requests.length; index += SCRIPT_CONCURRENCY) {
+    const slice = requests.slice(index, index + SCRIPT_CONCURRENCY);
+    const batch = await Promise.all(
+      slice.map(async (item): Promise<PublishOutcome> => {
+        try {
+          if (item.publishTestFirst) {
+            await publishOneScript(config, item.domainId, "test", fetchImpl);
+          }
+          await publishOneScript(config, item.domainId, item.scriptType, fetchImpl);
+          return {
+            domainId: item.domainId,
+            domainName: item.domainName,
+            success: true,
+            message: item.publishTestFirst
+              ? `Published test, then ${item.scriptType}.`
+              : `Published ${item.scriptType}.`,
+            scriptType: item.scriptType,
+          };
+        } catch (cause) {
+          return {
+            domainId: item.domainId,
+            domainName: item.domainName,
+            success: false,
+            message: cause instanceof Error ? cause.message : "Could not publish script.",
+            scriptType: item.scriptType,
+          };
+        }
+      }),
+    );
+    outcomes.push(...batch);
+  }
+
+  return { dryRun: false, requests, outcomes };
+}
+
+async function publishOneScript(
+  config: OneTrustConfig,
+  domainId: string,
+  scriptType: PublishScriptType,
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  const token = await accessToken(config, fetchImpl);
+  const url = new URL(`${origin(config.host)}/api/cmp/v1/domains/publish`);
+  url.searchParams.set("website", domainId);
+  url.searchParams.set("scriptType", scriptType);
+  const response = await request(
+    url.toString(),
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      // Omit settings so OneTrust reuses the last publish configuration.
+      body: "{}",
+    },
+    fetchImpl,
+  );
+  if (!response.ok) {
+    throw new OneTrustError(`Could not publish ${scriptType} script. ${await errorMessage(response)}`, response.status);
+  }
+}
+
 export function publicConfig(config: OneTrustConfig): { host: string } {
   return { host: config.host };
 }
 
 export type { DomainRef };
+export type { PublishInput, PublishOutcome, PublishRequestItem };

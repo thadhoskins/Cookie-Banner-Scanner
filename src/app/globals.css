@@ -208,6 +208,13 @@ tr.selected td { background: #f3faf6; }
   margin: 0 0 12px;
 }
 
+.filters .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
 .flags { display: inline-flex; flex-wrap: wrap; gap: 6px; }
 
 .flag {
