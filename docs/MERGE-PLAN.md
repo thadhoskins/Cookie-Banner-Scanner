@@ -4,9 +4,9 @@ This plan brings the OneTrust tool (`thadhoskins/OTCookieScanScheduler`) into th
 and reworks the dashboard so the two become one application with two modules. Nothing here is
 built yet.
 
-- **Compliance monitor** (this app today): checks Trimble sites from the outside, from the US,
+- **Monitor** (this app today): checks Trimble sites from the outside, from the US,
   California and the EU, the way a visitor sees them.
-- **OneTrust admin** (the other app today): manages the OneTrust Cookie Consent configuration
+- **OneTrust** (the other app today): manages the OneTrust Cookie Consent configuration
   behind those sites.
 
 They answer two halves of one question: *what do visitors get* and *what is configured*. One
@@ -16,7 +16,7 @@ site list, one sign-in and one place to see and fix a site.
 
 ## 1. The two apps today
 
-| | Compliance monitor (this repo) | OneTrust tool (`OTCookieScanScheduler`) |
+| | Monitor (this repo) | OneTrust tool (`OTCookieScanScheduler`) |
 |---|---|---|
 | Purpose | Scan sites in a real browser per location; score banner, consent, cookies and links against rules; track reachability | Bulk-set OneTrust's own website scans to monthly; check and publish banner scripts (test and production); list unknown cookies with a suggested category |
 | Data source | Its own scans, stored on disk (EFS in AWS) | OneTrust's API, live, on every page load. Stores nothing |
@@ -43,7 +43,7 @@ Next.js parts (route handlers, `"use client"` screens, its CSS) are what change.
  │  Site inventory · Okta sign-in and roles · background jobs and activity ·  │
  │  logs and audit · settings and secrets · version · AWS deployment          │
  ├──────────────────────────────────┬─────────────────────────────────────────┤
- │  Module 1: Compliance monitor    │  Module 2: OneTrust admin               │
+ │  Module 1: Monitor               │  Module 2: OneTrust                     │
  │  What visitors get               │  What is configured                     │
  │  · compliance scans per location │  · OneTrust website scan schedules      │
  │  · issues, observed cookies      │  · banner script status and publishing  │
@@ -59,8 +59,8 @@ Next.js parts (route handlers, `"use client"` screens, its CSS) are what change.
 - Either module can be turned off by configuration (for example, no OneTrust credential:
   the OneTrust module shows a setup page and the rest of the app works).
 
-**Names.** The app is currently "Cookie Compliance Monitor". With two modules, "Monitor"
-becomes the first module's name. Suggested app name: **Cookie Compliance**. To decide (§7).
+**Names (decided).** The app is **Cookie Compliance** (today "Cookie Compliance Monitor"). The
+modules are **Monitor** and **OneTrust**.
 
 ---
 
@@ -137,16 +137,19 @@ can call the OneTrust host. Nothing new is needed beyond the secret.
 The OneTrust tool can change production banners and has no sign-in of its own. In the merged
 app:
 
-- **Viewers** can see OneTrust data. **Writes** (schedule, publish) need a role. Recommended: a
-  separate **OneTrust admin** Okta group (`ONETRUST_ADMIN_GROUPS`), so scanning admins don't
-  automatically get publish rights.
+- **Viewers** can see OneTrust data. **Writes** (schedule, publish, onboard) need a separate
+  **OneTrust admin** Okta group (`ONETRUST_ADMIN_GROUPS`), so scanning admins don't
+  automatically get publish rights (decided).
 - **Review, then apply** stays. Today the tool's screen enables *Apply* only after a review of
   the same selection, and its server refuses a write without `confirm`. The merged app also
   checks on the server that the applied list matches a reviewed one.
 - **Audit trail:** every write records who (Okta user), when, which websites, what was sent,
   and each website's outcome, in an append-only log on EFS, shown on an Activity page.
-- **A read-only switch** (`ONETRUST_WRITES=false`) for the first rollout, so the module can go
-  live for viewing before anyone can publish from it.
+- **Writes are on from day one** (decided), as in the old tool today. `ONETRUST_WRITES=false`
+  stays as an off switch, for an incident or a credential with read scope only.
+- **No OneTrust test environment** exists, so the first real write of each kind (schedule,
+  publish, onboard) is tried on one or two low-risk sites chosen beforehand, and checked in the
+  OneTrust console, before it is used in bulk. The review step shows exactly what will be sent.
 - The credential: the tool needs the **COOKIE** scope (it checks). A `COOKIE_READ` credential
   works in read-only mode.
 
@@ -154,7 +157,10 @@ app:
 
 - **Match sites to OneTrust websites** by host name (OneTrust `domainName` against the site's
   host, then the registrable domain). Store the matched `domainId` on the site, with a way to
-  set or correct it by hand on the site page. Scans already record the OneTrust
+  set or correct it by hand on the site page; only the OneTrust admin group can (decided).
+- **One website can cover several sites** (not known yet, so allowed). A site can match a
+  website by its own host or by the OneTrust script its page loads. Websites shared by more
+  than one site are listed on the OneTrust screens, so they can be checked and corrected. Scans already record the OneTrust
   `domainScriptId` a page loads; if that is the same id as the API's website id (to verify),
   matching is exact for every site with a working banner.
 - **Coverage** falls out of the join. The two directions are §3.6; the third check is
@@ -219,14 +225,19 @@ scanner found on it (none, another vendor's, or a OneTrust script that isn't in 
 organization), and an *Onboard* action.
 
 **Onboarding a site to OneTrust, from the app.** From that report, or a site's page, a OneTrust
-admin selects sites and goes through *Review → Apply*. For each site the app then:
+admin selects sites and goes through *Review → Apply*. The review step sets, per site (all decided as chosen at review):
+- the **OneTrust organization**: suggested from the site's organization in our list;
+- the **OneTrust scanner region**: East US by default, or North Europe;
+- the **banner template** and **geolocation rules** for its first publish.
 
-1. creates the website in OneTrust (name, organization, OneTrust scanner region);
+For each site the app then:
+
+1. creates the website in OneTrust with those settings;
 2. starts a OneTrust scan of it now, and sets the monthly schedule;
 3. waits for the scan to finish (OneTrust scans can take hours), then lists the cookies it
    found, with suggested categories (Unknown cookies screen);
-4. publishes the test script, then production, once the cookies are categorized (or straight
-   away, if that is the rule chosen in §7);
+4. publishes the test script, then production, once someone has categorized the cookies
+   (decided: never before);
 5. fetches the production script tag for the site owner to install.
 
 Because step 3 can take hours, onboarding is a **tracked state per site**, not one long job:
@@ -244,6 +255,7 @@ scans, reads script status and publishes scripts for *existing* websites. Onboar
 | Start a scan now | Partly: a schedule with the next scan date set to now works | Whether an immediate-scan call exists |
 | First publish of a new website | Partly: the tool publishes with *empty settings*, reusing the last publish, which a new website doesn't have | Which settings a first publish needs (banner template, geolocation rules, languages) |
 | Get the production script tag | No (it reads status, not the tag) | The endpoint that returns the script snippet |
+| Pickers for the review step | No | Calls that list organizations, banner templates and geolocation rule groups |
 
 ### 3.7 Tests
 
@@ -287,7 +299,7 @@ A left sidebar, grouped by module, replaces the row of tabs:
 │ Overview              │                                                      │
 │ Sites                 │                                                      │
 │                       │                    (page)                            │
-│ COMPLIANCE MONITOR    │                                                      │
+│ MONITOR               │                                                      │
 │   Issues              │                                                      │
 │   Cookies             │                                                      │
 │   Scans               │                                                      │
@@ -386,12 +398,12 @@ Each step ends with every test suite green and the app releasable.
 
 | Step | What | Size | Done when |
 |---|---|---|---|
-| **0. Decide** | Answer §7. Get a OneTrust credential for a test organization if one exists. | S | Decisions written down here |
-| **1. Bring in, server side** | `git subtree add`; move the logic to `onetrust/`; Express routes; settings and secret; snapshot and jobs (§3.3); roles, read-only switch, audit; tests moved and added. No new screens yet: the API is tested on its own. | M | The 22 tests plus new API and job tests pass; refresh and a dry-run schedule work against OneTrust from local and from AWS |
+| **0. Decide** | Done (§7). Get a COOKIE-scope credential for `app.onetrust.com`; choose the low-risk sites for first writes. | S | Credential in `.env` and Secrets Manager; sites chosen |
+| **1. Bring in, server side** | `git subtree add`; move the logic to `onetrust/`; Express routes; settings and secret; snapshot and jobs (§3.3); roles, read-only switch, audit; tests moved and added. No new screens yet: the API is tested on its own. | M | The 22 tests plus new API and job tests pass; refresh works against OneTrust from local and from AWS; a schedule and a publish tried on the chosen low-risk sites |
 | **2. New shell** | Sidebar, Start menu, Activity panel, shared table / filters / selection bar; split `App.tsx` by module. The monitor's screens move into the shell with today's behaviour. | L | Every monitor screen works in the new frame; both end-to-end suites pass |
-| **3. OneTrust screens** | Rebuild the three screens in the shell on the snapshot, with review → apply as jobs. Then archive the old repository. | M | Parity with the old tool, checked side by side on the same OneTrust organization |
+| **3. OneTrust screens** | Rebuild the three screens in the shell on the snapshot, with review → apply as jobs. Then archive the old repository (it runs only on your computer, so nothing hosted to take down). | M | Parity with the old tool, checked side by side on the same OneTrust organization |
 | **4. Join** | Match sites to websites; OneTrust websites added to the inventory automatically, tagged `new`, with the every-other-day checks; the *online, not in OneTrust* report; OneTrust columns and views on Sites; the site page's OneTrust tab; Overview *needs attention*; one cookie categorizer. | M | A site's page shows both modules; every OneTrust website is in the inventory; the report checks out against OneTrust |
-| **5. Onboarding** | Confirm the API calls (§3.6); the onboarding states and the scheduled job; *Onboard* on the report and the site page; script tag shown per site. Try it first on a test OneTrust organization. | M | A site goes from "not in OneTrust" to "script ready" from the app, with every step in the audit trail |
+| **5. Onboarding** | Confirm the API calls (§3.6); the onboarding states and the scheduled job; *Onboard* on the report and the site page; script tag shown per site. Try it first on one or two chosen low-risk sites (no test environment exists). | M | A site goes from "not in OneTrust" to "script ready" from the app, with every step in the audit trail |
 | **6. Streamline the monitor** | Sites becomes the one list (Unreachable as a view, inventory under Admin); bulk actions; filters in the address; header cleanup. | M | No screen is reachable only one way; the old tab paths redirect |
 
 Steps 2 and 3 can swap if the OneTrust screens are wanted sooner: they can ship in the current
@@ -405,30 +417,30 @@ becomes **1.0**.
 
 ---
 
-## 7. Decisions needed
+## 7. Decisions
 
-1. **Names:** the app (suggested *Cookie Compliance*) and the two modules (suggested
-   *Compliance monitor* and *OneTrust admin*).
-2. **Who can write to OneTrust:** every app admin, or a separate OneTrust admin group
-   (recommended).
-3. **Rollout:** start read-only and turn on writes later (recommended), or writes from day one.
-4. **Credential and tenant:** the OneTrust host (for example `app.onetrust.com`) and a COOKIE-scope
-   credential; whether a test organization exists for trying writes safely.
-5. **History:** keep the tool's 21 commits (recommended) or copy the files fresh.
-6. **The old tool's users and hosting:** who uses it today and where it runs, so it can be
-   switched off when step 3 is done.
-7. **Order:** new shell first (step 2) or OneTrust screens first in the current layout.
-8. **Matching:** whether one OneTrust website can cover several inventory sites (several hosts on
-   one banner), and who corrects matches.
-9. ~~**Imported websites:**~~ **Decided:** all OneTrust websites are pulled. Those not already in the
-   inventory are added as company sites, tagged `new`, and checked every other day until online
-   (then flagged for a compliance scan) or dead after three failures (§3.6).
-10. **Onboarding defaults:** which OneTrust organization and scanner region new websites get, and
-    which banner template and geolocation rules their first publish uses.
-11. **Publishing a new site:** publish only after someone has categorized its cookies
-    (recommended), or publish straight after the first OneTrust scan.
-12. **OneTrust licence:** whether adding websites changes the licence count or cost, and who
-    approves that.
+All decided.
+
+1. **Names:** the app is *Cookie Compliance*; the modules are *Monitor* and *OneTrust*.
+2. **Who can write to OneTrust:** a separate OneTrust admin Okta group, not every app admin.
+3. **Rollout:** writes on from day one; `ONETRUST_WRITES=false` stays as an off switch.
+4. **Tenant:** `app.onetrust.com`. There is no test organization or tenant, so first writes are
+   tried on one or two low-risk real sites (§3.4).
+5. **History:** keep the tool's 21 commits (`git subtree`).
+6. **The old tool:** used by one person, run locally. Archive the repository after step 3;
+   nothing hosted to switch off.
+7. **Order:** new layout first (step 2), then the OneTrust screens in it (step 3).
+8. **Matching:** not known whether one website covers several sites, so it is allowed and
+   shared websites are listed for checking. The OneTrust admin group corrects matches.
+9. **Imported websites:** all OneTrust websites are pulled. Those not already in the inventory
+   are added as company sites, tagged `new`, and checked every other day until online (then
+   flagged for a compliance scan) or dead after three failures (§3.6).
+10. **Onboarding settings:** chosen per site in the review step: OneTrust organization (suggested
+    from the site's organization), scanner region (East US by default), banner template and
+    geolocation rules.
+11. **Publishing a new site:** only after someone has categorized its cookies.
+12. **OneTrust licence:** adding websites doesn't change the licence count or cost, so no
+    extra approval beyond the review.
 
 ---
 
@@ -436,13 +448,12 @@ becomes **1.0**.
 
 | Risk | Mitigation |
 |---|---|
-| A wrong schedule or publish changes production banners for many sites | OneTrust admin role, review → apply, read-only rollout, audit trail, a test organization if available |
+| A wrong schedule or publish changes production banners for many sites, with no test environment | OneTrust admin group, review → apply, audit trail, first writes tried on chosen low-risk sites, the `ONETRUST_WRITES` off switch |
 | API Gateway's 29-second limit cuts off long OneTrust calls | Snapshot and background jobs (§3.3) |
 | OneTrust rate limits during a full refresh | The tool's limits stay (5 at a time, retry on 429); a refresh is one job at a time |
 | Site ↔ website matching is wrong or incomplete | Show the match and how it was made; correct it by hand; coverage report lists the gaps |
 | The UI rework breaks working screens | Steps 2 and 5 move screens without changing behaviour first; end-to-end suites guard each step |
 | "Scan" means two things | Fixed vocabulary (§4.4) |
-| Onboarding adds websites that count against the OneTrust licence | Licence check in §7; onboarding needs a OneTrust admin and a review |
-| A new site's banner goes live with uncategorized cookies | Publish only after the cookie review (§7, item 11). The banner only reaches visitors once the owner installs the script |
+| A new site's banner goes live with uncategorized cookies | Publish only after the cookie review (decided, §7 item 11). The banner only reaches visitors once the owner installs the script |
 | A OneTrust website that is gone or parked floods the scans | New sites are only checked, not scanned, until confirmed online; three failures mark them dead (§3.6) |
 | Scope creep in the redesign | Each step has a "done when"; extras go to [`IDEAS.md`](IDEAS.md) |
