@@ -5,8 +5,8 @@ trackers behave correctly for each jurisdiction (EU opt-in, California opt-out, 
 US baseline for comparison). Where OneTrust is the consent platform, it also checks that cookies
 behave the way OneTrust is configured. Results go to a local, sortable and filterable
 dashboard, with an issue view that shows problems shared by many sites. **OneTrust** brings
-in the OneTrust tool's work (scan schedules, script publishing, unknown cookies); its server
-side is in place and its screens come next (see [`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)).
+in the OneTrust tool's work: scan schedules, script publishing and unknown cookies (see
+[`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)).
 
 It runs in two ways:
 
@@ -235,7 +235,7 @@ The **sidebar** has every page:
 |---|---|
 | | **Overview**, **Sites** |
 | Monitor | **Issues**, **Cookies**, **Scans**, **Reachability** |
-| OneTrust | **Scan schedules**, **Script publishing**, **Unknown cookies** (the screens come in the next release; for now each shows whether the module is connected and what the last refresh loaded) |
+| OneTrust | **Scan schedules**, **Script publishing**, **Unknown cookies** (see [OneTrust module](#onetrust-module)) |
 | Admin | **Site inventory** (import the site list), **Scanners**, **Activity and logs**, **Settings** |
 
 The **header** is the same on every page:
@@ -502,13 +502,32 @@ To do it yourself: `npm run rescore`. It prints which statuses changed.
 
 ## OneTrust module
 
-The OneTrust tool (scan schedules, script publishing, unknown cookies) is being merged in as the
-app's second module ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)). **Step 1, the server side,
-and step 2, the new layout, are done; its screens come in step 3.** Until then it is used
-through its API. The sidebar's OneTrust pages show whether it is connected and what the last
-refresh loaded; **Activity** shows a running OneTrust job, and **Activity and logs** lists
-every change made to OneTrust from here; **Settings** shows whether changes are switched on
-and whether you may make them.
+The OneTrust tool (scan schedules, script publishing, unknown cookies) is merged in as the
+app's second module ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md); steps 1 to 3 are done). Its
+three pages are in the sidebar under **OneTrust**:
+
+- **Scan schedules:** every OneTrust website, its last and next scan and its interval. Flags:
+  *Needs schedule* (no next scan, or not one scan a month) and *Just set up*. Pick websites
+  (or *Select the N that need a schedule*), choose the scanner (East US or North Europe),
+  whether to spread the first scans over 7 days, and an optional email for results, then
+  **Review schedule** and **Schedule N websites**. Scheduling replaces a website's current
+  schedule; the banner script stays as it is.
+- **Script publishing:** each website's test and production script (status, version, when),
+  the cookies its last scan added or removed, and whether it needs a publish (a script not
+  published, failed or still publishing, or cookie changes since the last production publish,
+  with the reason). Pick websites (or *Select the N that need a publish*), choose production
+  (test first, as OneTrust asks) or test, then **Review publish** and **Publish N websites**.
+- **Unknown cookies:** cookies OneTrust found but hasn't categorized, by website, with a
+  suggested category, its confidence and why. Read-only: categorize them in OneTrust.
+
+Each page's filters and sort are in the address, so a filtered view can be bookmarked or
+shared. **Refresh from OneTrust** (top right of each page) reloads that page's data; the page
+says when its data is from. A change shows its review first (what will be sent, good for 60
+minutes); **Apply** is off when the selection or options have changed since, when another
+OneTrust job is running, when changes are switched off, or when you aren't a OneTrust admin.
+Afterwards the page shows each website's result, and the list is loaded again. **Activity**
+shows a running OneTrust job, **Activity and logs** lists every change made to OneTrust from
+here, and **Settings** shows whether changes are switched on and whether you may make them.
 
 **Set up.** Put the OneTrust client credential in `.env` (see `.env.example`), then restart the
 server. These are the names the old tool used:
@@ -535,7 +554,7 @@ ONETRUST_CLIENT_SECRET=...
   (`npm run logs -- --event onetrust.call`), without tokens.
 - `ONETRUST_WRITES=false` switches off every change.
 
-**Try it** (PowerShell, with the server running):
+**The API**, for scripts (PowerShell, with the server running):
 
 ```powershell
 Invoke-RestMethod http://localhost:4300/api/onetrust/status
@@ -644,7 +663,9 @@ npm run test:e2e
 
 The end-to-end tests start local fake websites (no banner; a good banner; a banner that
 ignores reject; a fake OneTrust site with EU, California and default rules; a bot
-challenge; a not-found page) and scan them with real Chromium. They need no internet.
+challenge; a not-found page) and scan them with real Chromium. Browser tests then drive the
+dashboard, and the OneTrust pages against a fake OneTrust (refresh, filters, review then
+apply). They need no internet.
 
 ## Configuration
 
@@ -678,8 +699,9 @@ Data from a local trial can be moved in with `npm run cloud -- push-data --env d
 
 ## Not in this milestone
 
-There is no model-assisted review yet (the vendor is still to be decided), no screens for the
-OneTrust module yet, no import of OneTrust websites into the site list, and no removal of
+There is no model-assisted review yet (the vendor is still to be decided), no import of OneTrust
+websites into the site list and no link between a site and its OneTrust website (step 4 of the
+merge plan), and no removal of
 findings by the Privacy team. Sign-in exists only in the AWS
 deployment.
 See `docs/DESIGN.md` §10.

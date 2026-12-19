@@ -86,7 +86,7 @@ test("the sidebar opens every page, and the footer shows the app and version", a
   }
   // The OneTrust pages say whether the module is connected (it isn't here).
   await nav().getByRole("link", { name: "Scan schedules" }).click();
-  assert.match(await page.getByTestId("onetrust-status").innerText(), /Connected\s+No/);
+  assert.match(await page.getByTestId("onetrust-status").innerText(), /Not connected/);
   assert.deepEqual((page as any).errors, []);
 });
 

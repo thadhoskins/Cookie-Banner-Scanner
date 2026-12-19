@@ -24,7 +24,9 @@ import { ImportView } from "../admin/Inventory";
 import { ScannersPage } from "../admin/Scanners";
 import { ActivityPage } from "../admin/ActivityPage";
 import { SettingsPage } from "../admin/Settings";
-import { OneTrustPlaceholder } from "../onetrust/Placeholder";
+import Schedules from "../onetrust/Schedules";
+import Scripts from "../onetrust/Scripts";
+import UnknownCookies from "../onetrust/UnknownCookies";
 
 export const APP_NAME = "Cookie Compliance";
 
@@ -115,7 +117,9 @@ function Page({ meta, route, go }: { meta: Meta; route: string[]; go: (to: strin
     case "scanners": return <ScannersPage meta={meta} />;
     case "activity": return <ActivityPage meta={meta} />;
     case "settings": return <SettingsPage meta={meta} />;
-    case "onetrust/schedules": case "onetrust/scripts": case "onetrust/cookies": return <OneTrustPlaceholder page={key.split("/")[1] as "schedules" | "scripts" | "cookies"} />;
+    case "onetrust/schedules": return <Schedules />;
+    case "onetrust/scripts": return <Scripts />;
+    case "onetrust/cookies": return <UnknownCookies />;
     default: return <Overview meta={meta} go={go} />;
   }
 }

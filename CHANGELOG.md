@@ -13,6 +13,33 @@ npm version minor --no-git-tag-version
 
 (`patch` or `major` instead of `minor` as fits.) Commit both files with the change.
 
+## 0.9.0 — 2026-12-19
+
+Step 3 of merging in the OneTrust tool ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)): the
+OneTrust screens, in the new layout, on the snapshot the server keeps.
+
+- **Scan schedules:** every OneTrust website with its status, last scan, next scan and
+  interval; *Needs schedule* and *Just set up* flags; search, *Show* and *Organization* filters;
+  sortable columns. Choose the scanner, whether to spread first scans over 7 days and an
+  optional email, then review the monthly schedule (each website's first scan) and apply it.
+- **Script publishing:** test and production status, version and time per website, cookies
+  added and removed since the last scan, *Needs publish* with the reason; *Show* and
+  *Organization* filters. Review, then publish production (test first by default) or test.
+- **Unknown cookies:** each unknown cookie with its website, when it was found, the suggested
+  category, confidence and why; *Suggestion* and *Website* filters. Read-only.
+- **Refresh from OneTrust** on each page reloads its part of the snapshot (the websites
+  always come with it). Each page says when its data is from, and what is missing when
+  OneTrust isn't set up.
+- **Review, then apply.** *Apply* is off when the selection or options changed since the
+  review, when the review is over 60 minutes old, while another OneTrust job runs, when
+  `ONETRUST_WRITES=false`, or for anyone outside the OneTrust admin group. After a change the
+  page shows each website's result, and the list is loaded again.
+- Filters and sort are in the address, as on the Monitor pages. Selection starts empty;
+  *Select the N that need…* and *Select all N shown* pick rows in one click.
+- Tests: a fake OneTrust over HTTP (`tests/fixtures/onetrust.ts`) and a browser test of the
+  three pages (`tests/e2e/onetrust-ui.test.ts`): refresh, filters, a stale review, schedule and
+  publish with what OneTrust was sent, unknown cookies, and Apply switched off.
+
 ## 0.8.0 — 2026-12-19
 
 Step 2 of merging in the OneTrust tool ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)): the new
