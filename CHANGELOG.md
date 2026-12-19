@@ -13,6 +13,43 @@ npm version minor --no-git-tag-version
 
 (`patch` or `major` instead of `minor` as fits.) Commit both files with the change.
 
+## 0.8.0 — 2026-12-19
+
+Step 2 of merging in the OneTrust tool ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)): the new
+layout. The app is now called **Cookie Compliance**, with two modules, Monitor and OneTrust.
+Every Monitor screen works as before inside the new frame.
+
+- **Sidebar** in place of the tabs: Overview, Sites; Monitor (Issues, Cookies, Scans,
+  Reachability); OneTrust (Scan schedules, Script publishing, Unknown cookies: placeholders
+  that show the module's connection and last refresh until step 3); Admin (Site inventory,
+  Scanners, Activity and logs, Settings). The Unreachable tab is now **Reachability** and the
+  Site list tab **Site inventory**; old addresses (`#/unreachable`, `#/import`) still open them.
+- **Slim header:** find a site, Activity, Start, and the signed-in user. The location badge,
+  run indicator, *Scan now* and the *All findings / Confirmed only* switch left the header:
+  the switch is on **Settings** (the footer notes when *Confirmed only* is on), the location
+  check is in the Start dialog, on Settings and on Scanners.
+- **One Start menu** for compliance scans and reachability checks, with one dialog: locations
+  (locally the location check and the pass; in the cloud the approved scanners), which sites
+  (selected, this site, all, new; for a check also offline, dead or a pasted list), pages per
+  site, *Rediscover pages* and *Check reachability first*. It replaces *Scan now*, *Start pass*
+  on Scans, *Start scan* in the cloud and the start buttons of the reachability panel, which now
+  open the dialog.
+- **One Activity panel** for every job: compliance scans, the reachability check and the
+  OneTrust job, with progress, Stop, Resume, the log and Diagnostics. The header shows how many
+  are running. **Admin › Activity and logs** shows the same in full, plus the server's log
+  (local mode) and the OneTrust change log.
+- **Selecting rows on Sites:** tick rows, the page, or *Select all N in this view*, then scan or
+  check just those sites.
+- **Filters and sort are in the address** on Sites, Issues, Cookies, Reachability, Site
+  inventory and the log, so filtered views survive a reload and can be bookmarked or shared.
+- **Scanners** (Admin) has the scanner panel that was on Scans, and the list of passes.
+- The dashboard's code is split from one file into `src/shell/`, `src/shared/`, `src/monitor/`,
+  `src/onetrust/` and `src/admin/`.
+- **UI tests** (`tests/e2e/ui.test.ts`, part of `npm run test:e2e`) drive the dashboard in a real
+  browser: every page, old addresses, filters in the address, the site search, selection, the
+  Start dialog, Activity and Settings.
+- `DIST_DIR` makes the server serve another build of the dashboard (the UI tests use it).
+
 ## 0.7.0 — 2026-12-19
 
 Step 1 of merging in the OneTrust tool ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)): its server

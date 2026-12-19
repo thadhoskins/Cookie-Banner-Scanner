@@ -1,9 +1,7 @@
 // Cloud mode: scans run on the regional scanners (docs/SCANNERS.md). This file has the
-// scanner status panel, the "Start a scan" form, the per-site and new-sites buttons, and the
-// signed-in user's menu.
+// scanner status panel (Admin > Scanners) and the signed-in user's menu.
 import { useState } from "react";
-import { ReachabilityBox } from "./ReachBox";
-import { CheckCircle2, LogOut, Play, Server, TriangleAlert } from "lucide-react";
+import { CheckCircle2, LogOut, Server, TriangleAlert } from "lucide-react";
 
 export interface ScannerStatusT { state: string; at: string; detail?: string; egress?: { country?: string; region?: string; matches: boolean; reason: string }; image?: { version: string; ruleSetVersion: string }; jobsDone: number }
 export type RegistrationStateT = "pending" | "approved" | "disabled" | "removed";
@@ -88,81 +86,6 @@ export function ScannerPanel({ cloud, user, onChange }: { cloud: CloudMeta; user
       </ul>
       {err && <p role="alert" className="text-xs text-[#a12324]">{err}</p>}
     </div>
-  );
-}
-
-/** The Scans page form: locations, which sites, pages per site. */
-export function CloudScanForm({ cloud: initial, user, defaultMaxPages, defaultReachabilityCheck = true, onStarted }: { cloud: CloudMeta; user?: UserT; defaultMaxPages: number; defaultReachabilityCheck?: boolean; onStarted: (runId: string) => void }) {
-  const [cloud, setCloud] = useState(initial);
-  const usable = cloud.scanners.filter((s) => s.state === "approved");
-  const [passIds, setPassIds] = useState<string[]>(usable.map((s) => s.passId));
-  const [scope, setScope] = useState<"all" | "new">("all");
-  const [maxPages, setMaxPages] = useState(String(defaultMaxPages));
-  const [fresh, setFresh] = useState(false);
-  const [reach, setReach] = useState(defaultReachabilityCheck);
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const admin = !!user?.roles.includes("admin");
-  const toggle = (p: string) => setPassIds((xs) => (xs.includes(p) ? xs.filter((x) => x !== p) : [...xs, p]));
-  const start = async () => {
-    setBusy(true); setMsg(null);
-    try {
-      const r = await post<{ id: string; runs: { id: string; passId: string; siteIds: string[] }[] }>("/api/runs", { passIds, scope, maxPages: Number(maxPages), freshCrawl: fresh, reachabilityCheck: reach });
-      setMsg({ ok: true, text: `Started ${r.runs.length} run(s): ${r.runs.map((x) => `${x.passId} (${x.siteIds.length} sites)`).join(", ")}. Scanners take a minute or two to start.` });
-      onStarted(r.id);
-    } catch (e: any) { setMsg({ ok: false, text: e.message }); }
-    setBusy(false);
-  };
-  return (
-    <div className="space-y-3">
-      <ScannerPanel cloud={cloud} user={user} onChange={(scanners) => {
-        setCloud({ ...cloud, scanners });
-        const now = scanners.filter((s) => s.state === "approved").map((s) => s.passId);
-        setPassIds((xs) => [...new Set([...xs.filter((p) => now.includes(p)), ...now.filter((p) => !usable.some((u) => u.passId === p))])]);
-      }} />
-      <div className="flex flex-wrap items-end gap-3">
-        <fieldset className="flex items-center gap-3 text-xs text-zinc-700">
-          <legend className="sr-only">Locations</legend>
-          {!usable.length && <span className="text-[#a12324]">No approved scanners yet.</span>}
-          {usable.map((s) => (
-            <label key={s.id} className="flex items-center gap-1"><input type="checkbox" checked={passIds.includes(s.passId)} onChange={() => toggle(s.passId)} /> {s.label}</label>
-          ))}
-        </fieldset>
-        <label className="flex items-center gap-1.5 text-xs text-zinc-600">Sites
-          <select className="rounded border border-zinc-300 px-2 py-1 text-sm" value={scope} onChange={(e) => setScope(e.target.value as "all" | "new")}>
-            <option value="all">All active sites</option><option value="new">New sites only (no result there yet)</option>
-          </select>
-        </label>
-        <label className="flex items-center gap-1.5 text-xs text-zinc-600">Pages per site <input type="number" min={1} max={50} className="w-16 rounded border border-zinc-300 px-2 py-1 text-sm" value={maxPages} onChange={(e) => setMaxPages(e.target.value)} /></label>
-        <label className="flex items-center gap-1 text-xs text-zinc-600"><input type="checkbox" checked={fresh} onChange={(e) => setFresh(e.target.checked)} /> Rediscover pages</label>
-        <ReachabilityBox inline checked={reach} onChange={setReach} />
-        <button onClick={start} disabled={busy || !passIds.length || !admin} title={admin ? "" : "Only admins can start scans"}
-          className="inline-flex items-center gap-1 rounded bg-zinc-900 px-3 py-1.5 text-sm text-white disabled:opacity-40"><Play size={14} /> {busy ? "Starting…" : "Start scan"}</button>
-      </div>
-      {msg && <p role="status" className={`text-sm ${msg.ok ? "text-zinc-800" : "text-[#a12324]"}`}>{msg.text}</p>}
-    </div>
-  );
-}
-
-/** "Scan this site" (every location) or "Scan the new sites", in cloud mode. */
-export function CloudScanButton({ siteId, label, user }: { siteId?: string; label: string; user?: UserT }) {
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const admin = !!user?.roles.includes("admin");
-  const go = async () => {
-    setBusy(true); setMsg(null);
-    try {
-      const r = await post<{ runs: { id: string; passId: string }[] }>("/api/runs", siteId ? { siteIds: [siteId] } : { scope: "new" });
-      setMsg({ ok: true, text: `Queued in ${r.runs.map((x) => x.passId).join(", ")}. Results in a few minutes; see Scans.` });
-    } catch (e: any) { setMsg({ ok: false, text: e.message }); }
-    setBusy(false);
-  };
-  return (
-    <span className="inline-flex flex-col items-end">
-      <button type="button" onClick={go} disabled={busy || !admin} title={admin ? "Scan from every location's scanner" : "Only admins can start scans"}
-        className="inline-flex items-center gap-1 rounded bg-zinc-900 px-3 py-1.5 text-sm text-white disabled:opacity-40"><Play size={14} /> {busy ? "Queuing…" : label}</button>
-      {msg && <span role="status" className={`mt-1 max-w-xs text-right text-xs ${msg.ok ? "text-zinc-700" : "text-[#a12324]"}`}>{msg.text}</span>}
-    </span>
   );
 }
 

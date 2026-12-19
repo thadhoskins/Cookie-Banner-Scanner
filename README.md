@@ -1,10 +1,12 @@
-# Cookie Compliance Monitor
+# Cookie Compliance
 
-Scans Trimble-owned websites in a real browser and reports whether their cookies and
+One app with two modules. **Monitor** scans Trimble-owned websites in a real browser and reports whether their cookies and
 trackers behave correctly for each jurisdiction (EU opt-in, California opt-out, and a
 US baseline for comparison). Where OneTrust is the consent platform, it also checks that cookies
 behave the way OneTrust is configured. Results go to a local, sortable and filterable
-dashboard, with an issue view that shows problems shared by many sites.
+dashboard, with an issue view that shows problems shared by many sites. **OneTrust** brings
+in the OneTrust tool's work (scan schedules, script publishing, unknown cookies); its server
+side is in place and its screens come next (see [`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)).
 
 It runs in two ways:
 
@@ -108,7 +110,7 @@ npm run import -- data/sites/new-sites.csv --merge
 With `--merge`, blank cells keep the current values. Without it, the file replaces the
 whole list. Scan results are kept either way.
 
-You can also do this on the dashboard's **Site list** page:
+You can also do this on the dashboard's **Site inventory** page (Admin):
 
 1. Choose or drop a CSV file, or paste the rows.
 2. Pick **Add to the list and update listed sites** or **Replace the whole list**.
@@ -192,8 +194,8 @@ Useful options:
 
 - `--only trimble-com,www-trimble-com` scans only those sites (use the site id or host).
 - `--new` scans only sites with no scan from that pass's location yet, for example ones you
-  just added. In the dashboard: **Scan now → New sites only**, or the **Scan the new sites**
-  button that appears after an import adds sites.
+  just added. In the dashboard: **Start › Compliance scan → New sites only**, or the **Scan the
+  new sites** button that appears after an import adds sites.
 - `--max-pages 5` sets the page cap for this run.
 - `--headful` shows the browser window.
 - `--fresh-crawl` rediscovers pages instead of reusing the list from the last 7 days.
@@ -212,8 +214,8 @@ which service answered what. `npm run egress` shows the same, plus your public I
 A 10-page site takes a few minutes per pass (four browser sessions of up to 10 pages each).
 By default, three sites run in parallel, with no more than one at a time per host.
 
-You can also start passes from the dashboard's **Scans** page, which shows the location
-check, progress and a live log.
+You can also start passes from the dashboard: **Start › Compliance scan** shows the location
+check, and **Activity** shows the progress and a live log.
 
 ## Look at the results
 
@@ -225,12 +227,47 @@ Open the address it prints, normally http://localhost:4300. It listens only on t
 If port 4300 is busy, the server uses the next free port and prints which one. To pick a
 port yourself, set `PORT` in `.env`.
 
-The header shows **Scanning from** with the location this machine's internet traffic
-appears to come from, and which pass it matches (US, California or EU). Click it to
-check again after you connect or disconnect the VPN. **Scan now** in the header, and
-**Scan this site** on a site's page, start a pass from this machine. Start is disabled
-when the location matches no pass. These controls are for local trials only: they go
-away when regional scanners take over, and setting `SCANNER_MODE=cloud` hides them now.
+### The layout
+
+The **sidebar** has every page:
+
+| Section | Pages |
+|---|---|
+| | **Overview**, **Sites** |
+| Monitor | **Issues**, **Cookies**, **Scans**, **Reachability** |
+| OneTrust | **Scan schedules**, **Script publishing**, **Unknown cookies** (the screens come in the next release; for now each shows whether the module is connected and what the last refresh loaded) |
+| Admin | **Site inventory** (import the site list), **Scanners**, **Activity and logs**, **Settings** |
+
+The **header** is the same on every page:
+
+- **Find a site:** type part of a name, address or organization and press Enter. Sites opens
+  with that search, offline sites included.
+- **Activity:** the number of jobs running. Click it for the Activity panel: every
+  compliance scan, the reachability check and the OneTrust job, with progress, **Stop**,
+  **Resume**, the log and **Diagnostics**. Starting anything opens it.
+- **Start:** **Compliance scan…** or **Reachability check…**. Both open one dialog: the
+  locations, which sites (the selected sites, all sites, new sites; for a check also offline
+  sites, dead sites or a pasted list), pages per site, and **Check reachability first**.
+  Pages open the same dialog with the sites filled in: **Scan this site** on a site's page,
+  **Scan…** and **Check reachability…** when rows are selected on Sites.
+- In the cloud, your name and **Sign out**.
+
+**Filters live in the address.** Every filter, search and sort on Sites, Issues, Cookies,
+Reachability and Site inventory is part of the page's address (for example
+`#/sites?q=survey&online=all&sort=-last`), so a filtered view survives a reload and can be
+bookmarked or sent to someone. **Clear filters** empties them. Old addresses still work:
+`#/unreachable` opens Reachability and `#/import` opens Site inventory.
+
+**Selecting sites.** On Sites, tick rows (or the header box for the whole page, or **Select
+all N in this view** for every page of the current filters). The bar that appears starts a
+scan or a reachability check of just those sites.
+
+**Locally**, the Start dialog shows where this machine's internet traffic appears to come from,
+and which pass it matches (US, California or EU). Click **Check location again** after you
+connect or disconnect the VPN. The pass that matches is picked; you can pick another, and the
+scan checks the location before it starts. The same location check is on **Settings** and
+**Scanners**. **In the cloud**, the dialog lists the approved scanners' locations instead, and
+only admins can start scans and checks.
 
 - **Overview:** status by jurisdiction, the issues across the most sites, and blocked sites.
 - **Sites:** a sortable, filterable table with one status per jurisdiction. Click a row
@@ -238,7 +275,7 @@ away when regional scanners take over, and setting `SCANNER_MODE=cloud` hides th
 - **Issues:** findings grouped by check and subject (for example, one cookie across many
   sites). Use “Export all findings (CSV)” to send results on.
 
-Long lists come in pages: Sites, Site list (which also has a search box), Unreachable,
+Long lists come in pages: Sites, Site inventory (which also has a search box), Reachability,
 Cookies, Scans, a site's history, cookies and trackers, the rows under each issue, the
 sites listed for a cookie, and the reachability check results. Above the list (and below
 it, when the page is long) are the row count, first / previous / next / last, a page
@@ -259,7 +296,7 @@ npm run report
 
 ### Cookies
 
-The **Cookies** tab lists every cookie seen on the scanned sites, from each site's latest scan
+The **Cookies** page lists every cookie seen on the scanned sites, from each site's latest scan
 in every location. By default, names that differ only by an ID are shown together: the GA4
 cookies `_ga_ABC123` and `_ga_XYZ789` are one entry, `_ga_*`. Choose **Each name** to split them.
 The patterns come from the cookie database's wildcard entries (`_ga_*`, `AMCV_*`,
@@ -280,9 +317,9 @@ platform, or exact name.
 Descriptions, owners and retention come from the Open Cookie Database. After pulling this
 change, the bundled copy already has them; `npm run kb:update` refreshes it.
 
-### Unreachable sites
+### Unreachable sites (the Reachability page)
 
-The **Unreachable** tab lists sites the scanner couldn't reach in any location, from each
+The **Reachability** page (formerly the Unreachable tab) lists sites the scanner couldn't reach in any location, from each
 site's latest scan, plus rows of the imported list that have no usable URL. Each entry has
 one or more tags, grouped as:
 
@@ -314,12 +351,12 @@ keeps them.
 Only pages on a site's own host are assessed for it. When the start URL redirects to
 another host:
 
-- **No pages of its own:** the site's status is **Redirected**, and the Sites tab shows where
+- **No pages of its own:** the site's status is **Redirected**, and the Sites page shows where
   it goes (→ host, linked when that host is in the list, otherwise marked *not listed*).
   Nothing the target site does counts for it. The target is assessed as its own site.
 - **Pages of its own:** if the host's sitemap lists pages it serves itself (for example a
   sign-in page), the scan starts again from that page in a fresh browser, so nothing from
-  the redirect target is counted, and the site is assessed on its own pages. The Sites tab
+  the redirect target is counted, and the site is assessed on its own pages. The Sites page
   notes *start page redirects*.
 - A redirect to a page that fails is **Not live**, noted *broken redirect*.
 - A redirect that stays on the same host (for example `/` → `/en/home`) is followed and
@@ -329,7 +366,7 @@ another host:
 (`example.com` → `www.example.com`, or a subdomain to the main domain), the site also gets a
 *host switch* note and an info finding, *Host switch on the same domain*. A cookie banner set
 up for one host may not show, or may not keep the visitor's choice, on the other. It isn't
-a failure and doesn't change the status. The Issues tab lists every site it applies to.
+a failure and doesn't change the status. The Issues page lists every site it applies to.
 
 Scans stored before this change are re-scored when the server starts (rules `2026-12-r4`),
 so redirect-only sites change from Non-compliant to Redirected without rescanning.
@@ -351,24 +388,25 @@ The result is one of these:
 A site whose name doesn't resolve, or that refuses connections over HTTPS and HTTP, is Down
 without a browser load. Bot walls and sign-in pages count as reachable.
 
-**Running it on its own.** Use the **Reachability check** panel at the top of the
-**Unreachable** tab:
+**Running it on its own.** Use **Start › Reachability check**, or the buttons in the
+**Reachability check** panel at the top of the **Reachability** page, which open the same dialog:
 - **Check offline sites (N):** every offline site, dead ones included. Use it to see whether
   anything has come back.
 - **Check dead sites (N):** only the sites marked dead.
 - **Check all sites (N):** every company-owned site in the list.
-- **Check a list:** paste addresses or host names, one per line, then click *Check listed*.
+- **Check a list:** paste addresses or host names, one per line, then click *Start check*.
   Entries that match the site list are recorded like any other check. Entries that don't
   match are checked but not recorded.
 - **One site:** click *Check reachability* on the site's page.
+- **Selected sites:** tick them on Sites, then *Check reachability…*.
 
 The results table shows each site's result, the detail, its status now (online, offline,
-dead) and what changed. Click a result count to see only those sites. *Stop* ends a check
-early. Click the panel's header to collapse it; collapsed, it shows the last check in one
+dead) and what changed. Click a result count to see only those sites. *Stop* (here or in
+Activity) ends a check early. Click the panel's header to collapse it; collapsed, it shows the last check in one
 line, or the progress of one that is running.
 
-**Before a compliance scan.** Every scan form has a **Check reachability first** box, ticked
-by default: *Scan now*, *Start pass* on the Scans tab, and *Start scan* in the cloud. Sites
+**Before a compliance scan.** The Start dialog has a **Check reachability first** box, ticked
+by default. Sites
 the check finds Down are stored as *Not live: Reachability check: …* and are not scanned;
 they carry the *Reachability check* tag here. Every other site gets the full scan. Untick the
 box to save time when you know the sites are online; the browser scan then finds any that
@@ -393,12 +431,12 @@ deployment guide.)
   server starts.
 
 A failing site shows *Failing 2 of 3* on the Sites list, the site page and here. The
-Unreachable tab's **Failed scans** column shows each site's failures in a row, and how many
+Reachability page's **Failed scans** column shows each site's failures in a row, and how many
 of its last scans and checks failed (up to 40 are kept). Sort by it to see the worst first.
 
 **Offline.** After **3 failures in a row** (`OFFLINE_AFTER_FAILURES`), a site is tagged
 **Offline**, whatever the number of days. Dead sites are offline too. **Sites** and **Site
-list** hide offline sites by default: pick *Offline sites* or *All sites* in their **Show**
+inventory** hide offline sites by default: pick *Offline sites* or *All sites* in their **Show**
 filter to see them. An offline site that isn't dead is still scanned, and the first scan or
 check that reaches it brings it back online.
 
@@ -408,7 +446,7 @@ example, a site that was retired), with an optional note.
 **Bringing a site back.**
 - **A reachability check** that finds the site Live, Redirected or Blocked brings it back,
   and the next pass scans it. Check one site from its page, or every offline or dead site
-  from the Unreachable tab. A parked page or a hosting "no site here" page is still Down.
+  with **Start › Reachability check**. A parked page or a hosting "no site here" page is still Down.
 - **By hand:** *Bring back* on the site page. A site someone marked dead by hand only comes
   back this way. A check that finds it working says so, but leaves it dead.
 
@@ -451,12 +489,13 @@ The cookie database is matched carefully. A generic name such as `token`, `uid`,
 otherwise it's unclassified, with a hint naming the vendor that uses that name. Name
 prefixes shorter than four characters are not used.
 
-The **All findings / Confirmed only** switch in the header changes what counts toward
+The **All findings / Confirmed only** switch on **Settings** changes what counts toward
 status. **All findings**: any high finding makes a site non-compliant, any medium finding
 at risk. **Confirmed only**: only confirmed compliance findings count. Findings about
 OneTrust setup or the scanner itself, and likely or check-by-hand findings, don't count;
 a site with only those shows **Needs review**. Set `STATUS_MODE=confirmed` in `.env` to make
-that the default. The Privacy team decides which is used for reporting.
+that the default. The Privacy team decides which is used for reporting. While *Confirmed only*
+is on, the footer says so.
 
 When the rules change, stored scans are re-scored when the server starts (no rescanning).
 To do it yourself: `npm run rescore`. It prints which statuses changed.
@@ -464,8 +503,12 @@ To do it yourself: `npm run rescore`. It prints which statuses changed.
 ## OneTrust module
 
 The OneTrust tool (scan schedules, script publishing, unknown cookies) is being merged in as the
-app's second module ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)). **Step 1, the server side, is
-done; its screens come in steps 2 and 3.** Until then it is used through its API.
+app's second module ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)). **Step 1, the server side,
+and step 2, the new layout, are done; its screens come in step 3.** Until then it is used
+through its API. The sidebar's OneTrust pages show whether it is connected and what the last
+refresh loaded; **Activity** shows a running OneTrust job, and **Activity and logs** lists
+every change made to OneTrust from here; **Settings** shows whether changes are switched on
+and whether you may make them.
 
 **Set up.** Put the OneTrust client credential in `.env` (see `.env.example`), then restart the
 server. These are the names the old tool used:

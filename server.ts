@@ -44,7 +44,8 @@ async function frontEnd() {
       } catch (e) { next(e); }
     });
   } else {
-    const dist = path.resolve("dist");
+    // DIST_DIR: another build of the dashboard (the UI tests build into a temporary folder).
+    const dist = path.resolve(process.env.DIST_DIR || "dist");
     app.use(express.static(dist));
     app.get("*", (_req, res) => res.sendFile(path.join(dist, "index.html")));
   }
@@ -73,7 +74,7 @@ await frontEnd();
 function listen(port: number, triesLeft: number) {
   const onListening = () => {
     httpServer.off("error", onError);
-    console.log(`Cookie Compliance Monitor: http://localhost:${port}  (data: ${SETTINGS.dataDir})`);
+    console.log(`Cookie Compliance: http://localhost:${port}  (data: ${SETTINGS.dataDir})`);
   };
   const onError = (err: NodeJS.ErrnoException) => {
     httpServer.off("listening", onListening);

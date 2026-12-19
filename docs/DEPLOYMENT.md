@@ -513,7 +513,7 @@ npm run cdk -- deploy "Ccm-dev-Scanner-*" -c env=dev --concurrency 3
 - Each scanner stack takes 3–5 minutes, plus the image build or push the first time (§6.1).
 - Confirm each scanner's alert subscription email.
 - You can also deploy one scanner at a time, for example `npm run cdk -- deploy Ccm-dev-Scanner-eu -c env=dev`.
-- At the end of each deploy, the scanner registers itself with the hub (§7.6). Scanners in the settings file are approved automatically, and appear on the Scans page within a minute or so, as "Not run yet" until a task has run.
+- At the end of each deploy, the scanner registers itself with the hub (§7.6). Scanners in the settings file are approved automatically, and appear on **Admin › Scanners** within a minute or so, as "Not run yet" until a task has run.
 
 **Deploy order** is always the hub first, then the scanners:
 - A scanner's deploy sends its registration to the hub's reports queue. If the hub isn't deployed, that step fails with "The specified queue does not exist", and CloudFormation rolls the scanner stack back.
@@ -562,7 +562,7 @@ Rules:
 - Registering again (every deploy) updates the record and keeps its state. A change of location or region sends it back to `pending`.
 - A removed scanner that registers again starts as `pending`.
 
-**Approving a scanner.** On the Scans page, the Scanners panel lists every registered scanner with its state. A notice counts the scanners waiting for approval. Admins see **Approve** on pending and disabled scanners and **Disable** on approved ones; both ask for confirmation, and the record shows who decided and when. Only approved scanners are offered as scan locations.
+**Approving a scanner.** On **Admin › Scanners**, the Scanners panel lists every registered scanner with its state. A notice counts the scanners waiting for approval. Admins see **Approve** on pending and disabled scanners and **Disable** on approved ones; both ask for confirmation, and the record shows who decided and when. Only approved scanners are offered as scan locations.
 
 **Re-registering.** A deploy re-registers the scanner whenever its registration changes, which includes the image version, so normally every deploy from a new commit does. To force it, for example after restoring the hub's data, deploy with a new value of `register`:
 
@@ -689,7 +689,7 @@ Work through these checks after the first deploy, and after any change to the in
 3. **Roles work.**
    - A user in a viewer group can't start scans: the buttons are disabled with "Only admins can start scans".
    - A user in neither group is refused with a message to ask the Privacy team.
-4. **The scanners registered.** The Scans page lists the three scanners as "Approved", with "registered … ago". Each shows "Not run yet" until its first task runs. If one is missing, see §18 ("A deployed scanner doesn't appear").
+4. **The scanners registered.** **Admin › Scanners** lists the three scanners as "Approved", with "registered … ago". Each shows "Not run yet" until its first task runs. If one is missing, see §18 ("A deployed scanner doesn't appear").
 5. **Sign-out works.** Sign out. You end up on Okta's sign-in page, because the Okta session ended too. Sign in again.
 6. **One-site scan.** On a site's page, click **Scan this site**. Within about a minute, a task starts in the `homePass` scanner's cluster; check the ECS console → cluster `ccm-dev-us` → Tasks.
    - The task's log in `/ccm-dev/scanner/us` shows:
@@ -698,7 +698,7 @@ Work through these checks after the first deploy, and after any change to the in
      - `Scanner us exiting (idle) after 1 job(s).` about a minute after the queue empties.
    - The scan appears on the site's page, with screenshots.
 7. **Every location.**
-   1. On the Scans page, start a scan of one or two sites from all three locations.
+   1. On Sites, tick one or two sites, then **Scan…** (or **Start › Compliance scan**) from all three locations.
    2. Each scanner shows a green "Location <country>-<region>" line.
    3. The run finishes with results per location.
 8. **Alarms.** In CloudWatch → Alarms, the `Ccm-dev-*` alarms are "OK" or "Insufficient data", not "In alarm".
@@ -713,10 +713,10 @@ Work through these checks after the first deploy, and after any change to the in
 | How | Who | What runs |
 |---|---|---|
 | Schedule (`schedule.sweep`) | automatic | Every active site marked as company-owned in the site list, from every location. Dead sites are left out; offline sites are included. |
-| Scans page → scan form | admin | Chosen locations; all active sites, or only sites never scanned there; the page limit; and whether to rediscover pages. |
+| **Start › Compliance scan** (also **Scan this site**, and **Scan…** on selected sites) | admin | Chosen locations; the selected sites, all active sites, or only sites never scanned there; the page limit; and whether to rediscover pages. |
 | Site list → **Scan the new sites** | admin | Sites added by the last import, from every location. |
 | A site's page → **Scan this site** | admin | One site, from the `homePass` location, through the priority queue. |
-| Unreachable → **Reachability check** (offline, dead, all, or a pasted list) and a site's page → **Check reachability** | admin | The reachability check, in the background on the tasks Lambda: one plain HTTP request per site from the hub (no browser there). No DNS or a refused connection counts a failure. Other results from a plain request alone are *unconfirmed* and move nothing, except that an **offline** site they don't settle is confirmed by a scan from the `homePass` location, which loads it in a browser and brings it back if it works. |
+| **Start › Reachability check** (selected, offline, dead, all, or a pasted list) and a site's page → **Check reachability** | admin | The reachability check, in the background on the tasks Lambda: one plain HTTP request per site from the hub (no browser there). No DNS or a refused connection counts a failure. Other results from a plain request alone are *unconfirmed* and move nothing, except that an **offline** site they don't settle is confirmed by a scan from the `homePass` location, which loads it in a browser and brings it back if it works. |
 | `npm run cloud -- sweep --env dev [--pass eu] [--new] [--pages 10]` | operator | The same as the schedule, from the command line. |
 
 ### 11.2 What happens
@@ -732,7 +732,7 @@ With the defaults (4 tasks of 3 browsers per location, 10 pages per site), a 500
 
 ### 11.3 Pause, resume, cancel
 
-On the Scans page, per run:
+In **Activity** and on the Scans page, per run:
 
 - **Pause:** scanners stop taking that run's jobs within about 30 seconds and drop the queued ones; scans already in progress finish. **Resume** sends the unfinished jobs again and starts tasks.
 - **Cancel:** the same, and the run ends.
@@ -752,10 +752,10 @@ Jobs expire 72 hours after they are sent (`JOB_TTL_HOURS`). A run that sat pause
 | Scheduled sweeps, reachability, imports | the log group of `ccm-<env>-tasks` |
 | Reports applied or refused | the log group of `ccm-<env>-ingest`: one event per report, `ingest.<report type>` (warn when it wasn't applied), `ingest.bad` (dropped), `ingest.retry` |
 | A scanner's work | `/ccm-<env>/scanner/<id>` in the scanner's region: one stream per task |
-| A whole run | the Scans page → **Diagnostics** on the run: the run, its log on the hub and its failures, as one file |
+| A whole run | **Activity** or the Scans page → **Diagnostics** on the run: the run, its log on the hub and its failures, as one file |
 | Running scanner tasks | ECS → cluster `ccm-<env>-<id>` → Tasks |
 | Queues | SQS in each region: messages visible and in flight on `-jobs.fifo` and `-now.fifo`; the dead-letter queues |
-| Scanner status | the Scans page: last seen, egress location, tasks, jobs |
+| Scanner status | **Admin › Scanners**: last seen, egress location, tasks, jobs |
 
 Function logs are kept for 3 months, scanner logs for 1 month.
 
@@ -932,10 +932,10 @@ The hub doesn't need a deploy for any of these: scanners register themselves (§
 
 - **Add:** add an entry to `scanners` and deploy the new scanner stack, `npm run cdk -- deploy Ccm-dev-Scanner-<id> -c env=dev`.
   - It registers at the end of the deploy and is approved, because it is in the settings file.
-  - The hub's pre-approved list comes from the settings file at the hub's last deploy. If you haven't deployed the hub since adding the entry, the scanner shows as pending: approve it on the Scans page, or deploy the hub and then the scanner again.
+  - The hub's pre-approved list comes from the settings file at the hub's last deploy. If you haven't deployed the hub since adding the entry, the scanner shows as pending: approve it on **Admin › Scanners**, or deploy the hub and then the scanner again.
 - **Move a location to another region:** don't change `region` on an existing scanner. Add a new scanner with a new `id` and the same `passId`, and deploy it. It registers as pending, because the location already has a scanner. Approve it on the Scans page: that disables the old one ("Replaced by scanner …"). Then remove the old entry and destroy its stack.
 - **Remove:** finish or cancel its runs. Run `npm run cdk -- destroy Ccm-dev-Scanner-<id> -c env=dev`. The destroy deregisters it (state `removed`). Then remove the entry from `scanners`. Destroy the stack before you delete the settings entry, or keep a copy of the settings file to destroy it with later.
-- **Pause a scanner without removing it:** Disable it on the Scans page. Approve it again to resume.
+- **Pause a scanner without removing it:** Disable it on **Admin › Scanners**. Approve it again to resume.
 
 ### 13.4 Rotating secrets
 
@@ -1085,9 +1085,9 @@ Ad hoc one-site scans cost cents.
 | "Request from another site refused" (403) on changes | The dashboard was opened through another address than `PUBLIC_URL` | Use the configured address (§8) |
 | Sign-out shows an Okta error page | `<Url>/` isn't a sign-out redirect URI of the app, or the `ccm_idt` cookie was missing (a very large ID token, or a session from before an upgrade) | Add the sign-out redirect URI (§7.3). The monitor's session has already ended either way; close the tab, or sign out at Okta. |
 | A scanner stack deploy fails at `Registration` with "The specified queue does not exist" | The hub isn't deployed, or `env`, `account` or `hubRegion` differ from the hub's | Deploy the hub first (§7.2), with the same settings file |
-| A deployed scanner doesn't appear on the Scans page | Its registration was refused | The ingest function's log: search for "Registration of scanner". It lists each problem. "unexpected sender" means the message didn't come from the scanner's roles (§7.6). Fix, then deploy the scanner with `-c register=<new value>` |
-| A scanner shows "Waiting for approval" | It isn't in the settings file the hub was last deployed with, or another scanner holds its location, or its location or region changed | An admin approves it on the Scans page (§7.6) |
-| The location isn't offered when starting a scan | Its scanner isn't approved | Approve it on the Scans page |
+| A deployed scanner doesn't appear on Admin › Scanners | Its registration was refused | The ingest function's log: search for "Registration of scanner". It lists each problem. "unexpected sender" means the message didn't come from the scanner's roles (§7.6). Fix, then deploy the scanner with `-c register=<new value>` |
+| A scanner shows "Waiting for approval" | It isn't in the settings file the hub was last deployed with, or another scanner holds its location, or its location or region changed | An admin approves it on Admin › Scanners (§7.6) |
+| The location isn't offered when starting a scan | Its scanner isn't approved | Approve it on Admin › Scanners |
 | A scan never starts; the run says "Could not start scanner tasks: …" | Fargate quota, a scanner stack not deployed, or no Spot and on-demand capacity | Check the tasks or api log for the ECS error, and §4.2 |
 | Tasks start but stop at once | The image can't be pulled, or a setting is missing | ECS → the stopped task → "Stopped reason" and the log stream. Exit code 64: a required setting is missing. |
 | Tasks exit with code 2 and the runs pause | Location check failed | §12.4 |

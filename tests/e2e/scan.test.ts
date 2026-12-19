@@ -364,7 +364,7 @@ test("the API pages long lists and hides offline sites by default (Sites, Site l
     const base = await new Promise<string>((resolve, reject) => {
       let out = "";
       const t = setTimeout(() => reject(new Error(`server did not start:\n${out}`)), 30_000);
-      const read = (b: Buffer) => { out += b; const m = out.match(/(http:\/\/[^\s]+)/); if (m && /Cookie Compliance Monitor/.test(out)) { clearTimeout(t); resolve(m[1].replace("localhost", "127.0.0.1")); } };
+      const read = (b: Buffer) => { out += b; const m = out.match(/(http:\/\/[^\s]+)/); if (m && /Cookie Compliance: http/.test(out)) { clearTimeout(t); resolve(m[1].replace("localhost", "127.0.0.1")); } };
       server.stdout.on("data", read); server.stderr.on("data", read);
       server.on("exit", (c) => reject(new Error(`server exited (${c}):\n${out}`)));
     });

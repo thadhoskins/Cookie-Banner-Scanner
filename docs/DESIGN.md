@@ -889,7 +889,7 @@ so tests and the browser see the same hosts.
 online, offline, dead) or a pasted list. Pasted entries that aren't in the site list are
 checked but never recorded. And optionally before a compliance scan (the *Check reachability
 first* box, `REACHABILITY_CHECK`): sites found down get a minimal stored result
-(`quickCheck` set, no scenarios), so the dashboards and the Unreachable tab treat it like
+(`quickCheck` set, no scenarios), so the dashboards and the Reachability page treat it like
 any other not-live result.
 
 **Health record (per site, `data/sites/health.json`; a `SiteHealth` item in DynamoDB later).**
@@ -1499,7 +1499,7 @@ Changed in v0.20:
 - **Scanners register themselves.** Each scanner stack sends a `scanner.register` message
   to the hub's reports queue on every deploy, and `scanner.deregister` on destroy. The hub
   checks the sender and the resource names, then records the scanner as approved (if it is
-  in the settings file) or pending. Admins approve and disable scanners on the Scans page,
+  in the settings file) or pending. Admins approve and disable scanners on Admin › Scanners,
   and the hub sends work only to approved scanners. The SSM parameters are gone, and the
   hub's IAM permissions are scoped by name prefix, so adding or moving a scanner needs no
   hub deploy ([`SCANNERS.md`](SCANNERS.md) §4.3).

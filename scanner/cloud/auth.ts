@@ -188,7 +188,7 @@ export async function createAuth(cfg: AuthConfig, deps: { fetch?: typeof fetch; 
       const groupsRaw = claims[cfg.groupsClaim];
       const groups = Array.isArray(groupsRaw) ? groupsRaw.map(String) : typeof groupsRaw === "string" ? [groupsRaw] : [];
       const roles = rolesFor(groups, cfg);
-      if (!roles.includes("viewer")) return res.status(403).send("Your account is signed in but is not in a group that may use the Cookie Compliance Monitor. Ask the Privacy team for access.");
+      if (!roles.includes("viewer")) return res.status(403).send("Your account is signed in but is not in a group that may use Cookie Compliance. Ask the Privacy team for access.");
       const user: User = { sub: String(payload.sub), name: String(claims.name ?? claims.preferred_username ?? claims.email ?? payload.sub), email: claims.email ? String(claims.email) : undefined, roles };
       const session = await new SignJWT({ ...user }).setProtectedHeader({ alg: "HS256" }).setSubject(user.sub).setIssuedAt().setExpirationTime(`${cfg.sessionHours}h`).sign(key);
       const set = [cookie(SESSION, session, cfg.sessionHours * 3600), cookie(LOGIN, "", 0, "/auth")];

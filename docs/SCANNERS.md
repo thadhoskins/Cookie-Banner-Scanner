@@ -231,8 +231,8 @@ Details that matter:
 | Start | Who | Sites in the run |
 |---|---|---|
 | Schedule (weekly by default) | EventBridge Scheduler → the tasks function | Every active company-owned site, not dead |
-| **Scans page: all sites** | Admin | The same, for the chosen locations |
-| **Scans page: new sites** | Admin | Sites with no result from that location yet |
+| **Start › Compliance scan: all sites** | Admin | The same, for the chosen locations |
+| **Start › Compliance scan: new sites** | Admin | Sites with no result from that location yet |
 | **Site list: Scan the new sites** | Admin, after an import | The same, from every location |
 | **Chosen sites** | Admin; also the API (`POST /api/runs` with `siteIds`) | The listed sites, dead ones included |
 | **Scan this site** / confirming a reachability check of offline sites | Admin | One site, or the offline sites the hub's check couldn't settle, from the home location (`homePass`, default US) |
@@ -322,9 +322,9 @@ The hub's IAM permissions match: it can send only to queues named `ccm-<env>-*-j
 - Scanners in the settings file (`PREAPPROVED_SCANNERS`, set at the hub's deploy) are approved on their first registration, unless the location already has an approved scanner.
 - Every deploy registers again. That updates the resources, limits and image version, and keeps the state. A change of location or region sends the scanner back to `pending`.
 - A removed scanner that registers again starts as `pending`.
-- Admins approve and disable scanners on the Scans page (`POST /api/scanners/<id>/approve` or `/disable`). The record keeps who decided and when.
+- Admins approve and disable scanners on Admin › Scanners (`POST /api/scanners/<id>/approve` or `/disable`). The record keeps who decided and when.
 
-**Status:** the hub stores each scanner's last status (state, location check, image, when last seen) from its `scanner.status` reports. The Scans page shows it beside the registration state.
+**Status:** the hub stores each scanner's last status (state, location check, image, when last seen) from its `scanner.status` reports. Admin › Scanners shows it beside the registration state.
 
 Texas is not part of the plan. It was in the local trial only because the trial machine is in Texas; it is now the US baseline (`us`).
 
