@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { clearTokenCache, publishScripts, type OneTrustConfig } from "./onetrust";
-import { buildPublishRequests, parsePublishBody } from "./publish";
+import { clearTokenCache, publishScripts, type OneTrustConfig } from "../../onetrust/client";
+import { buildPublishRequests, parsePublishBody } from "../../onetrust/publish";
 
 const DOMAIN = "f2229953-b4b5-4042-8cb9-b78038cc4c46";
 const config: OneTrustConfig = {

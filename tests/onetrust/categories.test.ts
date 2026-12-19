@@ -7,8 +7,8 @@ import {
   suggestFromKnownCatalog,
   suggestFromNamePattern,
   suggestFromSimilarCategory,
-} from "./categories";
-import { classifyUnknownCookie, isUnknownCookie, parseInventoryCookie, toUnknownCookieRow } from "./cookies";
+} from "../../onetrust/categories";
+import { classifyUnknownCookie, isUnknownCookie, parseInventoryCookie, toUnknownCookieRow } from "../../onetrust/cookies";
 
 describe("cookie category helpers", () => {
   it("detects unknown labels and resolves default categories", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { parseOneTrustHost } from "./hosts";
+import { parseOneTrustHost } from "../../onetrust/hosts";
 import {
   clearTokenCache,
   listUnknownCookies,
@@ -8,8 +8,8 @@ import {
   listWebsites,
   scheduleWebsites,
   type OneTrustConfig,
-} from "./onetrust";
-import { buildSchedulePayload, needsMonthlySchedule, parseScheduleBody, staggeredScanDate, STAGGER_DAYS } from "./schedule";
+} from "../../onetrust/client";
+import { buildSchedulePayload, needsMonthlySchedule, parseScheduleBody, staggeredScanDate, STAGGER_DAYS } from "../../onetrust/schedule";
 
 const NOW = new Date("2026-12-18T16:00:00.000Z");
 const DOMAIN = "f2229953-b4b5-4042-8cb9-b78038cc4c46";

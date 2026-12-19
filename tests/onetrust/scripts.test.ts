@@ -7,7 +7,7 @@ import {
   parsePublishStatus,
   publishNeedsReason,
   type ScriptPublishRow,
-} from "./scripts";
+} from "../../onetrust/scripts";
 
 const bothPublished: ScriptPublishRow = {
   domainId: "f2229953-b4b5-4042-8cb9-b78038cc4c46",

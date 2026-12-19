@@ -14,7 +14,7 @@
     "diagnostics": "tsx cli.ts diagnostics",
     "check": "tsx cli.ts check",
     "kb:update": "tsx scripts/update-kb.ts",
-    "test": "node --import tsx --test tests/*.test.ts",
+    "test": "node --import tsx --test tests/*.test.ts tests/onetrust/*.test.ts",
     "test:e2e": "node --import tsx --test tests/e2e/*.test.ts",
     "build": "vite build && esbuild server.ts cli.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outdir=dist/server",
     "start": "node dist/server/server.js --production",
