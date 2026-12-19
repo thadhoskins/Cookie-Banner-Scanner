@@ -2,7 +2,7 @@
 // (EFS for the JSON store, S3 for scans and screenshots), the scan-reports queue and ingest,
 // the sweep schedule, alarms and a budget. docs/DEPLOYMENT.md walks through it.
 import path from "node:path";
-import { Annotations, CfnOutput, Duration, RemovalPolicy, Stack, Tags, type StackProps } from "aws-cdk-lib";
+import { Annotations, CfnOutput, Duration, RemovalPolicy, SecretValue, Stack, Tags, type StackProps } from "aws-cdk-lib";
 import * as apigw from "aws-cdk-lib/aws-apigatewayv2";
 import * as integrations from "aws-cdk-lib/aws-apigatewayv2-integrations";
 import * as budgets from "aws-cdk-lib/aws-budgets";
@@ -82,6 +82,12 @@ export class HubStack extends Stack {
       generateSecretString: { secretStringTemplate: JSON.stringify({ clientSecret: "SET-ME" }), generateStringKey: "sessionSecret", passwordLength: 48, excludePunctuation: true },
     });
 
+    // The OneTrust client secret (set by hand after deploy), only when the OneTrust module is set up.
+    const oneTrustSecret = c.onetrust ? new secrets.Secret(this, "OneTrustSecret", {
+      secretName: n.oneTrustSecret, description: "Cookie Compliance OneTrust module: clientSecret of the OneTrust client credential",
+      secretObjectValue: { clientSecret: SecretValue.unsafePlainText("SET-ME") },
+    }) : undefined;
+
     // ------------------------------------------------------------ functions
     const code = lambda.Code.fromAsset(path.join(props.root, "dist", "lambda"));
     const sg = new ec2.SecurityGroup(this, "FnSg", { vpc, allowAllOutbound: true, description: "Hub functions" });
@@ -103,6 +109,10 @@ export class HubStack extends Stack {
       OIDC_ISSUER: c.oidc.issuer, OIDC_CLIENT_ID: c.oidc.clientId, ...(c.oidc.scopes ? { OIDC_SCOPES: c.oidc.scopes } : {}), // default: chosen by issuer (scanner/cloud/auth.ts)
       OIDC_GROUPS_CLAIM: c.oidc.groupsClaim ?? "groups", VIEWER_GROUPS: (c.oidc.viewerGroups ?? []).join(","), ADMIN_GROUPS: (c.oidc.adminGroups ?? []).join(","),
       OIDC_SECRET_ARN: oidcSecret.secretArn, NODE_OPTIONS: "--enable-source-maps",
+      ...(c.onetrust ? {
+        ONETRUST_HOST: c.onetrust.host, ONETRUST_CLIENT_ID: c.onetrust.clientId, ONETRUST_SECRET_ARN: oneTrustSecret!.secretArn,
+        ONETRUST_ADMIN_GROUPS: (c.onetrust.adminGroups ?? []).join(","), ONETRUST_WRITES: c.onetrust.writes === false ? "false" : "true",
+      } : {}),
       ...c.hubEnvironment,
     };
 
@@ -120,6 +130,7 @@ export class HubStack extends Stack {
     for (const fn of [apiFn, tasksFn, ingestFn]) {
       bucket.grantReadWrite(fn);
       oidcSecret.grantRead(fn);
+      oneTrustSecret?.grantRead(fn);
       fs.grant(fn, "elasticfilesystem:ClientMount", "elasticfilesystem:ClientWrite");
     }
     // Dispatch: send jobs to any scanner of this deployment and start its tasks. Scoped by the fixed
@@ -177,6 +188,16 @@ export class HubStack extends Stack {
       });
     }
 
+    if (c.onetrust?.refresh) {
+      const role = new iam.Role(this, "OneTrustRefreshRole", { assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com") });
+      tasksFn.grantInvoke(role);
+      new scheduler.CfnSchedule(this, "OneTrustRefresh", {
+        name: `${n.prefix}-onetrust-refresh`, description: "Reload websites, script status and unknown cookies from OneTrust",
+        scheduleExpression: c.onetrust.refresh, scheduleExpressionTimezone: c.schedule?.timezone ?? "UTC", flexibleTimeWindow: { mode: "FLEXIBLE", maximumWindowInMinutes: 30 },
+        target: { arn: tasksFn.functionArn, roleArn: role.roleArn, input: JSON.stringify({ task: "onetrust-refresh" }), retryPolicy: { maximumRetryAttempts: 1 } },
+      });
+    }
+
     // ------------------------------------------------------------ alarms and budget
     const topic = new sns.Topic(this, "Alerts", { topicName: `${n.prefix}-alerts` });
     if (c.alertEmail) topic.addSubscription(new subs.EmailSubscription(c.alertEmail));
@@ -186,7 +207,7 @@ export class HubStack extends Stack {
     alarm("ReportsDlqAlarm", reportsDlq.metricApproximateNumberOfMessagesVisible({ period: Duration.minutes(5) }), "Scanner reports the hub could not apply (see the Ingest log)");
     alarm("IngestErrors", ingestFn.metricErrors({ period: Duration.minutes(15) }), "Ingest function errors", 3);
     alarm("ApiErrors", apiFn.metricErrors({ period: Duration.minutes(15) }), "API function errors", 5);
-    alarm("TasksErrors", tasksFn.metricErrors({ period: Duration.hours(1) }), "Sweep or background check failed");
+    alarm("TasksErrors", tasksFn.metricErrors({ period: Duration.hours(1) }), "Sweep, background check or OneTrust job failed");
     alarm("ReportsBacklog", reports.metricApproximateAgeOfOldestMessage({ period: Duration.minutes(5) }), "Scanner reports waiting more than 15 minutes", 900);
     if (c.budgetUsd && c.alertEmail) {
       new budgets.CfnBudget(this, "Budget", {
@@ -200,6 +221,7 @@ export class HubStack extends Stack {
     new CfnOutput(this, "HubBucketName", { value: bucket.bucketName });
     new CfnOutput(this, "ReportsQueueUrl", { value: reports.queueUrl });
     new CfnOutput(this, "OidcSecretArn", { value: oidcSecret.secretArn, description: "Put the IdP client secret in clientSecret" });
+    if (oneTrustSecret) new CfnOutput(this, "OneTrustSecretArn", { value: oneTrustSecret.secretArn, description: "Put the OneTrust client credential's secret in clientSecret" });
     new CfnOutput(this, "TasksFunction", { value: tasksFn.functionName });
     new CfnOutput(this, "IngestFunction", { value: ingestFn.functionName });
     new CfnOutput(this, "ApiFunction", { value: apiFn.functionName });

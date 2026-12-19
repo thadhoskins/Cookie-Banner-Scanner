@@ -25,6 +25,7 @@ import type { EgressInfo, SiteScan } from "./scanner/types";
 import type { Auth } from "./scanner/cloud/auth";
 import { cancelCheck, checkCounts, cloudMode, homePass, hubDeps, loadCheck, scannerList, startCheck, startScans, type CheckJob, type CheckRow } from "./scanner/cloud/hub";
 import { cancelRun, resumeRun } from "./scanner/cloud/dispatcher";
+import { oneTrustRoutes } from "./onetrust/routes";
 
 export const app = express();
 app.disable("x-powered-by");
@@ -51,6 +52,8 @@ app.use(["/api", "/evidence"], (req, res, next) => {
   if (cloudMode() && process.env.ALLOW_NO_AUTH !== "1") return res.status(503).json({ error: "Sign-in is not configured" });
   next();
 });
+// The OneTrust module (onetrust/routes.ts): its own roles, reads from its snapshot.
+app.use("/api/onetrust", oneTrustRoutes());
 const userOf = (req: express.Request) => (req as any).user as { name: string; email?: string; roles: string[] } | undefined;
 
 let active: PassHandle | null = null;

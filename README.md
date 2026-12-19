@@ -461,6 +461,85 @@ that the default. The Privacy team decides which is used for reporting.
 When the rules change, stored scans are re-scored when the server starts (no rescanning).
 To do it yourself: `npm run rescore`. It prints which statuses changed.
 
+## OneTrust module
+
+The OneTrust tool (scan schedules, script publishing, unknown cookies) is being merged in as the
+app's second module ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)). **Step 1, the server side, is
+done; its screens come in steps 2 and 3.** Until then it is used through its API.
+
+**Set up.** Put the OneTrust client credential in `.env` (see `.env.example`), then restart the
+server. These are the names the old tool used:
+
+```
+ONETRUST_HOST=app.onetrust.com
+ONETRUST_CLIENT_ID=...
+ONETRUST_CLIENT_SECRET=...
+```
+
+**How it works.**
+- **Reads come from a snapshot.** A *refresh* loads every website, its test and production
+  script status, and the cookies still Unknown, from OneTrust, and saves them in
+  `data/onetrust/snapshot.json` with the time. It takes a while (two script calls per website
+  plus cookie lookups), so it runs in the background. The lists read the snapshot at once.
+- **Changes are reviewed, then applied.** Send a schedule or publish with `"dryRun": true`: the
+  answer shows exactly what would be sent and a `reviewId`. Send it again with
+  `"dryRun": false, "confirm": true` and that `reviewId` to apply it. The server applies only
+  what was reviewed: same websites, same options, same person, within 60 minutes, once. A
+  schedule keeps the reviewed dates.
+- **Every change is in the audit log**, `data/onetrust/audit.jsonl`: who, when, the websites and
+  options, and each website's outcome.
+- **One OneTrust job at a time** (refresh or change). Each OneTrust call is in the log
+  (`npm run logs -- --event onetrust.call`), without tokens.
+- `ONETRUST_WRITES=false` switches off every change.
+
+**Try it** (PowerShell, with the server running):
+
+```powershell
+Invoke-RestMethod http://localhost:4300/api/onetrust/status
+```
+
+```powershell
+Invoke-RestMethod -Method Post http://localhost:4300/api/onetrust/refresh -ContentType application/json -Body '{}'
+```
+
+```powershell
+Invoke-RestMethod http://localhost:4300/api/onetrust/job
+```
+
+When the job's `state` is `done`, the data is in `/api/onetrust/websites`, `/api/onetrust/scripts`
+and `/api/onetrust/unknown-cookies` (these also open in the browser). A monthly scan schedule
+for one website, reviewed and then applied (use one of the low-risk sites chosen for first writes):
+
+```powershell
+$api = "http://localhost:4300/api/onetrust"
+$body = @{ domains = @(@{ domainId = "<website id from /websites>"; domainName = "<its name>" }); geoLocation = "eastus"; stagger = $false; emailRecipient = ""; dryRun = $true; confirm = $false }
+$review = Invoke-RestMethod -Method Post "$api/schedule" -ContentType application/json -Body ($body | ConvertTo-Json -Depth 5)
+$review.requests
+```
+
+```powershell
+$body.dryRun = $false; $body.confirm = $true; $body.reviewId = $review.reviewId
+Invoke-RestMethod -Method Post "$api/schedule" -ContentType application/json -Body ($body | ConvertTo-Json -Depth 5)
+Invoke-RestMethod "$api/job"
+```
+
+Publishing works the same way at `$api/scripts/publish`, with
+`@{ domains = @(...); scriptType = "production"; publishTestFirst = $true; dryRun = $true; confirm = $false }`.
+`Invoke-RestMethod "$api/audit"` lists the changes made.
+
+| Route | Does |
+|---|---|
+| `GET /api/onetrust/status` | Configured or what is missing, the host, writes on or off, what you may do, snapshot times, the current job |
+| `GET /api/onetrust/websites` · `/scripts` · `/unknown-cookies` | The snapshot's websites, script status, unknown cookies with a suggested category |
+| `POST /api/onetrust/refresh` | Reload the snapshot; `{"parts": ["websites"]}` for only some of `websites`, `scripts`, `cookies` |
+| `GET /api/onetrust/job` | The current or last job: progress, outcomes, errors |
+| `POST /api/onetrust/schedule` | Monthly OneTrust scans: review (`dryRun`), then apply (`confirm` + `reviewId`) |
+| `POST /api/onetrust/scripts/publish` | Publish test or production scripts: review, then apply |
+| `GET /api/onetrust/audit` | Changes made to OneTrust, newest first |
+
+In the AWS deployment, changing OneTrust needs the OneTrust admin Okta group (not the admin
+role), and the secret is in Secrets Manager ([`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) §7.7).
+
 ## Logs and troubleshooting
 
 Everything the scanner and the dashboard do is logged as structured events in
@@ -556,7 +635,8 @@ Data from a local trial can be moved in with `npm run cloud -- push-data --env d
 
 ## Not in this milestone
 
-There is no model-assisted review yet (the vendor is still to be decided), no OneTrust API
-import, and no removal of findings by the Privacy team. Sign-in exists only in the AWS
+There is no model-assisted review yet (the vendor is still to be decided), no screens for the
+OneTrust module yet, no import of OneTrust websites into the site list, and no removal of
+findings by the Privacy team. Sign-in exists only in the AWS
 deployment.
 See `docs/DESIGN.md` §10.

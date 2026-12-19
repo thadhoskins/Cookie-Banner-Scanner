@@ -28,7 +28,12 @@ export type OneTrustConfig = {
   host: string;
   clientId: string;
   clientSecret: string;
+  /** Writes are switched off (ONETRUST_WRITES=false): a COOKIE_READ credential is enough. */
+  readOnly?: boolean;
 };
+
+/** Progress of a long call: `done` of `total` websites (or items). */
+export type Progress = (done: number, total: number) => void;
 
 export type Website = {
   domainId: string;
@@ -74,11 +79,13 @@ export function clearTokenCache(): void {
   tokenCache().clear();
 }
 
-export function readConfig(): { ok: true; value: OneTrustConfig } | { ok: false; error: string; missing: string[] } {
+export function readConfig(
+  env: Record<string, string | undefined> = process.env,
+): { ok: true; value: OneTrustConfig } | { ok: false; error: string; missing: string[] } {
   const missing: string[] = [];
-  const hostRaw = process.env.ONETRUST_HOST;
-  const clientId = process.env.ONETRUST_CLIENT_ID?.trim() ?? "";
-  const clientSecret = process.env.ONETRUST_CLIENT_SECRET?.trim() ?? "";
+  const hostRaw = env.ONETRUST_HOST;
+  const clientId = env.ONETRUST_CLIENT_ID?.trim() ?? "";
+  const clientSecret = env.ONETRUST_CLIENT_SECRET?.trim() ?? "";
   if (!hostRaw?.trim()) missing.push("ONETRUST_HOST");
   if (!clientId) missing.push("ONETRUST_CLIENT_ID");
   if (!clientSecret) missing.push("ONETRUST_CLIENT_SECRET");
@@ -124,7 +131,7 @@ async function request(
 }
 
 async function accessToken(config: OneTrustConfig, fetchImpl: typeof fetch): Promise<string> {
-  const cacheKey = `${config.host}\n${config.clientId}`;
+  const cacheKey = `${config.host}\n${config.clientId}\n${config.readOnly ? "read" : "write"}`;
   const cached = tokenCache().get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.token;
 
@@ -142,7 +149,7 @@ async function accessToken(config: OneTrustConfig, fetchImpl: typeof fetch): Pro
   }
   const scopes = String(body["ot-scopes"] ?? body.ot_scopes ?? "");
   const granted = scopes.split(",").map((scope) => scope.trim());
-  if (!granted.includes("COOKIE")) {
+  if (!granted.includes("COOKIE") && !(config.readOnly && granted.includes("COOKIE_READ"))) {
     throw new OneTrustError("This client credential does not include the COOKIE scope.", 403);
   }
   const expiresIn = typeof body.expires_in === "number" ? body.expires_in : 600;
@@ -421,6 +428,7 @@ async function findSimilarCategorizedCookies(
 export async function listUnknownCookies(
   config: OneTrustConfig,
   fetchImpl: typeof fetch = fetch,
+  onProgress?: Progress,
 ): Promise<UnknownCookieRow[]> {
   const websites = await listWebsites(config, fetchImpl);
   const websiteById = new Map(websites.map((site) => [site.domainId.toLowerCase(), site]));
@@ -454,6 +462,7 @@ export async function listUnknownCookies(
         }
       }),
     );
+    onProgress?.(Math.min(index + SCRIPT_CONCURRENCY, websites.length), websites.length);
   }
 
   const merged = new Map<string, InventoryCookie>();
@@ -585,73 +594,83 @@ function toChannelDetails(details: {
   };
 }
 
+/** Test and production script details for one website, with cookie changes since the production publish. */
+export async function loadWebsiteScriptRow(
+  config: OneTrustConfig,
+  site: Website,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ScriptPublishRow> {
+  const [testResult, productionResult] = await Promise.allSettled([
+    getScriptDetails(config, site.domainId, fetchImpl, "test"),
+    getScriptDetails(config, site.domainId, fetchImpl, "production"),
+  ]);
+
+  const test =
+    testResult.status === "fulfilled" ? toChannelDetails(testResult.value) : emptyChannelDetails();
+  const production =
+    productionResult.status === "fulfilled"
+      ? toChannelDetails(productionResult.value)
+      : emptyChannelDetails();
+
+  const channelErrors: string[] = [];
+  if (testResult.status === "rejected") {
+    channelErrors.push(
+      `Test: ${testResult.reason instanceof Error ? testResult.reason.message : "Could not load test script details."}`,
+    );
+  }
+  if (productionResult.status === "rejected") {
+    channelErrors.push(
+      `Production: ${productionResult.reason instanceof Error ? productionResult.reason.message : "Could not load production script details."}`,
+    );
+  }
+
+  let delta = emptyDeltaFields();
+  if (productionResult.status === "fulfilled") {
+    try {
+      delta = await loadCookieDeltaForPublish(
+        config,
+        site,
+        production.publishDate,
+        production.publishStatus,
+        fetchImpl,
+      );
+    } catch (cause) {
+      delta = {
+        ...emptyDeltaFields(),
+        deltaError: cause instanceof Error ? cause.message : "Could not load scan delta.",
+      };
+    }
+  }
+
+  return {
+    domainId: site.domainId,
+    domainName: site.domainName,
+    orgName: site.orgName,
+    lastScannedDate: site.lastScannedDate,
+    test,
+    production,
+    ...delta,
+    error: channelErrors.length > 0 ? channelErrors.join(" ") : null,
+  };
+}
+
 /** Load test and production script details for every website (banner cookies need production). */
 export async function listWebsiteScripts(
   config: OneTrustConfig,
   fetchImpl: typeof fetch = fetch,
+  onProgress?: Progress,
+  websitesIn?: Website[],
 ): Promise<ScriptPublishRow[]> {
-  const websites = await listWebsites(config, fetchImpl);
+  const websites = websitesIn ?? (await listWebsites(config, fetchImpl));
   const rows: ScriptPublishRow[] = new Array(websites.length);
   for (let index = 0; index < websites.length; index += SCRIPT_CONCURRENCY) {
     const slice = websites.slice(index, index + SCRIPT_CONCURRENCY);
-    const settled = await Promise.all(
+    await Promise.all(
       slice.map(async (site, offset) => {
-        const at = index + offset;
-        const [testResult, productionResult] = await Promise.allSettled([
-          getScriptDetails(config, site.domainId, fetchImpl, "test"),
-          getScriptDetails(config, site.domainId, fetchImpl, "production"),
-        ]);
-
-        const test =
-          testResult.status === "fulfilled" ? toChannelDetails(testResult.value) : emptyChannelDetails();
-        const production =
-          productionResult.status === "fulfilled"
-            ? toChannelDetails(productionResult.value)
-            : emptyChannelDetails();
-
-        const channelErrors: string[] = [];
-        if (testResult.status === "rejected") {
-          channelErrors.push(
-            `Test: ${testResult.reason instanceof Error ? testResult.reason.message : "Could not load test script details."}`,
-          );
-        }
-        if (productionResult.status === "rejected") {
-          channelErrors.push(
-            `Production: ${productionResult.reason instanceof Error ? productionResult.reason.message : "Could not load production script details."}`,
-          );
-        }
-
-        let delta = emptyDeltaFields();
-        if (productionResult.status === "fulfilled") {
-          try {
-            delta = await loadCookieDeltaForPublish(
-              config,
-              site,
-              production.publishDate,
-              production.publishStatus,
-              fetchImpl,
-            );
-          } catch (cause) {
-            delta = {
-              ...emptyDeltaFields(),
-              deltaError: cause instanceof Error ? cause.message : "Could not load scan delta.",
-            };
-          }
-        }
-
-        rows[at] = {
-          domainId: site.domainId,
-          domainName: site.domainName,
-          orgName: site.orgName,
-          lastScannedDate: site.lastScannedDate,
-          test,
-          production,
-          ...delta,
-          error: channelErrors.length > 0 ? channelErrors.join(" ") : null,
-        };
+        rows[index + offset] = await loadWebsiteScriptRow(config, site, fetchImpl);
       }),
     );
-    void settled;
+    onProgress?.(Math.min(index + SCRIPT_CONCURRENCY, websites.length), websites.length);
   }
   return rows;
 }
@@ -664,6 +683,7 @@ export async function scheduleWebsites(
   input: ScheduleInput,
   fetchImpl: typeof fetch = fetch,
   now = new Date(),
+  onProgress?: Progress,
 ): Promise<{ dryRun: boolean; requests: SchedulePayloadItem[]; outcomes: ScheduleOutcome[] }> {
   const requests = buildSchedulePayload(input.domains, {
     geoLocation: input.geoLocation,
@@ -705,6 +725,7 @@ export async function scheduleWebsites(
           nextScanDate: item.nextScanDate,
         });
       }
+      onProgress?.(outcomes.length, requests.length);
       continue;
     }
     const body = (await response.json()) as unknown;
@@ -725,6 +746,7 @@ export async function scheduleWebsites(
         nextScanDate: item.nextScanDate,
       });
     }
+    onProgress?.(outcomes.length, requests.length);
   }
   return { dryRun: false, requests, outcomes };
 }
@@ -738,6 +760,7 @@ export async function publishScripts(
   config: OneTrustConfig,
   input: PublishInput,
   fetchImpl: typeof fetch = fetch,
+  onProgress?: Progress,
 ): Promise<{ dryRun: boolean; requests: PublishRequestItem[]; outcomes: PublishOutcome[] }> {
   const requests = buildPublishRequests(input);
   if (input.dryRun) return { dryRun: true, requests, outcomes: [] };
@@ -776,6 +799,7 @@ export async function publishScripts(
       }),
     );
     outcomes.push(...batch);
+    onProgress?.(outcomes.length, requests.length);
   }
 
   return { dryRun: false, requests, outcomes };

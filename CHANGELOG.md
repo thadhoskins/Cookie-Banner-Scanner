@@ -13,6 +13,30 @@ npm version minor --no-git-tag-version
 
 (`patch` or `major` instead of `minor` as fits.) Commit both files with the change.
 
+## 0.7.0 — 2026-12-19
+
+Step 1 of merging in the OneTrust tool ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)): its server
+side. No screens yet (steps 2 and 3).
+
+- **The OneTrust tool is in this repository**, with its history (`git subtree`). Its logic is in
+  `onetrust/` and its 22 tests in `tests/onetrust/`. Its three screens stay in
+  `imports/onetrust-tool/` as the reference for rebuilding them.
+- **API under `/api/onetrust/`**: status, websites, script status, unknown cookies, refresh,
+  the current job, schedule scans, publish scripts, and the audit log. See the README.
+- **Reads come from a snapshot** that a background refresh job fills (in the hub, the tasks
+  function), because OneTrust loads take longer than a web request may (29 s in AWS).
+- **Changes are reviewed on the server, then applied by a job.** Apply needs the review's id,
+  the same selection and options, the same person, within 60 minutes; a review is used once.
+- **Audit log** of every change (`data/onetrust/audit.jsonl`): who, when, what was sent, each
+  website's outcome. One OneTrust job at a time. Every OneTrust call is logged (`onetrust.call`).
+- **Roles:** in AWS, changing OneTrust needs the new OneTrust admin group
+  (`ONETRUST_ADMIN_GROUPS`, `onetrust.adminGroups`), separate from admin. Admins may refresh.
+- **Settings:** `ONETRUST_HOST`, `ONETRUST_CLIENT_ID`, `ONETRUST_CLIENT_SECRET` locally; in AWS
+  the `onetrust` block of the settings file and a `ccm-<env>/onetrust` secret
+  (`npm run cloud -- onetrust-secret`). Writes are on; `ONETRUST_WRITES=false` (or
+  `onetrust.writes: false`) switches them off, and then a `COOKIE_READ` credential is enough.
+- **Daily refresh** in AWS (`onetrust.refresh`), and `npm run cloud -- onetrust-refresh`.
+
 ## 0.6.0 — 2026-12-18
 
 - **Dead after 3 failures in a row, full stop.** The rule no longer also requires the failures

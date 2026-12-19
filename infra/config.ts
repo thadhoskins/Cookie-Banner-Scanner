@@ -46,6 +46,21 @@ export interface DeployConfig {
   imageVersion?: string;
   /** Extra hub settings (docs/DEPLOYMENT.md §19.1), e.g. { "STATUS_MODE": "confirmed" }. */
   hubEnvironment?: Record<string, string>;
+  /**
+   * The OneTrust module (docs/DEPLOYMENT.md §7a). Without it the module shows a setup page.
+   * The client secret goes in the OneTrustSecret the stack creates, never here.
+   */
+  onetrust?: {
+    /** The OneTrust app host, e.g. app.onetrust.com. */
+    host: string;
+    clientId: string;
+    /** The Okta groups that may change OneTrust (schedule scans, publish scripts). */
+    adminGroups?: string[];
+    /** false switches off every change to OneTrust. Default true. */
+    writes?: boolean;
+    /** EventBridge Scheduler: when the OneTrust data is refreshed (in schedule.timezone), or null for never. */
+    refresh?: string | null;
+  };
 }
 
 /** Set by the stacks themselves; an `environment` entry may not replace them. */
@@ -54,6 +69,7 @@ export const RESERVED_ENV = new Set([
   "OIDC_GROUPS_CLAIM", "VIEWER_GROUPS", "ADMIN_GROUPS", "OIDC_SECRET_ARN", "OIDC_CLIENT_SECRET", "SESSION_SECRET", "TASKS_FUNCTION_NAME", "SCANNER_ROLES",
   "ALLOW_NO_AUTH", "SCANNER_ID", "SCANNER_PASS", "SCANNER_SLOTS", "SCANNER_MAX_RECEIVES", "JOBS_QUEUE_URL", "NOW_QUEUE_URL", "REPORTS_QUEUE_URL",
   "IMAGE_VERSION", "SCAN_CONCURRENCY", "NODE_OPTIONS", "SKIP_EGRESS_CHECK",
+  "ONETRUST_HOST", "ONETRUST_CLIENT_ID", "ONETRUST_CLIENT_SECRET", "ONETRUST_SECRET_ARN", "ONETRUST_ADMIN_GROUPS", "ONETRUST_WRITES", "ALLOW_LOCAL_ONETRUST",
 ]);
 
 const ID = /^[a-z][a-z0-9]{1,11}$/;
@@ -83,6 +99,13 @@ export function validate(c: DeployConfig): DeployConfig {
   envCheck("hubEnvironment", c.hubEnvironment);
   for (const s of c.scanners ?? []) envCheck(`scanner ${s.id} environment`, s.environment);
   if (c.homePass && !passes.has(c.homePass)) errs.push(`homePass "${c.homePass}" has no scanner`);
+  if (c.onetrust) {
+    const o = c.onetrust;
+    if (!/^app(-[a-z]+)?\.onetrust\.com$|^(trial|uat)\.onetrust\.com$/.test(o.host ?? "")) errs.push("onetrust.host: the OneTrust app host, such as app.onetrust.com");
+    if (!o.clientId) errs.push("onetrust.clientId is required (the secret goes in the OneTrust secret, not here)");
+    if (o.adminGroups && !Array.isArray(o.adminGroups)) errs.push("onetrust.adminGroups: a list of group names");
+    if (o.refresh && !/^(cron|rate)\(.+\)$/.test(o.refresh)) errs.push("onetrust.refresh: an EventBridge schedule expression, e.g. cron(23 5 * * ? *)");
+  }
   if (c.domain && !c.domain.certificateArn.includes(":us-east-1:")) errs.push("domain.certificateArn must be an ACM certificate in us-east-1 (CloudFront needs that)");
   if (errs.length) throw new Error(`Deployment settings are not valid:\n- ${errs.join("\n- ")}`);
   return c;
@@ -102,6 +125,7 @@ export const names = (c: Pick<DeployConfig, "env" | "account">) => {
     hubBucket: `${p}-hub-${c.account}`,
     reportsQueue: `${p}-scan-reports`,
     oidcSecret: `${p}/oidc`,
+    oneTrustSecret: `${p}/onetrust`,
     apiFunction: `${p}-api`,
     tasksFunction: `${p}-tasks`,
     ingestFunction: `${p}-ingest`,

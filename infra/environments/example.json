@@ -19,5 +19,12 @@
   "schedule": { "sweep": "cron(17 3 ? * MON *)", "timezone": "America/Chicago" },
   "nat": "instance",
   "alertEmail": "privacy-ops@example.com",
-  "budgetUsd": 75
+  "budgetUsd": 75,
+  "onetrust": {
+    "host": "app.onetrust.com",
+    "clientId": "replace-with-onetrust-client-id",
+    "adminGroups": ["cookie-monitor-onetrust-admins"],
+    "writes": true,
+    "refresh": "cron(23 5 * * ? *)"
+  }
 }

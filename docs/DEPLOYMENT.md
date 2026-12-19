@@ -192,7 +192,14 @@ Then edit `dev.json`:
   "schedule": { "sweep": "cron(17 3 ? * MON *)", "timezone": "America/Chicago" },
   "nat": "instance",
   "alertEmail": "privacy-ops@example.com",
-  "budgetUsd": 75
+  "budgetUsd": 75,
+  "onetrust": {
+    "host": "app.onetrust.com",
+    "clientId": "replace-with-onetrust-client-id",
+    "adminGroups": ["cookie-monitor-onetrust-admins"],
+    "writes": true,
+    "refresh": "cron(23 5 * * ? *)"
+  }
 }
 ```
 
@@ -214,6 +221,7 @@ Then edit `dev.json`:
 | `scannerImage` | no | A prebuilt scanner image URI with a tag (§6.2). Without it, CDK builds the image with Docker on deploy (§6.1). |
 | `imageVersion` | no | A label recorded with every scan. Default: the current git commit. |
 | `hubEnvironment` | no | Extra hub settings as `{ "NAME": "value" }`; see §19.1. Names the deployment sets itself are refused. |
+| `onetrust` | no | The OneTrust module; see "`onetrust`" below and §7.7. Leave it out and the module only reports that it is not set up. |
 
 **`oidc`:**
 
@@ -225,6 +233,16 @@ Then edit `dev.json`:
 | `groupsClaim` | The ID-token claim that lists the user's groups. Default `groups`. |
 | `viewerGroups` | Members of these groups can sign in and read everything. If the list is empty, any signed-in user may read. |
 | `adminGroups` | Members can also start, pause, resume and cancel scans, import site lists and run checks. Admins are viewers too. If the list is empty, nobody is an admin. |
+
+**`onetrust`:**
+
+| Field | Default | Meaning |
+|---|---|---|
+| `host` | | The OneTrust app host: `app.onetrust.com`, or the regional one (`app-eu.onetrust.com`, `app-de.onetrust.com`, `app-uk.onetrust.com`, `app-apac.onetrust.com`). |
+| `clientId` | | The OneTrust client credential's id. Its secret goes in Secrets Manager (§7.7), never here. |
+| `adminGroups` | none | Okta groups whose members may change OneTrust: schedule scans and publish scripts. Separate from `oidc.adminGroups`, so scanning admins don't get publish rights. They can read everything, as viewers do. If the list is empty, nobody can change OneTrust. |
+| `writes` | `true` | `false` switches off every change to OneTrust, for example during an incident. Reviews still work; applying is refused. A `COOKIE_READ` credential is then enough. |
+| `refresh` | none | When to reload the OneTrust data (websites, script status, unknown cookies), as an EventBridge Scheduler expression in `schedule.timezone`. `null` or missing: only when someone refreshes. |
 
 **Each scanner:**
 
@@ -554,6 +572,48 @@ npm run cdk -- deploy Ccm-dev-Scanner-eu -c env=dev -c register=2026-12-18
 
 ---
 
+### 7.7 Set up the OneTrust module
+
+The OneTrust module reads and changes the OneTrust Cookie Consent configuration (scan schedules,
+script publishing, unknown cookies). It needs a OneTrust client credential with the **COOKIE**
+scope.
+
+1. **Create the credential in OneTrust:** Global Settings › Client Credentials, in the
+   organization that owns the websites, with the COOKIE scope. Note the client id and secret.
+2. **Create the Okta group** for the people who may change OneTrust, for example
+   `cookie-monitor-onetrust-admins`, and assign it to the app integration (§7.3) so its name is
+   in the groups claim.
+3. **Add the `onetrust` block** to the settings file (§3) and deploy the hub:
+
+   ```powershell
+   npm run cdk -- deploy Ccm-dev-Hub -c env=dev --outputs-file cdk-outputs-dev.json
+   ```
+
+4. **Save the client secret:**
+
+   ```powershell
+   npm run cloud -- onetrust-secret --env dev
+   ```
+
+   It asks for the secret without showing it, and saves it in `ccm-<env>/onetrust` as
+   `{"clientSecret": "..."}`. Running functions use it within 5 minutes; no deploy is needed.
+5. **Load the data:**
+
+   ```powershell
+   npm run cloud -- onetrust-refresh --env dev
+   ```
+
+   It prints `OneTrust refresh done`, or what could not be loaded. A wrong secret shows as
+   "OneTrust rejected the client credential"; a credential without the COOKIE scope says so.
+   `GET <Url>/api/onetrust/status` (signed in) shows `configured: true` and the snapshot's times.
+
+The functions reach OneTrust through the NAT (§1); nothing else is needed. Every change to
+OneTrust is reviewed, then applied by the tasks function, and recorded in
+`/mnt/data/onetrust/audit.jsonl` on the EFS volume (`GET /api/onetrust/audit`).
+
+There is no OneTrust test environment, so try the first schedule and the first publish on one
+or two low-risk websites, and check them in the OneTrust console, before using them in bulk.
+
 ## 8. Custom domain
 
 Without `domain`, the dashboard lives at its CloudFront address, `https://dxxxx.cloudfront.net`. That works, but the address changes if the hub stack is ever recreated, and the IdP registration would change with it.
@@ -880,6 +940,7 @@ The hub doesn't need a deploy for any of these: scanners register themselves (§
 ### 13.4 Rotating secrets
 
 - **IdP client secret:** get a new secret from the IdP, then run `npm run cloud -- secret --env dev`. Sign-in uses it from the next attempt. Keep the old secret valid at the IdP until a sign-in has succeeded.
+- **OneTrust client secret:** create a new secret for the client credential in OneTrust, then run `npm run cloud -- onetrust-secret --env dev`. Functions use it within 5 minutes. Then revoke the old secret in OneTrust.
 - **Session key:** `npm run cloud -- secret --env dev --rotate-session`.
   - The command still asks for the client secret, so type the current one.
   - Everyone has to sign in again once the functions restart. Running functions keep the old key until Lambda replaces them, usually within hours.
@@ -895,6 +956,7 @@ The hub doesn't need a deploy for any of these: scanners register themselves (§
   - A second cookie, `ccm_idt`, holds the Okta ID token, for the `id_token_hint` that Okta's sign-out needs. It is HttpOnly, Secure, SameSite=Lax and sent only to `/auth/` pages, so API requests never carry it. It is left out if the token is too large for a cookie; sign-out then ends only the monitor's session.
   - Every `/api` and `/evidence` request needs a session.
   - Requests that change data need the admin role, and an `Origin` that matches the dashboard's address.
+  - Changes to OneTrust need the OneTrust admin role instead (`onetrust.adminGroups`), and a review on the server first: applying needs the review's id, the same websites and options, the same person, within 60 minutes. Every change is in the OneTrust audit log.
   - In cloud mode, the API refuses to run without sign-in configured.
 - **Screenshots** are served through short-lived (5-minute) pre-signed S3 links, after the sign-in check. The bucket is private and has no public access.
 - **Least privilege between stacks:**
@@ -912,7 +974,7 @@ The hub doesn't need a deploy for any of these: scanners register themselves (§
   - Network traffic is not recorded (no HAR files).
   - Jobs carry only the site's id, URL and settings, not its owners or organization.
   - Data at rest is encrypted: S3, EFS and SQS with AWS-managed keys.
-- **Secrets** live only in Secrets Manager (`ccm-<env>/oidc`). The settings file holds the client id, which is not a secret.
+- **Secrets** live only in Secrets Manager (`ccm-<env>/oidc`, and `ccm-<env>/onetrust` with the OneTrust module). The settings file holds the client id, which is not a secret.
 - **Robots and bot controls:** the scanner identifies itself with a marker header (`SCANNER_MARKER_HEADER`) and never solves CAPTCHAs. Ignoring robots.txt applies only to sites marked as company-owned in the site list.
 
 ---
@@ -1048,7 +1110,8 @@ These are set by the hub stack:
 - `RESOURCE_PREFIX` (`ccm-<env>`) and `ACCOUNT_ID`: what a registration's resource names and accounts must match, and how ingest finds each scanner's role names;
 - `HOME_PASS`, `PUBLIC_URL`;
 - `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_GROUPS_CLAIM`, `VIEWER_GROUPS`, `ADMIN_GROUPS`, `OIDC_SECRET_ARN`; `OIDC_SCOPES` only if `oidc.scopes` is set;
-- `TASKS_FUNCTION_NAME` (api only).
+- `TASKS_FUNCTION_NAME` (api only);
+- with the OneTrust module: `ONETRUST_HOST`, `ONETRUST_CLIENT_ID`, `ONETRUST_SECRET_ARN`, `ONETRUST_ADMIN_GROUPS`, `ONETRUST_WRITES` (from the `onetrust` block; `hubEnvironment` can't set them).
 
 The scanners themselves (queues, cluster, subnets) are not settings: they come from the registry on the EFS volume, `scanners/registry/<id>.json`.
 
@@ -1106,6 +1169,8 @@ You can add these through a scanner's `environment`:
 | `npm run cloud -- pull-data --env <env> [--out <folder>] [--skip-evidence]` | Copy the hub's data and screenshots to a local folder |
 | `npm run cloud -- sweep --env <env> [--pass us,eu] [--new] [--pages N]` | Start a sweep now |
 | `npm run cloud -- rescore --env <env>` | Rescore every stored scan with the deployed rules |
+| `npm run cloud -- onetrust-secret --env <env>` | Save the OneTrust client credential's secret |
+| `npm run cloud -- onetrust-refresh --env <env>` | Reload the OneTrust data now |
 
 The `rescore` command calls the ingest function. You can also call the functions directly; in bash, the output goes to `/dev/stdout` instead of `out.json`:
 
@@ -1121,6 +1186,8 @@ Tasks the functions accept:
 | `ccm-<env>-tasks` | `{"task":"sweep","passIds":["eu"],"scope":"all"\|"new","maxPages":10}` | Start a sweep (the schedule sends `{"task":"sweep"}`) |
 | `ccm-<env>-tasks` | `{"task":"import-data","key":"control/import/<name>.jsonl.gz","keepExisting":false}` | Import a data bundle (§9.2) |
 | `ccm-<env>-tasks` | `{"task":"export-data"}` | Write a data bundle to `control/export/` |
+| `ccm-<env>-tasks` | `{"task":"onetrust-refresh"}` | Reload the OneTrust data (the `onetrust.refresh` schedule sends this); skipped while another OneTrust job runs |
+| `ccm-<env>-tasks` | `{"task":"onetrust","id":"<job id>"}` | The background part of a OneTrust job (the API sends this) |
 | `ccm-<env>-ingest` | `{"task":"rescore"}` / `{"task":"migrate"}` | Rescore stored scans / run data migrations |
 
 ### 19.4 Files

@@ -25,6 +25,28 @@ test("without a command or environment: usage", async () => {
   await assert.rejects(run(["sweep"], opts), /push-data/);
 });
 
+test("onetrust-secret: saves the OneTrust secret, only where the module is set up", async () => {
+  sm.reset();
+  let saved: any;
+  sm.on(PutSecretValueCommand).callsFake((i) => { saved = i; return {}; });
+  await run(["onetrust-secret", "--env", "t1"], { ...opts, readSecret: async () => "from-onetrust" });
+  assert.equal(saved.SecretId, "ccm-t1/onetrust");
+  assert.deepEqual(JSON.parse(saved.SecretString), { clientSecret: "from-onetrust" });
+  await assert.rejects(run(["onetrust-secret", "--env", "t1"], { ...opts, readSecret: async () => "" }), /nothing changed/);
+  const { onetrust: _o, ...without } = JSON.parse(fs.readFileSync(path.join(envDir, "t1.json"), "utf8"));
+  fs.writeFileSync(path.join(envDir, "t2.json"), JSON.stringify({ ...without, env: "t2" }));
+  await assert.rejects(run(["onetrust-secret", "--env", "t2"], { ...opts, readSecret: async () => "x" }), /not set up/);
+});
+
+test("onetrust-refresh: runs the refresh in the tasks function", async () => {
+  lambda.reset();
+  lambda.on(InvokeCommand, { FunctionName: "ccm-t1-tasks" }).resolves(payload({ state: "done", errors: [] }));
+  logs.length = 0;
+  await run(["onetrust-refresh", "--env", "t1"], opts);
+  assert.deepEqual(JSON.parse(Buffer.from(lambda.commandCalls(InvokeCommand)[0].args[0].input.Payload as Uint8Array).toString()), { task: "onetrust-refresh" });
+  assert.match(logs.join("\n"), /OneTrust refresh done/);
+});
+
 test("secret: keeps the session key unless asked to replace it", async () => {
   sm.reset();
   let saved: any;

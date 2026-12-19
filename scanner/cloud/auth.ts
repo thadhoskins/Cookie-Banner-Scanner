@@ -3,17 +3,20 @@
 // and screenshots. Roles come from the IdP's group claim:
 //   viewer: may read everything (any signed-in user, unless VIEWER_GROUPS limits it)
 //   admin:  may change things (start scans, import sites, mark sites dead): ADMIN_GROUPS
+//   onetrust: may change OneTrust (schedule scans, publish scripts): ONETRUST_ADMIN_GROUPS. Separate
+//           from admin, so scanning admins do not get publish rights (docs/MERGE-PLAN.md §3.4).
 // Okta specifics are handled here: the default scopes depend on the kind of authorization server,
 // groups and profile claims missing from the ID token are read from the userinfo endpoint, and
 // sign-out sends id_token_hint (Okta's logout endpoint wants it).
 // Settings (docs/DEPLOYMENT.md §7): PUBLIC_URL, OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_SECRET_ARN
 // (a Secrets Manager secret {"clientSecret": "...", "sessionSecret": "..."}), OIDC_SCOPES,
-// OIDC_GROUPS_CLAIM, VIEWER_GROUPS, ADMIN_GROUPS, SESSION_HOURS.
+// OIDC_GROUPS_CLAIM, VIEWER_GROUPS, ADMIN_GROUPS, ONETRUST_ADMIN_GROUPS, SESSION_HOURS.
 import { createHash, randomBytes } from "node:crypto";
 import type express from "express";
 import { SignJWT, createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 
-export interface User { sub: string; name: string; email?: string; roles: ("viewer" | "admin")[] }
+export type Role = "viewer" | "admin" | "onetrust";
+export interface User { sub: string; name: string; email?: string; roles: Role[] }
 export interface AuthConfig {
   publicUrl: string;
   issuer: string;
@@ -24,6 +27,8 @@ export interface AuthConfig {
   groupsClaim: string;
   viewerGroups: string[];
   adminGroups: string[];
+  /** May change OneTrust (ONETRUST_ADMIN_GROUPS). */
+  oneTrustGroups?: string[];
   sessionHours: number;
 }
 
@@ -67,7 +72,7 @@ export async function authConfigFromEnv(env = process.env): Promise<AuthConfig> 
   return {
     publicUrl: env.PUBLIC_URL!.replace(/\/$/, ""), issuer: env.OIDC_ISSUER!.replace(/\/$/, ""), clientId: env.OIDC_CLIENT_ID!, clientSecret, sessionSecret,
     scopes: env.OIDC_SCOPES || defaultScopes(env.OIDC_ISSUER!), groupsClaim: env.OIDC_GROUPS_CLAIM || "groups",
-    viewerGroups: list(env.VIEWER_GROUPS), adminGroups: list(env.ADMIN_GROUPS), sessionHours: Number(env.SESSION_HOURS || 8),
+    viewerGroups: list(env.VIEWER_GROUPS), adminGroups: list(env.ADMIN_GROUPS), oneTrustGroups: list(env.ONETRUST_ADMIN_GROUPS), sessionHours: Number(env.SESSION_HOURS || 8),
   };
 }
 
@@ -90,11 +95,12 @@ const cookie = (name: string, value: string, maxAgeSeconds: number, path = "/") 
   `${name}=${encodeURIComponent(value)}; Path=${path}; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=Lax`;
 const b64url = (b: Buffer) => b.toString("base64url");
 
-export function rolesFor(groups: string[], cfg: Pick<AuthConfig, "viewerGroups" | "adminGroups">): User["roles"] {
+export function rolesFor(groups: string[], cfg: Pick<AuthConfig, "viewerGroups" | "adminGroups" | "oneTrustGroups">): User["roles"] {
   const g = new Set(groups);
   const admin = cfg.adminGroups.some((x) => g.has(x));
-  const viewer = admin || !cfg.viewerGroups.length || cfg.viewerGroups.some((x) => g.has(x));
-  return [...(viewer ? ["viewer" as const] : []), ...(admin ? ["admin" as const] : [])];
+  const onetrust = (cfg.oneTrustGroups ?? []).some((x) => g.has(x));
+  const viewer = admin || onetrust || !cfg.viewerGroups.length || cfg.viewerGroups.some((x) => g.has(x));
+  return [...(viewer ? ["viewer" as const] : []), ...(admin ? ["admin" as const] : []), ...(onetrust ? ["onetrust" as const] : [])];
 }
 
 /** Only same-site paths after sign-in, never another host. */
@@ -222,7 +228,9 @@ export async function createAuth(cfg: AuthConfig, deps: { fetch?: typeof fetch; 
       // Changes need the admin role, and must come from this site's own pages.
       const origin = req.headers.origin;
       if (origin && origin !== new URL(cfg.publicUrl).origin) return res.status(403).json({ error: "Request from another site refused" });
-      if (!user.roles.includes("admin")) return res.status(403).json({ error: "Only admins can do this. Ask the Privacy team for admin access." });
+      // The OneTrust module checks its own roles (onetrust/routes.ts): changing OneTrust needs the
+      // OneTrust admin group, not the admin role.
+      if (!req.originalUrl.startsWith("/api/onetrust/") && !user.roles.includes("admin")) return res.status(403).json({ error: "Only admins can do this. Ask the Privacy team for admin access." });
     }
     next();
   };

@@ -1,7 +1,7 @@
 {
   "name": "cookie-compliance-monitor",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.7.0",
   "type": "module",
   "description": "Scans Trimble websites for cookie-consent compliance across jurisdictions and shows the results in a dashboard.",
   "scripts": {

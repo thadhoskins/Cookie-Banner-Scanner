@@ -2,6 +2,8 @@
 // credentials (AWS_PROFILE or the default chain) and the settings in infra/environments/<env>.json.
 //
 //   npm run cloud -- secret     --env dev [--rotate-session]       set the IdP client secret
+//   npm run cloud -- onetrust-secret  --env dev                    set the OneTrust client credential's secret
+//   npm run cloud -- onetrust-refresh --env dev                    reload the OneTrust data now
 //   npm run cloud -- push-data  --env dev [--data ./data] [--keep-existing] [--skip-evidence]
 //   npm run cloud -- pull-data  --env dev [--out ./data-export] [--skip-evidence]
 //   npm run cloud -- sweep      --env dev [--pass eu] [--new] [--pages 10]
@@ -97,6 +99,22 @@ export async function run(argv: string[], opts: { envDir?: string; log?: (s: str
     await sm.send(new PutSecretValueCommand({ SecretId: n.oidcSecret, SecretString: JSON.stringify(next) }));
     console.log(`Saved in ${n.oidcSecret}.${flags.has("rotate-session") ? " The session key was replaced: everyone must sign in again once the functions restart." : ""}`);
     console.log("Running functions read the new client secret on the next sign-in. A new session key takes effect when they restart (the next deploy, or within about an hour).");
+    return;
+  }
+
+  if (cmd === "onetrust-secret") {
+    if (!config.onetrust) throw new Error(`The OneTrust module is not set up for ${config.env}: add "onetrust" to infra/environments/${config.env}.json and deploy the hub (docs/DEPLOYMENT.md §7.7)`);
+    const sm = new SecretsManagerClient({ region });
+    const clientSecret = await (opts.readSecret ?? (() => secretLine("OneTrust client secret (input hidden): ")))();
+    if (!clientSecret) throw new Error("No secret given; nothing changed");
+    await sm.send(new PutSecretValueCommand({ SecretId: n.oneTrustSecret, SecretString: JSON.stringify({ clientSecret }) }));
+    console.log(`Saved in ${n.oneTrustSecret}. Running functions use it within 5 minutes; no deploy needed.`);
+    return;
+  }
+
+  if (cmd === "onetrust-refresh") {
+    const out = await invoke(n.tasksFunction, { task: "onetrust-refresh" });
+    console.log(out?.skipped ? `Skipped: another OneTrust job is running (${out.skipped}).` : `OneTrust refresh ${out?.state ?? "?"}${out?.errors?.length ? `; not loaded: ${out.errors.map((e: any) => `${e.part} (${e.error})`).join("; ")}` : ""}.`);
     return;
   }
 

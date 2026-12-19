@@ -1,12 +1,14 @@
 // The hub's API Lambda: the Express app (app.ts) behind API Gateway, with sign-in, plus the
-// events that are not web requests: scheduled sweeps (EventBridge Scheduler) and the
-// background part of the reachability check (an asynchronous self-invocation).
+// events that are not web requests: scheduled sweeps and the daily OneTrust refresh (EventBridge
+// Scheduler), and the background part of the reachability check and of OneTrust jobs (an
+// asynchronous invocation of the tasks function).
 import serverless from "serverless-http";
 
 process.env.SCANNER_MODE ||= "cloud";
 const { app, setAuth } = await import("../../app");
 const { authConfigFromEnv, createAuth, readClientSecret } = await import("./auth");
 const { runCheck, startScans } = await import("./hub");
+const ot = await import("../../onetrust/jobs");
 
 if (process.env.ALLOW_NO_AUTH !== "1") setAuth(await createAuth(await authConfigFromEnv(), { reloadClientSecret: () => readClientSecret() }));
 const http = serverless(app, { binary: ["image/*", "application/octet-stream", "application/zip"] });
@@ -14,6 +16,8 @@ const http = serverless(app, { binary: ["image/*", "application/octet-stream", "
 type Task =
   | { task: "sweep"; passIds?: string[]; scope?: "all" | "new"; maxPages?: number }
   | { task: "reachability"; id: string }
+  | { task: "onetrust"; id: string }
+  | { task: "onetrust-refresh" }
   | { task: "import-data"; key: string; keepExisting?: boolean }
   | { task: "export-data" };
 
@@ -26,6 +30,15 @@ export async function handler(event: any, context: any): Promise<any> {
       return { runs: runs.map((r) => r.id) };
     }
     if (t.task === "reachability") { const job = await runCheck(t.id); return { state: job?.state, rows: job?.rows.length }; }
+    if (t.task === "onetrust") { const job = await ot.runJob(t.id); return { state: job?.state, ok: job?.ok, failed: job?.failed }; }
+    if (t.task === "onetrust-refresh") {
+      // The daily refresh runs here, in this invocation. Skipped while another OneTrust job runs.
+      const cur = ot.runningJob();
+      if (cur) { console.log(JSON.stringify({ msg: "OneTrust refresh skipped: a job is running", job: cur.id })); return { skipped: cur.id }; }
+      const job = await ot.startRefresh({ name: "schedule" }, undefined, { run: false });
+      const done = await ot.runJob(job.id);
+      return { state: done?.state, errors: done?.errors };
+    }
     if (t.task === "import-data") return importData(t.key, !!t.keepExisting);
     if (t.task === "export-data") return exportData();
     throw new Error(`Unknown task ${(event as any).task}`);
