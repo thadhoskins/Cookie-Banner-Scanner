@@ -166,9 +166,11 @@ replaces about ten patterns. The measurement in A shows how far, before anyone r
 3. **Vendor cookies** confirmed by the OneTrust admin group are promoted to `kb/overrides.json`;
    **Trimble product cookie names** stay in `data/` only.
 4. **A model's suggestion: Claude on Amazon Bedrock** (option B in §11), in Trimble's AWS
-   account, starting with **Claude Haiku 5.5**, sent in batches. Still to settle: Anthropic's
-   Message Batches API is not offered on Bedrock, so batching there means Bedrock's own batch
-   jobs (input and output files in S3), or plain requests a few at a time (see §11).
+   account, starting with **Claude Haiku 5.5** (Bedrock model id `anthropic.claude-haiku-5-5`).
+   Sent as **plain requests a few at a time**, in a background OneTrust job (no S3 bucket):
+   Anthropic's Message Batches API is not offered on Bedrock, and at Haiku's price Bedrock's
+   own batch jobs would save only cents (§11). The request code is kept separate so Bedrock
+   batch jobs can replace it later without other changes.
 
 ## 11. Options for a model's suggestion
 
