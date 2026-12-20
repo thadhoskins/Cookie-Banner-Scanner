@@ -16,7 +16,7 @@
     { "id": "eu", "passId": "eu", "region": "eu-central-1", "maxTasks": 4 }
   ],
   "homePass": "us",
-  "schedule": { "sweep": "cron(17 3 ? * MON *)", "timezone": "America/Chicago" },
+  "schedule": { "sweep": "cron(17 3 ? * MON *)", "timezone": "America/Chicago", "newSites": "cron(41 6 * * ? *)" },
   "nat": "instance",
   "alertEmail": "privacy-ops@example.com",
   "budgetUsd": 75,
@@ -25,6 +25,7 @@
     "clientId": "replace-with-onetrust-client-id",
     "adminGroups": ["cookie-monitor-onetrust-admins"],
     "writes": true,
-    "refresh": "cron(23 5 * * ? *)"
+    "refresh": "cron(23 5 * * ? *)",
+    "model": { "id": "anthropic.claude-haiku-5-5", "region": "us-east-1" }
   }
 }

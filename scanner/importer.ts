@@ -4,7 +4,7 @@
 // for that.
 import { fromDns, fromRegistrar, detectInventoryKind, mergeCandidates, toSiteListCsv } from "./inventory";
 import { saveListProblems } from "./reachability";
-import { loadSites, parseSitesCsv, planImport, readRemovedList, saveSites, type ImportMode, type ImportPlan, type ImportReport } from "./sites";
+import { loadSites, parseSitesCsv, planImport, readRemovedList, recordImport, saveSites, type ImportMode, type ImportPlan, type ImportReport } from "./sites";
 
 export interface ImportResult {
   saved: boolean;
@@ -14,7 +14,7 @@ export interface ImportResult {
   converted?: { kind: "registrar" | "dns"; candidates: number; included: number; skippedRecords: number };
 }
 
-export function importSites(text: string, opts: { mode: ImportMode; dryRun: boolean }): ImportResult {
+export function importSites(text: string, opts: { mode: ImportMode; dryRun: boolean; by?: string }): ImportResult {
   let csv = text;
   let converted: ImportResult["converted"];
   const kind = detectInventoryKind(text);
@@ -26,6 +26,10 @@ export function importSites(text: string, opts: { mode: ImportMode; dryRun: bool
   }
   const { sites, report, given } = parseSitesCsv(csv, readRemovedList());
   const plan = planImport(loadSites(), sites, given, opts.mode);
-  if (!opts.dryRun) { saveSites(plan.sites); saveListProblems(report, opts.mode); }
+  if (!opts.dryRun) {
+    saveSites(plan.sites);
+    saveListProblems(report, opts.mode);
+    recordImport({ source: "file", mode: opts.mode, added: plan.added.length, updated: plan.updated.length, removed: plan.removed.length, by: opts.by, note: converted ? `Converted from a ${converted.kind} export` : undefined });
+  }
   return { saved: !opts.dryRun, plan, report, converted };
 }

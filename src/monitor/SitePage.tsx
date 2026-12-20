@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { Ban, ChevronDown, ChevronRight, CornerUpRight, ExternalLink, Play, RefreshCw } from "lucide-react";
 import { type Status, type HealthEvent, type Health, type Meta, type Cookie, type ControlLook, type SiteScan, type PageOf } from "../shared/types";
 import { api, useLoad, fmtDate } from "../shared/api";
+import { OneTrustPanel } from "../onetrust/SitePanel";
 import { RedirectChain, COUNT_MODE, shown, ConfidenceBadge, KB_MATCH, cookieHref, StatusBadge, HealthBadge, HostSwitchMark, SevBadge, Card } from "../shared/ui";
 import { useServerList, Paged } from "../shared/list";
 import { type CheckRow, VERDICT } from "../shared/reach";
@@ -49,6 +50,7 @@ export function SiteView({ meta, id, initialJ }: { meta: Meta; id: string; initi
         </div>
       </div>
       <HealthPanel meta={meta} siteId={s.id} onChange={res.reload} />
+      <OneTrustPanel siteId={s.id} host={s.host} ot={row.ot} onChange={res.reload} />
       {!cur ? <Card><p className="text-sm text-zinc-500">Not scanned yet.</p></Card> :
         !scan.data ? <p className="text-sm text-zinc-500">{scan.error ?? "Loading scan…"}</p> :
         <ScanDetail meta={meta} scan={scan.data} />}

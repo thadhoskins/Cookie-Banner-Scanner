@@ -7,6 +7,7 @@ import path from "node:path";
 import { SETTINGS } from "../config";
 import { writeCrawlCache } from "../crawl";
 import { recordScan, transition } from "../health";
+import { afterScan } from "../newsites";
 import { withLock } from "../lock";
 import { loadRun, saveRun, saveScan } from "../store";
 import type { RunInfo, SiteScan } from "../types";
@@ -76,6 +77,7 @@ async function applyResult(deps: HubDeps, r: JobResult): Promise<IngestOutcome> 
     if (scan) {
       saveScan(scan);
       const t = await withLock("health", () => { const { before, after } = recordScan(scan!); return transition(before, after); });
+      await withLock("sites", async () => afterScan(scan!));
       if (r.crawl?.pages.length) writeCrawlCache(r.siteId, r.crawl);
       run.completed.push(r.siteId);
       if (!run.egress && scan.egress) run.egress = scan.egress;

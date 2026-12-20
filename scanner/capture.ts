@@ -41,6 +41,8 @@ export class Recorder {
   /** Consent groups parsed from OptanonConsent (value itself is never kept). */
   optanonGroups?: Record<string, string>;
   private seen = new Set<string>();
+  /** Cookie name → what set it first (a response's Set-Cookie, or a script). */
+  setters = new Map<string, NonNullable<ObservedCookie["setBy"]>>();
 
   constructor(private site: Site, private onOptanon?: (value: string) => Record<string, string> | undefined) {}
 
@@ -69,6 +71,36 @@ export class Recorder {
         ...(this.phase === "after" ? { afterAction: true } : {}),
       });
     });
+  }
+
+  /** Note the first setter of each cookie name. Hosts only: values are never kept. */
+  noteSetter(name: string, kind: "response" | "script" | "inline", url: string) {
+    if (!name || name.length > 256 || this.setters.has(name)) return;
+    let host = "";
+    try { host = new URL(url).host; } catch { return; }
+    const vendor = classifyRequest(url)?.vendor;
+    this.setters.set(name, { kind, host, ...(vendor ? { vendor } : {}) });
+  }
+
+  /**
+   * Record who sets each cookie (docs/COOKIE-CATEGORIZER.md §4): the response that sent a
+   * Set-Cookie header, and the script that wrote document.cookie or cookieStore. Call once per
+   * browser context, before the first page loads.
+   */
+  async attachSetters(ctx: BrowserContext) {
+    ctx.on("response", (resp) => {
+      const url = resp.url();
+      if (!/^https?:/i.test(url)) return;
+      resp.headersArray().then((hs) => {
+        for (const h of hs) if (h.name.toLowerCase() === "set-cookie") for (const line of h.value.split("\n")) this.noteSetter(line.split("=")[0].trim(), "response", url);
+      }).catch(() => undefined);
+    });
+    await ctx.exposeBinding("__ccCookieSet", (src, name: unknown, script: unknown) => {
+      const page = src.frame?.url?.() ?? "";
+      const at = typeof script === "string" && /^https?:/i.test(script) ? script : page;
+      if (typeof name === "string") this.noteSetter(name, at && at.split("#")[0] !== page.split("#")[0] ? "script" : "inline", at || page);
+    });
+    await ctx.addInitScript({ content: SETTER_SCRIPT });
   }
 
   markPhase() {
@@ -134,9 +166,37 @@ export class Recorder {
 
   cookieList(): ObservedCookie[] {
     const changed = this.phaseChangedAt ? this.changedAfterPhase() : new Set<string>();
-    return [...this.cookies.entries()].map(([k, { rawHash, rawExpires, ...c }]) => (changed.has(k) ? { ...c, setAfterAction: true } : c));
+    return [...this.cookies.entries()].map(([k, { rawHash, rawExpires, ...c }]) => {
+      const setBy = c.setBy ?? this.setters.get(c.name);
+      const out = setBy ? { ...c, setBy } : c;
+      return changed.has(k) ? { ...out, setAfterAction: true } : out;
+    });
   }
 }
+
+// Wraps the document.cookie setter (and cookieStore.set) to report the cookie's name and the
+// script URL from the call stack. The value is not reported.
+const SETTER_SCRIPT = `(() => {
+  const report = (name) => {
+    try {
+      if (!name || typeof globalThis.__ccCookieSet !== "function") return;
+      const urls = (new Error().stack || "").match(/https?:\\/\\/[^\\s)]+/g) || [];
+      const src = (urls.map((u) => u.replace(/:\\d+:\\d+$/, "")).find((u) => u.split("#")[0] !== location.href.split("#")[0])) || location.href;
+      globalThis.__ccCookieSet(String(name).trim(), src);
+    } catch (e) {}
+  };
+  try {
+    const d = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+    if (d && d.set && d.get) Object.defineProperty(Document.prototype, "cookie", { configurable: true, enumerable: d.enumerable,
+      get() { return d.get.call(this); }, set(v) { report(String(v).split("=")[0]); return d.set.call(this, v); } });
+  } catch (e) {}
+  try {
+    if (globalThis.cookieStore && typeof cookieStore.set === "function") {
+      const set = cookieStore.set.bind(cookieStore);
+      cookieStore.set = (a, b) => { report(typeof a === "string" ? a : a && a.name); return set(a, b); };
+    }
+  } catch (e) {}
+})();`;
 
 export function cookieKey(c: Pick<Cookie, "name" | "domain" | "path">): string {
   return `${c.name}|${c.domain}|${c.path}`;

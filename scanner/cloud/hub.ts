@@ -8,6 +8,7 @@ import { PASSES, SETTINGS, pass as passDef } from "../config";
 import { deadSiteIds, isOffline, loadHealth } from "../health";
 import { withLock } from "../lock";
 import { checkReachability, recordCheck, selectSites, selectionCounts, type CheckSelection, type ReachCheck } from "../reachcheck";
+import { untagDead } from "../newsites";
 import { loadSites } from "../sites";
 import { loadLatest } from "../store";
 import type { RunInfo, Site } from "../types";
@@ -208,6 +209,8 @@ export async function runCheck(id: string): Promise<CheckJob | null> {
       job.confirming = confirm.length;
       job.runIds = (await recheckScan(confirm)).map((r) => r.id);
     }
+    // New sites (from OneTrust) that just reached three failures are dead: they lose the tag.
+    await withLock("sites", async () => { untagDead(loadHealth()); });
     job.state = fs.existsSync(cancelFile()) ? "cancelled" : "done";
   } catch (e: any) { job.state = "failed"; job.error = String(e?.message || e); }
   job.finishedAt = new Date().toISOString();

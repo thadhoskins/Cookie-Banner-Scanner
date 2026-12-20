@@ -23,6 +23,7 @@ import { goto, newScanContext } from "./browser";
 import { findOwnPage, readCrawlCache } from "./crawl";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction } from "./config";
 import { describeRedirect, finishScoring, redirectFindings } from "./checks";
+import { dueForNewCheck } from "./newsites";
 import { isOffline, recordEvent, transition, type HealthEvent, type HealthState, type SiteHealth } from "./health";
 import { errorInfo, logger as rootLogger, type Logger } from "./log";
 import { probeUrl, type FetchLike, type ProbeResult } from "./probe";
@@ -265,7 +266,8 @@ export function skippedScan(c: ReachCheck, site: Site, pass: PassDef, runId: str
 
 // ---------------------------------------------------------------- choosing the sites
 
-export type CheckFilter = "all" | "online" | "offline" | "dead";
+/** new: new sites (added from OneTrust) due for their every-other-day check. */
+export type CheckFilter = "all" | "online" | "offline" | "dead" | "new";
 
 export interface CheckSelection {
   /** Site ids from the list. */
@@ -288,9 +290,10 @@ export function selectSites(sel: CheckSelection, all: Site[], health: Record<str
     parts.push(sel.siteIds.length === 1 ? (all.find((x) => x.id === sel.siteIds![0])?.url ?? sel.siteIds[0]) : `${sel.siteIds.length} chosen sites`);
   }
   if (sel.filter) {
-    const pick = sel.filter === "all" ? owned : sel.filter === "dead" ? owned.filter((s) => health[s.id]?.state === "dead") : sel.filter === "offline" ? owned.filter(off) : owned.filter((s) => !off(s));
+    const pick = sel.filter === "all" ? owned : sel.filter === "dead" ? owned.filter((s) => health[s.id]?.state === "dead") : sel.filter === "offline" ? owned.filter(off)
+      : sel.filter === "new" ? dueForNewCheck(owned, health) : owned.filter((s) => !off(s));
     for (const s of pick) out.set(s.id, s);
-    parts.push({ all: "all sites", online: "online sites", offline: "offline sites", dead: "dead sites" }[sel.filter]);
+    parts.push({ all: "all sites", online: "online sites", offline: "offline sites", dead: "dead sites", new: "new sites due for a check" }[sel.filter]);
   }
   if (sel.list?.length) {
     let pasted = 0;
@@ -315,6 +318,6 @@ export function selectSites(sel: CheckSelection, all: Site[], health: Record<str
 export function selectionCounts(all: Site[], health: Record<string, SiteHealth>) {
   const owned = all.filter((s) => s.trimbleOwned);
   const offline = owned.filter((s) => isOffline(health[s.id])).length;
-  return { all: owned.length, online: owned.length - offline, offline, dead: owned.filter((s) => health[s.id]?.state === "dead").length };
+  return { all: owned.length, online: owned.length - offline, offline, dead: owned.filter((s) => health[s.id]?.state === "dead").length, new: dueForNewCheck(owned, health).length };
 }
 

@@ -235,7 +235,7 @@ The **sidebar** has every page:
 |---|---|
 | | **Overview**, **Sites** |
 | Monitor | **Issues**, **Cookies**, **Scans**, **Reachability** |
-| OneTrust | **Scan schedules**, **Script publishing**, **Unknown cookies** (see [OneTrust module](#onetrust-module)) |
+| OneTrust | **Scan schedules**, **Script publishing**, **Unknown cookies**, **Coverage and onboarding** (see [OneTrust module](#onetrust-module)) |
 | Admin | **Site inventory** (import the site list), **Scanners**, **Activity and logs**, **Settings** |
 
 The **header** is the same on every page:
@@ -269,9 +269,17 @@ scan checks the location before it starts. The same location check is on **Setti
 **Scanners**. **In the cloud**, the dialog lists the approved scanners' locations instead, and
 only admins can start scans and checks.
 
-- **Overview:** status by jurisdiction, the issues across the most sites, and blocked sites.
-- **Sites:** a sortable, filterable table with one status per jurisdiction. Click a row
-  to see findings with evidence, each scenario, screenshots, cookies and trackers.
+- **Overview:** status by jurisdiction, the issues across the most sites, blocked sites, and
+  **Needs attention** (live sites not in OneTrust, scripts to publish, unknown cookies,
+  onboarding, new sites), each a link to the matching view.
+- **Sites:** a sortable, filterable table with one status per jurisdiction. It opens on
+  **Live sites** (sites whose latest scan or check found them live; not offline, dead, down,
+  redirecting or unchecked). **Show** switches to *Not live*, *Not offline*, *Offline and dead*
+  or *All sites*. **OneTrust** narrows to *In OneTrust*, *Not in OneTrust*, *Needs a publish*,
+  *Unknown cookies*, *Onboarding* or *New from OneTrust*, and the OneTrust column says where
+  each site stands. Click a row to see findings with evidence, each scenario, screenshots,
+  cookies and trackers, and its OneTrust panel: the website it matches (with **Correct the
+  match**) and its script tag.
 - **Issues:** findings grouped by check and subject (for example, one cookie across many
   sites). Use “Export all findings (CSV)” to send results on.
 
@@ -513,8 +521,8 @@ To do it yourself: `npm run rescore`. It prints which statuses changed.
 ## OneTrust module
 
 The OneTrust tool (scan schedules, script publishing, unknown cookies) is merged in as the
-app's second module ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md); steps 1 to 3 are done). Its
-three pages are in the sidebar under **OneTrust**:
+app's second module ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md); steps 1 to 5 are built). Its
+four pages are in the sidebar under **OneTrust**:
 
 - **Scan schedules:** every OneTrust website, its last and next scan and its interval. Flags:
   *Needs schedule* (no next scan, or not one scan a month) and *Just set up*. Pick websites
@@ -527,8 +535,25 @@ three pages are in the sidebar under **OneTrust**:
   published, failed or still publishing, or cookie changes since the last production publish,
   with the reason). Pick websites (or *Select the N that need a publish*), choose production
   (test first, as OneTrust asks) or test, then **Review publish** and **Publish N websites**.
-- **Unknown cookies:** cookies OneTrust found but hasn't categorized, by website, with a
-  suggested category, its confidence and why. Read-only: categorize them in OneTrust.
+- **Unknown cookies:** cookies OneTrust found but hasn't categorized, one row per cookie
+  (name and domain) across every website it is on. Each has a suggested category, its
+  confidence and why: the votes of the knowledge base, the same cookie already categorized on
+  other OneTrust websites, what our scans saw (which script set it, and whether it appears
+  before consent), and optionally the model ([`docs/COOKIE-CATEGORIZER.md`](docs/COOKIE-CATEGORIZER.md)).
+  **Show evidence** lists the votes and lets you set a different category per website. Pick
+  cookies, check or change the category, then **Review categories** and **Set N cookie
+  categories in OneTrust**: one decision applies to every website the cookie is on. **Save
+  without OneTrust** keeps the decision here only; **Ask the owner** parks a cookie; **Reopen**
+  undoes either. **Export CSV** lists every cookie with its decision, for setting by hand where
+  OneTrust gives no cookie id. **Ask the model** (when set up) asks Claude about the cookies
+  the other sources leave unsure; its answer is one more vote, always to review.
+- **Coverage and onboarding:** live sites that are not in OneTrust, each with its best guess
+  at a matching website, and the other checks (OneTrust websites not in the site list, sites
+  whose page loads another site's script). Pick sites, choose the OneTrust organization and
+  options, then **Review onboarding** and **Onboard N sites**. Each site then goes through
+  *created*, *scanning*, *cookies to review* (held until its unknown cookies are decided),
+  *published* and *script ready*, moved along by each refresh (or **Move along now**). The
+  table shows each site's state and, when ready, the script tag to paste into the site.
 
 Each page's filters and sort are in the address, so a filtered view can be bookmarked or
 shared. **Refresh from OneTrust** (top right of each page) reloads that page's data; the page
@@ -563,6 +588,22 @@ ONETRUST_CLIENT_SECRET=...
 - **One OneTrust job at a time** (refresh or change). Each OneTrust call is in the log
   (`npm run logs -- --event onetrust.call`), without tokens.
 - `ONETRUST_WRITES=false` switches off every change.
+- **Sites and websites are matched** by host, then the `www.` twin, then the registrable
+  domain (a domain-only match is a guess, not "in OneTrust"); a manual match on the site page
+  wins. Each refresh adds OneTrust websites that match no site to the site list, tagged
+  `new` (see **Site inventory › Import history**). New sites are checked every other day until
+  one is found online (the tag is then removed) or fails 3 checks (dead).
+
+**From the terminal** (with `.env` set; no server needed):
+
+| Command | Does |
+|---|---|
+| `npm run onetrust -- refresh` | Reload the snapshot and add unmatched websites to the site list |
+| `npm run onetrust -- advance` | Move onboarding sites along |
+| `npm run onetrust -- suggest` | Ask the model about unsure cookies (needs `COOKIE_MODEL=bedrock`) |
+| `npm run onetrust -- promote` | Copy vendor cookie decisions into `kb/overrides.json`, to commit |
+| `npm run check -- --new-sites` | The every-other-day check of new sites that are due |
+| `npm run categorize:eval` | Score the categorizer against cookies OneTrust already has categorized |
 
 **The API**, for scripts (PowerShell, with the server running):
 
@@ -607,6 +648,14 @@ Publishing works the same way at `$api/scripts/publish`, with
 | `GET /api/onetrust/job` | The current or last job: progress, outcomes, errors |
 | `POST /api/onetrust/schedule` | Monthly OneTrust scans: review (`dryRun`), then apply (`confirm` + `reviewId`) |
 | `POST /api/onetrust/scripts/publish` | Publish test or production scripts: review, then apply |
+| `POST /api/onetrust/cookies/categorize` | Set cookie categories in OneTrust: review, then apply (`items: [{key, categoryId, overrides?}]`) |
+| `POST /api/onetrust/cookies/decisions` · `/cookies/reopen` | Record decisions or "ask the owner" without OneTrust; reopen them |
+| `GET /api/onetrust/cookies/export.csv` · `/cookies/promotions` | Every unknown cookie with its decision; vendor decisions ready for the knowledge base |
+| `POST /api/onetrust/cookies/suggest` | Ask the model about the open, unsure cookies (background job) |
+| `GET /api/onetrust/coverage` · `/coverage.csv` | Live sites not in OneTrust, and the other checks |
+| `POST /api/onetrust/links` | Correct a site's match: `{siteId, domainId}`, `{siteId, domainId: null}` (no website) or `{siteId, clear: true}` |
+| `POST /api/onetrust/onboard` | Onboard sites: review, then apply |
+| `GET /api/onetrust/onboarding` · `POST /onboarding/advance` · `POST /onboarding/<siteId>/retry` | Onboarding states; move along now; retry a failed site |
 | `GET /api/onetrust/audit` | Changes made to OneTrust, newest first |
 
 In the AWS deployment, changing OneTrust needs the OneTrust admin Okta group (not the admin

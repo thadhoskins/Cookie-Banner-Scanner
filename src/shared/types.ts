@@ -26,3 +26,17 @@ export interface Run { id: string; passId: string; jurisdiction: string; started
 export type HealthRulesT = { failures: number; offline?: number };
 export interface PageOf<T> { rows: T[]; total: number; page: number; size: number; pages: number }
 export type ListParams = Record<string, string | number | boolean | undefined | null>;
+export type Liveness = "live" | "redirected" | "down" | "unknown";
+/** A site's OneTrust side (onetrust/coverage.ts siteOneTrust). */
+export interface SiteOneTrustT {
+  link?: { domainId: string; domainName: string; by: string; byLabel: string };
+  scriptMismatch?: { scriptId: string; scriptWebsite?: string };
+  removedFromOneTrust?: string;
+  sharedWith?: string[];
+  script?: { label: string; needsPublish: boolean; reason: string; productionAt: string | null };
+  schedule?: { next: string | null; monthly: boolean; lastScanned: string | null };
+  unknownCookies?: number;
+  onboarding?: { state: string; label: string; error?: string; updatedAt: string; unknownLeft?: number; scriptReady: boolean };
+  newState?: "checking" | "ready" | null;
+  addedFromOneTrust?: boolean;
+}

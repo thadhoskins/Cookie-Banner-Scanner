@@ -17,6 +17,8 @@ export interface OtStatus {
   configured: boolean; host?: string; missing: string[]; error?: string;
   writes: boolean; canWrite: boolean; canRefresh: boolean;
   snapshot: Record<Part, PartStatus | null>;
+  model?: { enabled: boolean; model: string };
+  onboarding?: { active: number; ready: number; failed: number };
 }
 type PartData<K extends string, T> = { [k in K]: T[] } & { refreshedAt: string | null; error?: string; errorAt?: string };
 
@@ -44,7 +46,8 @@ export function useOneTrust<K extends string, T>(url: string, key: K) {
     if (was === null || was === jobKey || job?.state === "running") return;
     status.reload(); data.reload();
   }, [jobKey]);
-  return { status: status.data, statusError: status.error, rows: (data.data?.[key] ?? null) as T[] | null, data: data.data, error: data.error, busy: job?.state === "running", job };
+  return { status: status.data, statusError: status.error, rows: (data.data?.[key] ?? null) as T[] | null, data: data.data, error: data.error, busy: job?.state === "running", job,
+    reload: () => { status.reload(); data.reload(); } };
 }
 
 /** The page's card: what it shows, where the data came from, and Refresh. */
@@ -116,7 +119,7 @@ interface Review<R> { key: string; reviewId: string; expiresAt: string; requests
  * Review → apply for one change. `input` is what the server is sent (without dryRun and
  * confirm); `key` changes whenever it does, so a review only applies to what was reviewed.
  */
-export function useReview<R>(url: string, kind: "schedule" | "publish", input: object) {
+export function useReview<R>(url: string, kind: "schedule" | "publish" | "categorize" | "onboard", input: object) {
   const a = useActivity();
   const key = JSON.stringify(input);
   const [review, setReview] = useState<Review<R> | null>(null);
@@ -218,8 +221,8 @@ export function OutcomePanel({ rv, title, done, columns }: {
             <table className="w-full text-sm">
               <thead className="bg-zinc-50"><tr><th className="px-3 py-1.5 text-left text-xs font-semibold text-zinc-600">Website</th><th className="px-3 py-1.5 text-left text-xs font-semibold text-zinc-600">Result</th>{columns?.map((c) => <th key={c.label} className="px-3 py-1.5 text-left text-xs font-semibold text-zinc-600">{c.label}</th>)}</tr></thead>
               <tbody>
-                {out.map((o) => (
-                  <tr key={o.domainId} className="border-t border-zinc-100" data-testid="outcome-row">
+                {out.map((o, i) => (
+                  <tr key={`${o.domainId}|${o.domainName}|${i}`} className="border-t border-zinc-100" data-testid="outcome-row">
                     <td className="px-3 py-1.5">{o.domainName}</td>
                     <td className="px-3 py-1.5">{o.success ? <span className="inline-flex items-center gap-1 text-[#006c10]"><CheckCircle2 size={13} aria-hidden /> Done</span> : <span className="inline-flex items-center gap-1 text-[#a12324]"><XCircle size={13} aria-hidden /> Failed</span>}{o.message && <span className="ml-2 text-xs text-zinc-500">{o.message}</span>}</td>
                     {columns?.map((c) => <td key={c.label} className="px-3 py-1.5">{c.cell(o)}</td>)}

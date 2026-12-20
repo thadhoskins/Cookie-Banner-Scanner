@@ -22,6 +22,8 @@ export type ScriptPublishRow = {
   removedCookieCount: number | null;
   deltaError: string | null;
   error: string | null;
+  /** Added when read: when the app last changed a cookie category on this website. */
+  categoryChangedAt?: string | null;
 };
 
 export function emptyChannelDetails(): ScriptChannelDetails {
@@ -125,6 +127,8 @@ export function needsScriptPublish(row: {
   removedCookieCount: number | null;
   deltaError?: string | null;
   error?: string | null;
+  /** When the app last changed a cookie category on this website (the categorizer's write-back). */
+  categoryChangedAt?: string | null;
 }): boolean {
   if (row.error) return true;
 
@@ -143,6 +147,8 @@ export function needsScriptPublish(row: {
 
   const publishedAt = parseInstant(production.publishDate);
   if (publishedAt == null) return true;
+  const changedAt = parseInstant(row.categoryChangedAt ?? null);
+  if (changedAt != null && changedAt > publishedAt) return true;
 
   const scannedAt = parseInstant(row.lastScannedDate);
   if (scannedAt == null || scannedAt <= publishedAt) return false;
@@ -162,6 +168,7 @@ export function publishNeedsReason(row: {
   removedCookieCount: number | null;
   deltaError?: string | null;
   error?: string | null;
+  categoryChangedAt?: string | null;
 }): string {
   if (row.error) return row.error;
 
@@ -192,6 +199,8 @@ export function publishNeedsReason(row: {
   const publishedAt = parseInstant(production.publishDate);
   const scannedAt = parseInstant(row.lastScannedDate);
   if (publishedAt == null) return "Production published, but no publish date was returned.";
+  const changedAt = parseInstant(row.categoryChangedAt ?? null);
+  if (changedAt != null && changedAt > publishedAt) return "Cookie categories were changed from this app after the last production publish. Publish so the banner uses them.";
   if (scannedAt == null || scannedAt <= publishedAt) {
     if (test && test.publishStatus !== "PUBLISHED") {
       return `Production is published; test is ${test.publishStatus?.toLowerCase() ?? "unknown"}.`;

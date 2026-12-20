@@ -63,20 +63,26 @@ test("settings are checked", () => {
   assert.throws(() => validate({ ...config, onetrust: { host: "app.onetrust.com", clientId: "" } }), /onetrust\.clientId/);
   assert.throws(() => validate({ ...config, onetrust: { host: "app.onetrust.com", clientId: "id", refresh: "daily" } }), /onetrust\.refresh/);
   assert.throws(() => validate({ ...config, hubEnvironment: { ONETRUST_WRITES: "true" } }), /set by the deployment/);
+  assert.throws(() => validate({ ...config, hubEnvironment: { COOKIE_MODEL: "bedrock" } }), /set by the deployment/);
+  assert.throws(() => validate({ ...config, schedule: { sweep: "cron(1 1 * * ? *)", timezone: "UTC", newSites: "daily" } }), /schedule\.newSites/);
+  assert.throws(() => validate({ ...config, onetrust: { host: "app.onetrust.com", clientId: "id", model: { region: "nowhere" } } }), /onetrust\.model/);
 });
 
 test("hub stack with the OneTrust module", () => {
   const app = new App();
-  const c = validate({ ...config, onetrust: { host: "app.onetrust.com", clientId: "client-id", adminGroups: ["onetrust-admins"], refresh: "cron(23 5 * * ? *)" } });
+  const c = validate({ ...config, onetrust: { host: "app.onetrust.com", clientId: "client-id", adminGroups: ["onetrust-admins"], refresh: "cron(23 5 * * ? *)", model: { region: "us-east-1" } } });
   const t = Template.fromStack(new HubStack(app, "Hub", { env: { account: c.account, region: "us-east-1" }, config: c, root }));
   noCycles(t);
   t.hasResourceProperties("AWS::SecretsManager::Secret", { Name: "ccm-dev/onetrust" });
   for (const fn of ["ccm-dev-api", "ccm-dev-tasks"]) {
     t.hasResourceProperties("AWS::Lambda::Function", { FunctionName: fn, Environment: { Variables: Match.objectLike({
       ONETRUST_HOST: "app.onetrust.com", ONETRUST_CLIENT_ID: "client-id", ONETRUST_ADMIN_GROUPS: "onetrust-admins", ONETRUST_WRITES: "true", ONETRUST_SECRET_ARN: Match.anyValue(),
+      COOKIE_MODEL: "bedrock", COOKIE_MODEL_REGION: "us-east-1",
     }) } });
   }
   t.hasResourceProperties("AWS::Scheduler::Schedule", { Name: "ccm-dev-onetrust-refresh", ScheduleExpression: "cron(23 5 * * ? *)", Target: Match.objectLike({ Input: JSON.stringify({ task: "onetrust-refresh" }) }) });
+  t.hasResourceProperties("AWS::Scheduler::Schedule", { Name: "ccm-dev-new-sites-check", ScheduleExpression: "cron(41 6 * * ? *)", Target: Match.objectLike({ Input: JSON.stringify({ task: "check-new-sites" }) }) });
+  assert.match(JSON.stringify(t.findResources("AWS::IAM::Policy")), /bedrock-mantle:\*/, "the model can be asked");
   const env = JSON.stringify(t.findResources("AWS::Lambda::Function"));
   assert.doesNotMatch(env, /ONETRUST_CLIENT_SECRET/, "the secret stays in Secrets Manager");
   assert.ok(t.findOutputs("OneTrustSecretArn"));
@@ -84,7 +90,7 @@ test("hub stack with the OneTrust module", () => {
 
 test("hub stack without the OneTrust module has no OneTrust secret or settings", () => {
   const t = Template.fromStack(new HubStack(new App(), "Hub", { env: { account: config.account, region: "us-east-1" }, config: { ...config, onetrust: undefined }, root }));
-  assert.doesNotMatch(JSON.stringify(t.toJSON()), /ONETRUST_|ccm-dev\/onetrust/);
+  assert.doesNotMatch(JSON.stringify(t.toJSON()), /ONETRUST_|COOKIE_MODEL|bedrock|ccm-dev\/onetrust/);
 });
 
 test("hub stack", () => {

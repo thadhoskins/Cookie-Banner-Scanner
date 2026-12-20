@@ -1,6 +1,8 @@
 # Categorizing unknown cookies: design
 
-Status: **proposal**, not built. It extends the "one cookie categorizer" item of
+Status: **built in 0.11.0** (§9 steps A to E). Still to check against the live tenant: the
+Update Cookie call that writes a category back (§8), and Bedrock access to the model for the
+app's role (§11). It extends the "one cookie categorizer" item of
 [`MERGE-PLAN.md`](MERGE-PLAN.md) §3.5 (step 4) and serves the rule that a new site is
 published only once its cookies are categorized (§7 item 11).
 

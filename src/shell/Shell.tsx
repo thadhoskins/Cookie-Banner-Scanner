@@ -3,6 +3,7 @@
 import { useState, type ReactNode } from "react";
 import {
   Activity as ActivityIcon, AlertOctagon, CircleHelp, Cookie, FileCode2, Gauge, Globe, LayoutDashboard, List, ListChecks, Search, Server, Settings as SettingsIcon, Timer, Upload,
+  Network,
 } from "lucide-react";
 import { useLoad } from "../shared/api";
 import { CountModeContext } from "../shared/countMode";
@@ -27,6 +28,7 @@ import { SettingsPage } from "../admin/Settings";
 import Schedules from "../onetrust/Schedules";
 import Scripts from "../onetrust/Scripts";
 import UnknownCookies from "../onetrust/UnknownCookies";
+import Coverage from "../onetrust/Coverage";
 
 export const APP_NAME = "Cookie Compliance";
 
@@ -39,7 +41,7 @@ const NAV: { section?: string; items: NavItem[] }[] = [
   ] },
   { section: "OneTrust", items: [
     { key: "onetrust/schedules", label: "Scan schedules", Icon: Timer }, { key: "onetrust/scripts", label: "Script publishing", Icon: FileCode2 },
-    { key: "onetrust/cookies", label: "Unknown cookies", Icon: CircleHelp },
+    { key: "onetrust/cookies", label: "Unknown cookies", Icon: CircleHelp }, { key: "onetrust/coverage", label: "Coverage and onboarding", Icon: Network },
   ] },
   { section: "Admin", items: [
     { key: "inventory", label: "Site inventory", Icon: Upload }, { key: "scanners", label: "Scanners", Icon: Server },
@@ -120,6 +122,7 @@ function Page({ meta, route, go }: { meta: Meta; route: string[]; go: (to: strin
     case "onetrust/schedules": return <Schedules />;
     case "onetrust/scripts": return <Scripts />;
     case "onetrust/cookies": return <UnknownCookies />;
+    case "onetrust/coverage": return <Coverage />;
     default: return <Overview meta={meta} go={go} />;
   }
 }

@@ -1,6 +1,7 @@
 import { parseOneTrustHost } from "./hosts";
 import {
   classifyUnknownCookie,
+  elsewhereOf,
   isUnknownCookie,
   parseInventoryCookie,
   toUnknownCookieRow,
@@ -488,13 +489,14 @@ export async function listUnknownCookies(
       (domainId ? websiteById.get(domainId.toLowerCase()) : undefined) ||
       (cookie.domains[0] ? websiteByName.get(cookie.domains[0].toLowerCase()) : undefined) ||
       (cookie.host ? websiteByName.get(cookie.host.toLowerCase()) : undefined);
-    rows.push(
-      toUnknownCookieRow(cookie, suggestion, {
+    rows.push({
+      ...toUnknownCookieRow(cookie, suggestion, {
         domainId: site?.domainId ?? domainId,
         domainName: site?.domainName ?? cookie.domains[0] ?? cookie.host ?? "—",
         discoveredAt: cookie.discoveredAt || site?.lastScannedDate || null,
       }),
-    );
+      elsewhere: elsewhereOf(cookie.cookieName, similar),
+    });
   }
 
   rows.sort((a, b) => {
@@ -690,6 +692,7 @@ export async function scheduleWebsites(
     stagger: input.stagger,
     emailRecipient: input.emailRecipient,
     now,
+    scanNow: input.scanNow,
   });
   if (input.dryRun) return { dryRun: true, requests, outcomes: [] };
   if (!input.confirm) {
@@ -805,11 +808,12 @@ export async function publishScripts(
   return { dryRun: false, requests, outcomes };
 }
 
-async function publishOneScript(
+export async function publishOneScript(
   config: OneTrustConfig,
   domainId: string,
   scriptType: PublishScriptType,
   fetchImpl: typeof fetch,
+  settings: Record<string, unknown> = {},
 ): Promise<void> {
   const token = await accessToken(config, fetchImpl);
   const url = new URL(`${origin(config.host)}/api/cmp/v1/domains/publish`);
@@ -824,14 +828,156 @@ async function publishOneScript(
         Accept: "application/json",
         "Content-Type": "application/json",
       },
-      // Omit settings so OneTrust reuses the last publish configuration.
-      body: "{}",
+      // Empty settings: OneTrust reuses the last publish configuration. A first publish
+      // (onboarding) may send its banner template and geolocation rules.
+      body: JSON.stringify(settings),
     },
     fetchImpl,
   );
   if (!response.ok) {
     throw new OneTrustError(`Could not publish ${scriptType} script. ${await errorMessage(response)}`, response.status);
   }
+}
+
+// ---------------------------------------------------------------- calls added for the categorizer and onboarding
+//
+// The request shapes follow OneTrust's API reference (Update Cookie, Add Websites to Scan, Get
+// Script for Website). They have not been tried against the live API yet: confirm each on a
+// low-risk website before using it in bulk (docs/MERGE-PLAN.md §3.6). The review step shows
+// exactly what will be sent. A 200 can still list changes that weren't made, so every answer is
+// checked for errors.
+
+/** One cookie's new category, for every website it is on, with per-website overrides. */
+export type CookieCategoryUpdate = {
+  key: string;
+  cookieId: string;
+  cookieName: string;
+  categoryId: string;
+  domains: { domainId: string; domainName: string; categoryId: string }[];
+};
+
+export type CookieUpdateOutcome = { key: string; cookieId: string; cookieName: string; domainId: string; domainName: string; success: boolean; message: string };
+
+/** What Update Cookie is sent for one cookie. */
+export function cookieUpdateRequest(u: CookieCategoryUpdate): { method: "PUT"; path: string; body: Record<string, unknown> } {
+  return {
+    method: "PUT",
+    path: `/api/cookiemanager/v1/cookies/${encodeURIComponent(u.cookieId)}`,
+    body: {
+      customCategoryName: u.categoryId,
+      domainCookieCategoryList: u.domains.map((d) => ({ domainId: d.domainId, categoryId: d.categoryId })),
+    },
+  };
+}
+
+/** Errors listed in a 200 answer ("changes that weren't made"). */
+function listedErrors(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const b = body as Record<string, unknown>;
+  for (const k of ["errors", "errorMessages", "failed", "failures"]) {
+    const v = b[k];
+    if (Array.isArray(v) && v.length) return v.map((x) => (typeof x === "string" ? x : (x as { message?: string })?.message ?? JSON.stringify(x))).join("; ").slice(0, 300);
+  }
+  if (b.success === false) return typeof b.message === "string" ? b.message : "OneTrust reported the change as not made.";
+  return null;
+}
+
+const COOKIE_CONCURRENCY = 3;
+
+export async function updateCookieCategories(
+  config: OneTrustConfig,
+  updates: CookieCategoryUpdate[],
+  fetchImpl: typeof fetch = fetch,
+  onProgress?: Progress,
+): Promise<CookieUpdateOutcome[]> {
+  const token = await accessToken(config, fetchImpl);
+  const outcomes: CookieUpdateOutcome[] = [];
+  for (let index = 0; index < updates.length; index += COOKIE_CONCURRENCY) {
+    const slice = updates.slice(index, index + COOKIE_CONCURRENCY);
+    const done = await Promise.all(slice.map(async (u): Promise<CookieUpdateOutcome[]> => {
+      const req = cookieUpdateRequest(u);
+      const each = (success: boolean, message: string) => u.domains.map((d) => ({ key: u.key, cookieId: u.cookieId, cookieName: u.cookieName, domainId: d.domainId, domainName: d.domainName, success, message }));
+      try {
+        const response = await request(`${origin(config.host)}${req.path}`, {
+          method: req.method,
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(req.body),
+        }, fetchImpl);
+        if (!response.ok) return each(false, `Could not update the cookie. ${await errorMessage(response)}`);
+        const text = await response.text();
+        let body: unknown = null;
+        try { body = text ? JSON.parse(text) : null; } catch { /* plain text */ }
+        const err = listedErrors(body);
+        return err ? each(false, err) : each(true, `Set to ${u.categoryId}.`);
+      } catch (cause) {
+        return each(false, cause instanceof Error ? cause.message : "Could not update the cookie.");
+      }
+    }));
+    outcomes.push(...done.flat());
+    onProgress?.(Math.min(index + COOKIE_CONCURRENCY, updates.length), updates.length);
+  }
+  return outcomes;
+}
+
+/** What Add Websites to Scan is sent for one new website. */
+export function createWebsiteRequest(x: { domainName: string; externalOrgId: string }): { method: "POST"; path: string; body: unknown[] } {
+  const q = x.externalOrgId ? `?externalOrgId=${encodeURIComponent(x.externalOrgId)}` : "";
+  return { method: "POST", path: `/api/cookiemanager/v2/websites${q}`, body: [{ url: `https://${x.domainName}` }] };
+}
+
+/** Create a website in OneTrust. Returns its id: from the answer, or found in the website list. */
+export async function createWebsite(config: OneTrustConfig, x: { domainName: string; externalOrgId: string }, fetchImpl: typeof fetch = fetch): Promise<{ domainId: string }> {
+  const token = await accessToken(config, fetchImpl);
+  const req = createWebsiteRequest(x);
+  const response = await request(`${origin(config.host)}${req.path}`, {
+    method: req.method,
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(req.body),
+  }, fetchImpl);
+  if (!response.ok) throw new OneTrustError(`Could not create the website. ${await errorMessage(response)}`, response.status);
+  const text = await response.text();
+  let body: unknown = null;
+  try { body = text ? JSON.parse(text) : null; } catch { /* plain text */ }
+  const err = listedErrors(body);
+  if (err) throw new OneTrustError(`Could not create the website. ${err}`, 502);
+  const rows = Array.isArray(body) ? body : body && typeof body === "object" && Array.isArray((body as { content?: unknown }).content) ? (body as { content: unknown[] }).content : [body];
+  for (const r of rows) {
+    const o = (r ?? {}) as Record<string, unknown>;
+    const id = textField(o.domainId) || textField(o.websiteId) || textField(o.id);
+    if (id) return { domainId: id };
+  }
+  const found = (await listWebsites(config, fetchImpl)).find((w) => w.domainName.toLowerCase() === x.domainName.toLowerCase());
+  if (found) return { domainId: found.domainId };
+  throw new OneTrustError("OneTrust accepted the website but did not say its id, and it is not in the website list yet.", 502);
+}
+
+/** The production script tag for a website: from Get Script for Website, or built from the website's script id. */
+export async function getScriptTag(config: OneTrustConfig, website: { domainId: string; domainName: string }, fetchImpl: typeof fetch = fetch): Promise<{ tag: string; from: "onetrust" | "built" }> {
+  const token = await accessToken(config, fetchImpl);
+  const url = new URL(`${origin(config.host)}/api/cmp/v1/domains/scripts`);
+  url.searchParams.set("website", website.domainName);
+  try {
+    const response = await request(url.toString(), { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }, fetchImpl);
+    if (response.ok) {
+      const text = await response.text();
+      const find = (v: unknown): string | null => {
+        if (typeof v === "string") return /<script[\s>]/i.test(v) ? v : null;
+        if (Array.isArray(v)) { for (const x of v) { const f = find(x); if (f) return f; } return null; }
+        if (v && typeof v === "object") { for (const x of Object.values(v)) { const f = find(x); if (f) return f; } }
+        return null;
+      };
+      let body: unknown = text;
+      try { body = JSON.parse(text); } catch { /* plain text */ }
+      const tag = find(body);
+      if (tag) return { tag: tag.trim(), from: "onetrust" };
+    }
+  } catch { /* fall back to the standard tag */ }
+  return { tag: standardScriptTag(website.domainId), from: "built" };
+}
+
+/** OneTrust's standard production tag for a script id. */
+export function standardScriptTag(scriptId: string): string {
+  return `<script src="https://cdn.cookielaw.org/scripttemplates/otSDKStub.js" type="text/javascript" charset="UTF-8" data-domain-script="${scriptId}"></script>\n<script type="text/javascript">function OptanonWrapper() { }</script>`;
 }
 
 export function publicConfig(config: OneTrustConfig): { host: string } {

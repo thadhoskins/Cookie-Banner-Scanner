@@ -9,7 +9,7 @@ import { type CheckCounts, type CheckJob, VERDICT, VERDICT_ORDER, type Verdict }
 import { RunLog } from "../shared/RunLog";
 
 export interface OneTrustJobT {
-  id: string; kind: "refresh" | "schedule" | "publish"; label: string; state: "running" | "done" | "failed"; by: { name: string };
+  id: string; kind: "refresh" | "schedule" | "publish" | "categorize" | "onboard" | "advance" | "suggest"; label: string; state: "running" | "done" | "failed"; by: { name: string };
   startedAt: string; finishedAt?: string; progress?: { step: string; done: number; total: number }; ok?: number; failed?: number;
   errors?: { part: string; error: string }[]; error?: string;
   /** A change: the review it came from, and what happened to each website. */

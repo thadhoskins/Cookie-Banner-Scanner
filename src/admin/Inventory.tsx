@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Download, Play, Upload } from "lucide-react";
 import { type Site, type Health, type Meta, type PageOf } from "../shared/types";
-import { api, useDebounced } from "../shared/api";
+import { api, fmtDate, useDebounced, useLoad } from "../shared/api";
 import { useUrlState } from "../shared/url";
 import { OnlineSelect, HealthBadge, Card } from "../shared/ui";
 import { useServerList } from "../shared/list";
@@ -112,7 +112,32 @@ export function ImportView({ meta }: { meta: Meta }) {
         </table>
         {sites.bottomPager}</div>
       </Card>
+      <ImportHistory key={msg ?? ""} />
     </div>
   );
 }
 
+
+interface ImportEntry { at: string; source: "file" | "onetrust"; mode: string; added: number; updated: number; removed: number; by?: string; note?: string; sites?: string[] }
+
+/** Changes to the site list, newest first: CSV imports, and websites added from OneTrust (tagged new). */
+function ImportHistory() {
+  const h = useLoad<{ entries: ImportEntry[] }>("/api/imports");
+  if (!h.data?.entries.length) return null;
+  return (
+    <Card title="Import history">
+      <table className="w-full text-sm" data-testid="import-history">
+        <thead className="border-b border-zinc-200 bg-zinc-50"><tr>{["When", "From", "Added", "Updated", "Removed", "By", ""].map((x) => <th key={x} className="px-2 py-1.5 text-left text-xs font-semibold text-zinc-600">{x}</th>)}</tr></thead>
+        <tbody>{h.data.entries.map((e, i) => <tr key={i} className="border-b border-zinc-100">
+          <td className="px-2 py-1.5 text-xs whitespace-nowrap">{fmtDate(e.at)}</td>
+          <td className="px-2 py-1.5 text-xs">{e.source === "onetrust" ? "OneTrust website list (added sites are tagged new)" : `File (${e.mode})`}</td>
+          <td className="px-2 py-1.5 text-xs tabular-nums">{e.added}</td>
+          <td className="px-2 py-1.5 text-xs tabular-nums">{e.updated}</td>
+          <td className="px-2 py-1.5 text-xs tabular-nums">{e.removed}</td>
+          <td className="px-2 py-1.5 text-xs">{e.by ?? ""}</td>
+          <td className="px-2 py-1.5 text-xs text-zinc-500">{e.note ?? ""}{e.sites?.length ? ` ${e.sites.slice(0, 5).join(", ")}${e.sites.length > 5 ? ` +${e.sites.length - 5}` : ""}` : ""}</td>
+        </tr>)}</tbody>
+      </table>
+    </Card>
+  );
+}

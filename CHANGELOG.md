@@ -13,6 +13,54 @@ npm version minor --no-git-tag-version
 
 (`patch` or `major` instead of `minor` as fits.) Commit both files with the change.
 
+## 0.11.0 — 2026-12-20
+
+Steps 4 and 5 of the merge plan, and the cookie categorizer: the Monitor and OneTrust now
+share one site list, unknown cookies get decided and written back, and a live site missing
+from OneTrust can be onboarded from the app. The OneTrust calls new in this release (Update
+Cookie, Add Websites to Scan, Get Script for Website) follow OneTrust's API reference but are
+still to be tried on the live tenant: use low-risk sites first.
+
+- **Sites opens on Live sites.** Only sites whose latest scan or check found them live, so
+  dead, down, redirecting and unchecked sites are out of the way. **Show** has *Not live*,
+  *Not offline* (the old default), *Offline and dead* and *All sites*; it is in the address
+  (`online=`). An empty Live view offers **Show all sites**.
+- **Sites and OneTrust websites are joined.** By host, then the `www.` twin, then the
+  registrable domain (a guess only); a manual match on the site page wins. Sites gets a
+  **OneTrust** column and filter (*In OneTrust*, *Not in OneTrust*, *Needs a publish*,
+  *Unknown cookies*, *Onboarding*, *New from OneTrust*). A site's page has a **OneTrust** panel:
+  the matched website, **Correct the match**, and the script tag.
+- **OneTrust websites come into the site list.** Each refresh adds the websites that match no
+  site, tagged `new` (recorded in **Site inventory › Import history**). New sites are checked
+  every other day until found online (tag removed) or dead after 3 failed checks: the new
+  `schedule.newSites` schedule in AWS (task `check-new-sites`), `npm run check -- --new-sites`
+  locally.
+- **Unknown cookies, decided.** One row per cookie across every website it is on, with a
+  category from the votes of the knowledge base, the same cookie on other OneTrust websites,
+  our scans (who set it, before consent or not) and optionally the model, with the evidence.
+  Confirm or change, review, and the category is set in OneTrust for each website (a
+  per-website override is possible). Decisions are kept (`data/onetrust/decisions.json`), also
+  without OneTrust (**Save without OneTrust**, **Ask the owner**, **Reopen**), feed the
+  categorizer, show on Script publishing as a reason to publish, and export as CSV.
+  `npm run onetrust -- promote` copies vendor decisions into `kb/overrides.json`.
+- **Model suggestions (optional):** Claude Haiku on Amazon Bedrock, a few cookies at a time
+  in a background job (**Ask the model**, `npm run onetrust -- suggest`). One more vote,
+  always to review. Settings: `onetrust.model` in AWS, `COOKIE_MODEL=bedrock` locally.
+- **Scans record who set each cookie** (the script's host, or the page for a header), which
+  the categorizer uses.
+- **Coverage and onboarding** (new OneTrust page): live sites not in OneTrust with a best-guess
+  website, and the other checks (OneTrust websites not in the site list, sites loading another
+  site's script); CSV export. **Onboard** creates the website in OneTrust and scans it; each
+  refresh then moves it along: *scanning* → *cookies to review* (held until its unknown
+  cookies are decided) → *published* → *script ready*, with the script tag to paste. Retries
+  up to 5 times, then *failed* with **Retry**. Every step is in the audit log.
+- **Overview › Needs attention:** counts with links (not in OneTrust, scripts to publish,
+  unknown cookies, onboarding, new sites).
+- **Command line:** `npm run onetrust -- refresh|advance|suggest|promote`, and
+  `npm run categorize:eval` to score the categorizer against cookies OneTrust has categorized.
+- **AWS:** `schedule.newSites` and `onetrust.model` settings; the hub's functions get Bedrock
+  access when the model is set; the `onetrust-refresh` task also moves onboarding along.
+
 ## 0.10.0 — 2026-12-20
 
 A site that only redirects to another site, with no pages of its own, has nothing to assess,

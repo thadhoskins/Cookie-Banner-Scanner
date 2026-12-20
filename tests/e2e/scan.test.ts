@@ -405,10 +405,15 @@ test("the API pages long lists and hides offline sites by default (Sites, Site l
     const get = async (p: string) => { const r = await fetch(base + p); assert.equal(r.status, 200, `${p}: ${r.status}`); return r.json() as Promise<any>; };
     const idsOf = (page: { rows: any[] }) => page.rows.map((r) => r.site?.id ?? r.id ?? r.siteId);
 
-    // Sites tab: one page, offline hidden by default, counts for the filter.
-    const online = await get("/api/results?page=0&size=25");
-    assert.ok(online.rows.length <= 25 && online.size === 25 && online.page === 0, JSON.stringify({ ...online, rows: online.rows.length }));
-    assert.ok(!idsOf(online).includes(flaky.id), "offline flaky.test is hidden by default");
+    // Sites tab: one page, live sites only by default, counts for the filter.
+    const live = await get("/api/results?page=0&size=25");
+    assert.ok(live.rows.length <= 25 && live.size === 25 && live.page === 0, JSON.stringify({ ...live, rows: live.rows.length }));
+    assert.ok(!idsOf(live).includes(flaky.id), "offline flaky.test is hidden by default");
+    assert.ok(live.rows.every((r: any) => r.liveness === "live"), "the default view is live sites");
+    assert.equal(live.facets.live, live.total);
+    const online = await get("/api/results?page=0&size=25&online=online");
+    assert.ok(online.total >= live.total);
+    assert.ok(!idsOf(online).includes(flaky.id), "offline flaky.test is not in Not offline");
     const offline = await get("/api/results?page=0&size=25&online=offline");
     assert.ok(idsOf(offline).includes(flaky.id));
     const all = await get("/api/results?page=0&size=25&online=all");

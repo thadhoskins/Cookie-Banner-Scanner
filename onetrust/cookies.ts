@@ -1,13 +1,5 @@
-import {
-  isUnknownClassification,
-  pickBestSuggestion,
-  resolveCategoryLabel,
-  suggestFromDescription,
-  suggestFromKnownCatalog,
-  suggestFromNamePattern,
-  suggestFromSimilarCategory,
-  type SuggestedCategory,
-} from "./categories";
+import { isUnknownClassification, resolveCategoryLabel, type SuggestedCategory } from "./categories";
+import { categorize, type VoteSource } from "./categorize";
 
 export type InventoryCookie = {
   cookieId: string | null;
@@ -39,6 +31,8 @@ export type UnknownCookieRow = {
   suggestionConfidence: SuggestedCategory["confidence"] | null;
   suggestionReason: string;
   suggestionSource: SuggestedCategory["source"] | null;
+  /** The same cookie name, categorized on other OneTrust websites (source 2 of the categorizer). */
+  elsewhere?: { categoryId: string; domainName?: string; host?: string }[];
 };
 
 export function parseInventoryCookie(entry: unknown): InventoryCookie | null {
@@ -128,21 +122,33 @@ export function isUnknownCookie(cookie: {
   return false;
 }
 
-export function classifyUnknownCookie(
-  cookie: Pick<InventoryCookie, "cookieName" | "description" | "purpose" | "host">,
-  similar: Array<Pick<InventoryCookie, "cookieName" | "categoryName" | "host" | "cookiepediaCategory">>,
-): SuggestedCategory | null {
-  const similarSuggestions = similar
-    .filter((item) => item.cookieName.toLowerCase() === cookie.cookieName.toLowerCase())
-    .map((item) => suggestFromSimilarCategory(item.categoryName || item.cookiepediaCategory || "", item.host || null));
+const LEGACY_SOURCE: Partial<Record<VoteSource, SuggestedCategory["source"]>> = {
+  onetrust: "onetrust-similar", decision: "onetrust-similar", override: "known-catalog", catalog: "known-catalog", ocd: "known-catalog",
+  tracker: "known-catalog", setter: "known-catalog", description: "description", name: "name-pattern", behaviour: "name-pattern", model: "name-pattern",
+};
 
-  return pickBestSuggestion([
-    ...similarSuggestions,
-    suggestFromKnownCatalog(cookie.cookieName),
-    suggestFromDescription(cookie.description),
-    suggestFromDescription(cookie.purpose),
-    suggestFromNamePattern(cookie.cookieName),
-  ]);
+/** The same cookie categorized elsewhere in OneTrust, as the categorizer takes it. */
+export function elsewhereOf(cookieName: string, similar: Array<Pick<InventoryCookie, "cookieName" | "categoryName" | "categoryId" | "host" | "cookiepediaCategory" | "domains">>) {
+  return similar
+    .filter((item) => item.cookieName.toLowerCase() === cookieName.toLowerCase())
+    .map((item) => {
+      const id = (item.categoryId && /^C000[1-5]$/i.test(item.categoryId) ? item.categoryId.toUpperCase() : null) ?? resolveCategoryLabel(item.categoryName || item.cookiepediaCategory || "")?.id;
+      return id ? { categoryId: id, host: item.host || undefined, domainName: item.domains?.[0] } : null;
+    })
+    .filter((x): x is { categoryId: string; host: string | undefined; domainName: string | undefined } => x != null);
+}
+
+/** One suggestion for a cookie, from the shared categorizer (categorize.ts). */
+export function classifyUnknownCookie(
+  cookie: Pick<InventoryCookie, "cookieName" | "description" | "purpose" | "host"> & { domains?: string[] },
+  similar: Array<Pick<InventoryCookie, "cookieName" | "categoryName" | "host" | "cookiepediaCategory"> & { categoryId?: string | null; domains?: string[] }>,
+): SuggestedCategory | null {
+  const c = categorize({
+    name: cookie.cookieName, host: cookie.host, websiteDomain: cookie.domains?.[0], description: cookie.description, purpose: cookie.purpose,
+    elsewhere: elsewhereOf(cookie.cookieName, similar.map((x) => ({ ...x, categoryId: x.categoryId ?? null, domains: x.domains ?? [] }))),
+  });
+  if (!c.categoryId || !c.categoryName || !c.confidence) return null;
+  return { categoryId: c.categoryId, categoryName: c.categoryName, confidence: c.confidence, reason: c.reason, source: (c.source ? LEGACY_SOURCE[c.source] : undefined) ?? "name-pattern" };
 }
 
 export function toUnknownCookieRow(

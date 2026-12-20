@@ -1,13 +1,13 @@
 // The hub's API Lambda: the Express app (app.ts) behind API Gateway, with sign-in, plus the
-// events that are not web requests: scheduled sweeps and the daily OneTrust refresh (EventBridge
-// Scheduler), and the background part of the reachability check and of OneTrust jobs (an
+// events that are not web requests: scheduled sweeps, the daily OneTrust refresh (which also moves
+// onboarding sites along) and the daily check of new sites (EventBridge Scheduler), and the background part of the reachability check and of OneTrust jobs (an
 // asynchronous invocation of the tasks function).
 import serverless from "serverless-http";
 
 process.env.SCANNER_MODE ||= "cloud";
 const { app, setAuth } = await import("../../app");
 const { authConfigFromEnv, createAuth, readClientSecret } = await import("./auth");
-const { runCheck, startScans } = await import("./hub");
+const { runCheck, startCheck, startScans } = await import("./hub");
 const ot = await import("../../onetrust/jobs");
 
 if (process.env.ALLOW_NO_AUTH !== "1") setAuth(await createAuth(await authConfigFromEnv(), { reloadClientSecret: () => readClientSecret() }));
@@ -18,6 +18,7 @@ type Task =
   | { task: "reachability"; id: string }
   | { task: "onetrust"; id: string }
   | { task: "onetrust-refresh" }
+  | { task: "check-new-sites" }
   | { task: "import-data"; key: string; keepExisting?: boolean }
   | { task: "export-data" };
 
@@ -37,13 +38,36 @@ export async function handler(event: any, context: any): Promise<any> {
       if (cur) { console.log(JSON.stringify({ msg: "OneTrust refresh skipped: a job is running", job: cur.id })); return { skipped: cur.id }; }
       const job = await ot.startRefresh({ name: "schedule" }, undefined, { run: false });
       const done = await ot.runJob(job.id);
-      return { state: done?.state, errors: done?.errors };
+      // Then move onboarding sites along (scans finish, cookies get decided between runs).
+      const advanced = await advanceOnboarding();
+      return { state: done?.state, errors: done?.errors, added: done?.added?.length ?? 0, advanced };
+    }
+    if (t.task === "check-new-sites") {
+      // New sites from OneTrust: a plain request every other day until one is online, or dead after three failures.
+      try {
+        const job = await startCheck({ filter: "new" });
+        console.log(JSON.stringify({ msg: "new-site check started", id: job.id, sites: job.total }));
+        return { id: job.id, sites: job.total };
+      } catch (e: any) {
+        if (e?.status === 400 || e?.status === 409) { console.log(JSON.stringify({ msg: "new-site check skipped", reason: String(e.message) })); return { skipped: String(e.message) }; }
+        throw e;
+      }
     }
     if (t.task === "import-data") return importData(t.key, !!t.keepExisting);
     if (t.task === "export-data") return exportData();
     throw new Error(`Unknown task ${(event as any).task}`);
   }
   return http(event, context);
+}
+
+async function advanceOnboarding() {
+  const [{ isActive, loadOnboarding }, { oneTrustConfig, writesEnabled }] = await Promise.all([import("../../onetrust/onboarding"), import("../../onetrust/settings")]);
+  if (!writesEnabled() || !Object.values(loadOnboarding()).some(isActive)) return null;
+  const cfg = await oneTrustConfig();
+  if ("missing" in cfg || ot.runningJob()) return null;
+  const job = await ot.startAdvance({ name: "schedule" }, { run: false });
+  const done = await ot.runJob(job.id);
+  return { state: done?.state, ok: done?.ok, failed: done?.failed };
 }
 
 // Data moves (scripts/cloud-data.ts, docs/DEPLOYMENT.md §9): bundles pass through the hub bucket

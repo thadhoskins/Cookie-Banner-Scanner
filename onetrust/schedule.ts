@@ -17,6 +17,8 @@ export type ScheduleInput = {
   emailRecipient: string;
   dryRun: boolean;
   confirm: boolean;
+  /** Onboarding: the first scan now (in five minutes), then monthly. Not taken from a request body. */
+  scanNow?: boolean;
 };
 
 export type SchedulePayloadItem = {
@@ -50,7 +52,7 @@ export function staggeredScanDate(index: number, total: number, now: Date): stri
 
 export function buildSchedulePayload(
   domains: DomainRef[],
-  options: { geoLocation: ScanRegion; stagger: boolean; emailRecipient: string; now?: Date },
+  options: { geoLocation: ScanRegion; stagger: boolean; emailRecipient: string; now?: Date; scanNow?: boolean },
 ): SchedulePayloadItem[] {
   const now = options.now ?? new Date();
   const total = domains.length;
@@ -61,7 +63,8 @@ export function buildSchedulePayload(
       intervalType: "MONTH",
       timeInterval: 1,
     };
-    if (options.stagger) item.nextScanDate = staggeredScanDate(index, total, now);
+    if (options.scanNow) item.nextScanDate = new Date(now.getTime() + 5 * 60_000).toISOString().slice(0, 19);
+    else if (options.stagger) item.nextScanDate = staggeredScanDate(index, total, now);
     if (options.emailRecipient) item.emailRecipient = options.emailRecipient;
     return item;
   });

@@ -56,7 +56,40 @@ export const STATUS_ORDER = ["non-compliant", "at-risk", "needs-review", "compli
 
 interface Result { status: string; statusConfirmed?: string; counts: Record<string, number>; countsConfirmed?: Record<string, number>; finishedAt: string; cmpVendor: string }
 type HealthLike = { state: string; failures: number };
-export interface SiteRow { site: Site; results: Record<string, Result>; health?: HealthLike }
+/** What the Sites tab's OneTrust filter (?ot=) looks at: the row's `ot` from onetrust/coverage.ts. */
+interface OneTrustLike {
+  link?: { by: string };
+  script?: { needsPublish: boolean };
+  onboarding?: { state: string };
+  newState?: "checking" | "ready" | null;
+  unknownCookies?: number;
+}
+export interface SiteRow { site: Site; results: Record<string, Result>; health?: HealthLike; liveness?: string; ot?: OneTrustLike }
+
+/** ?ot= on the Sites tab. "not-in-onetrust": no OneTrust website of its own (none, or only one for its domain). */
+export const OT_FILTERS: Record<string, { label: string; keep: (o: OneTrustLike | undefined) => boolean }> = {
+  "linked": { label: "In OneTrust", keep: (o) => !!o?.link && o.link.by !== "domain" },
+  "not-in-onetrust": { label: "Not in OneTrust", keep: (o) => !o?.link || o.link.by === "domain" },
+  "needs-publish": { label: "Script needs publishing", keep: (o) => !!o?.script?.needsPublish },
+  "unknown-cookies": { label: "Has unknown cookies", keep: (o) => (o?.unknownCookies ?? 0) > 0 },
+  "onboarding": { label: "Onboarding", keep: (o) => !!o?.onboarding && o.onboarding.state !== "script-ready" },
+  "new": { label: "New (from OneTrust)", keep: (o) => !!o?.newState },
+  "new-checking": { label: "New, not found online yet", keep: (o) => o?.newState === "checking" },
+  "new-ready": { label: "New, online", keep: (o) => o?.newState === "ready" },
+};
+
+/**
+ * The Sites tab's ?online=: live (the default: the latest scan or check found a working page of
+ * the site's own) | not-live (only redirects, down, or not checked yet) | online (not offline) | offline | all.
+ */
+const siteViewFilter = (q: Query, after: number) => {
+  const want = str(q, "online") || "live";
+  const on = onlineFilter({ online: want === "live" || want === "not-live" ? "all" : want }, after);
+  return {
+    off: on.off,
+    keep: (r: SiteRow) => want === "live" ? r.liveness === "live" && !on.off(r.health) : want === "not-live" ? r.liveness !== "live" || on.off(r.health) : on.keep(r.health),
+  };
+};
 
 /** ?online=online (the default) | offline | all. Offline: `failures` in a row, or dead. */
 const onlineFilter = (q: Query, after: number) => {
@@ -67,10 +100,11 @@ const onlineFilter = (q: Query, after: number) => {
 
 /**
  * ?q= search, ?bu= organization, ?env=, ?cmp=, ?st= status (or "not-scanned") with ?stJ= jurisdiction,
- * ?online=online|offline|all (offline sites are hidden by default), ?mode=confirmed for confirmed-only status, ?sort=&dir=.
+ * ?online=live|not-live|online|offline|all (live sites only by default), ?ot= OneTrust view (OT_FILTERS), ?mode=confirmed for confirmed-only status, ?sort=&dir=.
  */
 export function querySites<T extends SiteRow>(rows: T[], q: Query, jurisdictions: { id: string; regime: string }[], offlineAfter = 3) {
-  const online = onlineFilter(q, offlineAfter);
+  const online = siteViewFilter(q, offlineAfter);
+  const ot = OT_FILTERS[str(q, "ot")];
   const confirmed = str(q, "mode") === "confirmed";
   const shown = (x?: Result) => (x ? (confirmed ? x.statusConfirmed ?? x.status : x.status) : undefined);
   const scored = jurisdictions.filter((j) => j.regime !== "reference").map((j) => j.id);
@@ -83,7 +117,8 @@ export function querySites<T extends SiteRow>(rows: T[], q: Query, jurisdictions
   const [bu, env, cmp, st, stJ] = ["bu", "env", "cmp", "st", "stJ"].map((k) => str(q, k));
   const js = stJ ? [stJ] : jurisdictions.map((j) => j.id);
   const filtered = rows.filter((r) => {
-    if (!online.keep(r.health)) return false;
+    if (!online.keep(r)) return false;
+    if (ot && !ot.keep(r.ot)) return false;
     if (!has(`${r.site.url} ${r.site.name} ${r.site.businessUnit} ${r.site.ownerNames.join(" ")}`, needle)) return false;
     if (bu && r.site.businessUnit !== bu) return false;
     if (env && r.site.environment !== env) return false;
@@ -102,6 +137,8 @@ export function querySites<T extends SiteRow>(rows: T[], q: Query, jurisdictions
     facets: {
       all: rows.length,
       offline: rows.filter((r) => online.off(r.health)).length,
+      live: rows.filter((r) => r.liveness === "live" && !online.off(r.health)).length,
+      ot: Object.fromEntries(Object.entries(OT_FILTERS).map(([k, f]) => [k, rows.filter((r) => f.keep(r.ot)).length])),
       organizations: uniqueSorted(rows.map((r) => r.site.businessUnit)),
       cmps: uniqueSorted(rows.flatMap((r) => Object.values(r.results).map((x) => x.cmpVendor))),
     },

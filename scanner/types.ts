@@ -54,6 +54,13 @@ export interface Site {
   acceptSelector?: string;
   pairedWith?: string; // site id of the www/apex twin
   excludePaths: string[]; // path prefixes owned by other sites on the same host
+  /**
+   * Tags. "new": added from OneTrust and not scanned yet; it is checked every other day until it
+   * is found online (then scanned) or dead (scanner/newsites.ts).
+   */
+  tags?: string[];
+  /** Added to the list automatically, from a OneTrust website (docs/MERGE-PLAN.md §3.6). */
+  addedFrom?: { source: "onetrust"; domainId: string; at: string };
 }
 
 export interface Jurisdiction {
@@ -99,6 +106,11 @@ export interface ObservedCookie {
   otCategory?: string; // OneTrust group id (e.g. C0002) when known
   /** S1/S2: set or changed after the reject/accept click. */
   setAfterAction?: boolean;
+  /**
+   * What created the cookie: a response's Set-Cookie header, or a script writing document.cookie
+   * (inline: a script in the page itself). Host only, never the value. Missing on older scans.
+   */
+  setBy?: { kind: "response" | "script" | "inline"; host: string; vendor?: string };
 }
 
 export interface ObservedRequest {

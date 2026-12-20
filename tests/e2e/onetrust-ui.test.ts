@@ -1,7 +1,7 @@
 // The OneTrust pages in a real browser, against a fake OneTrust over HTTP (tests/fixtures/onetrust.ts):
 // refresh from the page, the lists and their filters in the URL, review then apply a schedule and a
-// publish (and what the fake was sent), the unknown cookies, and Apply switched off with
-// ONETRUST_WRITES=false. Local mode: no sign-in, so this user may refresh and change OneTrust.
+// publish (and what the fake was sent), the unknown cookies grouped and written back, onboarding a
+// site to its script tag, and Apply switched off with ONETRUST_WRITES=false. Local mode: no sign-in, so this user may refresh and change OneTrust.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
@@ -68,7 +68,12 @@ const main = () => page.getByRole("main");
 const hash = () => page.evaluate(() => decodeURIComponent(location.hash));
 const rows = (id: string) => main().getByTestId(id);
 async function waitRows(id: string, n: number) {
-  await page.waitForFunction(([id, n]) => document.querySelectorAll(`[data-testid="${id}"]`).length === n, [id, n] as const, { timeout: 15_000 });
+  try {
+    await page.waitForFunction(([id, n]) => document.querySelectorAll(`[data-testid="${id}"]`).length === n, [id, n] as const, { timeout: 15_000 });
+  } catch (e) {
+    const got = await page.evaluate((id) => [...document.querySelectorAll(`[data-testid="${id}"]`)].map((el) => (el as HTMLElement).innerText.slice(0, 80)), id);
+    throw new Error(`Expected ${n} ${id} rows, found ${got.length}: ${JSON.stringify(got)} at ${await hash()}` + (process.env.DEBUG_E2E ? `\n${(await main().innerText()).slice(0, 3000)}` : ""));
+  }
 }
 async function refresh() {
   await main().getByRole("button", { name: "Refresh from OneTrust" }).click();
@@ -170,13 +175,12 @@ test("Script publishing: refresh, filters, review then publish test first", asyn
   assert.deepEqual((page as any).errors, []);
 });
 
-test("Unknown cookies: the list, suggestions and filters", async () => {
+test("Unknown cookies: grouped, with the evidence; confirm a category and it is written to OneTrust", async () => {
   await page.goto(base + "/#/onetrust/cookies");
   await refresh();
   await waitRows("cookie-row", 3);
-  assert.match(await main().getByTestId("cookies-summary").innerText(), /3 unknown cookies · \d+ with a suggested category/);
-  const ga = rows("cookie-row").filter({ hasText: "_ga" });
-  assert.match(await ga.innerText(), /one\.example\.com[\s\S]*Performance/);
+  assert.match(await main().getByTestId("cookies-summary").innerText(), /3 unknown cookies on 2 websites · 3 to decide/);
+  assert.equal(await main().getByLabel("Category for _ga", { exact: true }).inputValue(), "C0002", "suggested: Performance");
   await main().getByRole("combobox", { name: /^Website/ }).selectOption("three.example.com");
   await waitRows("cookie-row", 1);
   assert.match(await hash(), /website=three\.example\.com/);
@@ -184,8 +188,72 @@ test("Unknown cookies: the list, suggestions and filters", async () => {
   await main().getByRole("searchbox").fill("mystery");
   await waitRows("cookie-row", 1);
   assert.match(await hash(), /q=mystery/);
-  // Read-only: nothing to select or apply here.
-  assert.equal(await main().getByRole("checkbox").count(), 0);
+  await main().getByRole("button", { name: "Clear filters" }).click();
+  await waitRows("cookie-row", 3);
+
+  // The evidence: the same cookie is Performance on two.example.com in OneTrust.
+  await main().getByRole("button", { name: "Show evidence for _ga" }).click();
+  assert.match(await main().getByTestId("cookie-evidence").innerText(), /the same cookie on other OneTrust websites/);
+
+  // Confirm _ga: reviewed, then set in OneTrust.
+  await main().getByLabel("Select _ga (First party)").check();
+  await main().getByRole("button", { name: "Review categories" }).click();
+  const review = main().getByRole("region", { name: "Cookie categories" });
+  await review.waitFor();
+  await waitRows("review-row", 1);
+  await review.getByRole("button", { name: "Set 1 cookie category in OneTrust" }).click();
+  await main().getByTestId("onetrust-outcome").getByText("1 of 1 set in OneTrust.").waitFor({ timeout: 15_000 });
+  const put = sent("PUT", "/api/cookiemanager/v1/cookies/ck-ga-1");
+  assert.equal(put.length, 1);
+  assert.deepEqual(put[0].body, { customCategoryName: "C0002", domainCookieCategoryList: [{ domainId: ONE, categoryId: "C0002" }] });
+  await waitRows("cookie-row", 2);
+
+  // "Ask the owner": kept in the app only.
+  const before = ot.calls.length;
+  await main().getByLabel("Select mystery_id (First party)").check();
+  await main().getByRole("button", { name: "Ask the owner" }).click();
+  await main().getByTestId("cookies-message").getByText(/ask the owner/).waitFor();
+  await waitRows("cookie-row", 1);
+  assert.equal(ot.calls.length, before, "nothing was sent to OneTrust");
+  await main().getByRole("combobox", { name: /^Status/ }).selectOption("ask-owner");
+  await waitRows("cookie-row", 1);
+  assert.deepEqual((page as any).errors, []);
+});
+
+test("Coverage and onboarding: a live site not in OneTrust is onboarded to its script tag", async () => {
+  // A live site the Monitor knows that OneTrust doesn't.
+  const r = await fetch(base + "/api/import", { method: "POST", headers: { "content-type": "text/csv" }, body: "url,name,organization\nhttps://four.example.org/,Four,Org A\n" });
+  assert.equal(r.status, 200);
+  const healthFile = path.join(dirs[0], "sites", "health.json");
+  const health = fs.existsSync(healthFile) ? JSON.parse(fs.readFileSync(healthFile, "utf8")) : {};
+  const at = new Date().toISOString();
+  health["four-example-org"] = { siteId: "four-example-org", state: "active", failures: 0, lastOkAt: at, events: [{ at, source: "check", outcome: "ok", tags: [] }] };
+  fs.writeFileSync(healthFile, JSON.stringify(health));
+
+  await page.goto(base + "/#/onetrust/coverage");
+  await waitRows("coverage-row", 1);
+  assert.match(await main().getByTestId("coverage-summary").innerText(), /1 online, not in OneTrust/);
+  await main().getByLabel("Select Four").check();
+  await main().getByRole("combobox", { name: "OneTrust organization" }).selectOption({ label: "Org A" });
+  await main().getByRole("button", { name: "Review onboarding" }).click();
+  const review = main().getByRole("region", { name: "Onboard to OneTrust" });
+  await review.waitFor();
+  assert.match(await review.innerText(), /Create the website[\s\S]*Scan now and monthly/);
+  await review.getByRole("button", { name: "Onboard 1 site" }).click();
+  await rows("onboarding-row").getByText("scanning").waitFor({ timeout: 15_000 });
+  assert.equal(new URLSearchParams(sent("POST", "/api/cookiemanager/v2/websites")[0].query).get("externalOrgId"), "org a");
+  // The scan has finished and found no cookies: published, then the tag.
+  await main().getByRole("button", { name: "Move along now" }).click();
+  await rows("onboarding-row").getByText("script-ready").waitFor({ timeout: 15_000 });
+  assert.match(await rows("onboarding-row").innerText(), /otSDKStub\.js/);
+  await waitRows("coverage-row", 0);
+
+  // Sites (Live, the default) shows it in OneTrust; Overview counts what needs attention.
+  await page.goto(base + "/#/sites");
+  await main().getByRole("row", { name: /Four/ }).getByText("In OneTrust").waitFor();
+  assert.equal(await main().getByRole("combobox", { name: /^Show/ }).inputValue(), "live");
+  await page.goto(base + "/#/overview");
+  await main().getByTestId("needs-attention").waitFor();
   assert.deepEqual((page as any).errors, []);
 });
 
@@ -194,7 +262,7 @@ test("with ONETRUST_WRITES=false a change can be reviewed but not applied", asyn
   const before = sent("POST", "/api/cmp/v1/webscans/domains/schedule").length;
   await page.goto(offBase + "/#/onetrust/schedules");
   await refresh();
-  await waitRows("website-row", 3);
+  await waitRows("website-row", 4); // three, plus the one onboarded above
   await main().getByLabel("Select one.example.com").check();
   await main().getByRole("button", { name: "Review schedule" }).click();
   const review = main().getByRole("region", { name: "Monthly schedule" });

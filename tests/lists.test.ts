@@ -29,28 +29,53 @@ test("paginate: page size, clamping, all rows, and the page holding a focused ro
   assert.equal(wantsPage({ page: "0" }), true);
 });
 
-test("querySites: hides offline sites unless asked, filters, natural sort, confirmed-only status", () => {
+test("querySites: live sites by default, other views, filters, natural sort, confirmed-only status", () => {
   const rows = [3, 10, 2, 1].map((n) => ({
     site: site(n),
     results: n === 1 ? {} : { EU: { status: n === 10 ? "non-compliant" : "compliant", statusConfirmed: "compliant", counts: { high: n }, countsConfirmed: {}, finishedAt: "2026-12-01T00:00:00Z", cmpVendor: n === 3 ? "onetrust" : "none" } },
     // site2 is dead, site3 failed 3 times in a row (offline but still scanned), site10 failed twice (still online).
     health: n === 2 ? { state: "dead", failures: 0 } : n === 3 ? { state: "failing", failures: 3 } : n === 10 ? { state: "failing", failures: 2 } : undefined,
+    // site1 has never been scanned or checked.
+    liveness: n === 1 ? "unknown" : n === 2 ? "down" : "live",
   }));
   const names = (q: Record<string, string>) => querySites(rows, q, J).filtered.map((r) => r.site.id);
-  assert.deepEqual(names({ sort: "site" }), ["site1", "site10"], "offline sites (dead site2, site3 after 3 failures) hidden by default");
+  assert.deepEqual(names({ sort: "site" }), ["site10"], "live only by default: site1 not checked yet, dead site2 and offline site3 hidden");
+  assert.deepEqual(names({ sort: "site", online: "not-live" }), ["site1", "site2", "site3"]);
+  assert.deepEqual(names({ sort: "site", online: "online" }), ["site1", "site10"], "online: not offline");
   assert.deepEqual(names({ sort: "site", online: "offline" }), ["site2", "site3"]);
   assert.deepEqual(names({ sort: "site", online: "all" }), ["site1", "site2", "site3", "site10"], "site3 before site10");
   assert.deepEqual(querySites(rows, { sort: "site", online: "all" }, J, 2).filtered.length, 4);
   assert.deepEqual(querySites(rows, { online: "offline" }, J, 2).filtered.length, 3, "the offline threshold is a setting");
+  assert.deepEqual(querySites(rows, {}, J, 2).filtered.length, 0, "a live site that is offline is not shown as live");
   assert.deepEqual(names({ sort: "site", dir: "-1", online: "all" }), ["site10", "site3", "site2", "site1"]);
   assert.deepEqual(names({ st: "non-compliant" }), ["site10"]);
   assert.deepEqual(names({ st: "non-compliant", mode: "confirmed" }), [], "confirmed-only status");
-  assert.deepEqual(names({ st: "not-scanned", stJ: "EU" }), ["site1"]);
+  assert.deepEqual(names({ st: "not-scanned", stJ: "EU", online: "online" }), ["site1"]);
   assert.deepEqual(names({ cmp: "onetrust", online: "all" }), ["site3"]);
-  assert.deepEqual(names({ q: "SITE1" }), ["site10", "site1"], "worst first by default");
+  assert.deepEqual(names({ q: "SITE1", online: "online" }), ["site10", "site1"], "worst first by default");
   assert.deepEqual(names({ sort: "high", online: "all" }).slice(0, 2), ["site10", "site3"], "most high findings first");
   const { facets } = querySites(rows, {}, J);
-  assert.deepEqual(facets, { all: 4, offline: 2, organizations: ["Org A", "Org B"], cmps: ["none", "onetrust"] });
+  assert.deepEqual({ ...facets, ot: undefined }, { all: 4, offline: 2, live: 1, ot: undefined, organizations: ["Org A", "Org B"], cmps: ["none", "onetrust"] });
+});
+
+test("querySites: OneTrust views", () => {
+  const rows = [
+    { site: site(1), results: {}, liveness: "live", ot: { link: { by: "host" }, script: { needsPublish: true }, unknownCookies: 2 } },
+    { site: site(2), results: {}, liveness: "live", ot: { link: { by: "domain" }, newState: "ready" as const } },
+    { site: site(3), results: {}, liveness: "live", ot: { onboarding: { state: "scanning" }, newState: "checking" as const } },
+    { site: site(4), results: {}, liveness: "live", ot: { link: { by: "manual" }, onboarding: { state: "script-ready" } } },
+  ];
+  const ids = (ot: string) => querySites(rows, { ot, sort: "site" }, J).filtered.map((r) => r.site.id);
+  assert.deepEqual(ids("linked"), ["site1", "site4"], "a website for the domain only is not the site's own");
+  assert.deepEqual(ids("not-in-onetrust"), ["site2", "site3"]);
+  assert.deepEqual(ids("needs-publish"), ["site1"]);
+  assert.deepEqual(ids("unknown-cookies"), ["site1"]);
+  assert.deepEqual(ids("onboarding"), ["site3"], "finished onboarding is not listed");
+  assert.deepEqual(ids("new"), ["site2", "site3"]);
+  assert.deepEqual(ids("new-checking"), ["site3"]);
+  assert.deepEqual(ids("new-ready"), ["site2"]);
+  assert.deepEqual(ids(""), ["site1", "site2", "site3", "site4"]);
+  assert.equal(querySites(rows, {}, J).facets.ot["not-in-onetrust"], 2);
 });
 
 test("querySiteList searches the list, hides offline sites by default and keeps its order", () => {

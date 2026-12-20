@@ -26,6 +26,9 @@ import type { Auth } from "./scanner/cloud/auth";
 import { cancelCheck, checkCounts, cloudMode, homePass, hubDeps, loadCheck, scannerList, startCheck, startScans, type CheckJob, type CheckRow } from "./scanner/cloud/hub";
 import { cancelRun, resumeRun } from "./scanner/cloud/dispatcher";
 import { oneTrustRoutes } from "./onetrust/routes";
+import { oneTrustContext, siteOneTrust } from "./onetrust/coverage";
+import { liveness } from "./scanner/liveness";
+import { readImportHistory } from "./scanner/sites";
 
 export const app = express();
 app.disable("x-powered-by");
@@ -105,7 +108,8 @@ app.post("/api/import", (req, res) => {
   if (!csv || typeof csv !== "string") return res.status(400).json({ error: "Send the CSV as text/csv or {csv}" });
   const mode = (req.query.mode ?? req.body?.mode) === "replace" ? "replace" : "merge";
   const dryRun = req.query.dryRun === "1" || req.body?.dryRun === true;
-  const r = importSites(csv, { mode, dryRun });
+  const u = (req as any).user as { name: string } | undefined;
+  const r = importSites(csv, { mode, dryRun, by: u?.name ?? "local" });
   if (!r.report.imported && !r.plan.removed.length) return res.status(400).json({ error: "No sites found in the file. It needs a url or Domain column.", report: r.report });
   res.json(r);
 });
@@ -152,8 +156,13 @@ function resultRows() {
   }
   const known = new Set(sites.map((s) => s.id));
   const health = loadHealth();
+  const ctx = oneTrustContext(sites, latest);
   return {
-    sites: sites.map((site) => ({ site, results: bySite.get(site.id) || {}, health: health[site.id] && slimHealth(health[site.id]) })),
+    sites: sites.map((site) => {
+      const results = bySite.get(site.id) || {};
+      const h = health[site.id];
+      return { site, results, health: h && slimHealth(h), liveness: liveness(Object.values(results), h, SETTINGS.offlineAfterFailures), ot: siteOneTrust(site, ctx, h) };
+    }),
     orphans: latest.filter((s) => !known.has(s.siteId)).map((s) => s.siteId),
   };
 }
@@ -169,6 +178,31 @@ app.get("/api/results", (req, res) => {
   if (!wantsPage(Q(req))) return res.json(r);
   const { filtered, facets } = querySites(r.sites, Q(req), JURISDICTIONS, SETTINGS.offlineAfterFailures);
   res.json({ ...paginate(filtered, Q(req)), facets });
+});
+
+// The Overview's "needs attention" counts, each a link to the view that lists them.
+app.get("/api/attention", (_req, res) => {
+  const rows = resultRows().sites;
+  const live = rows.filter((r) => r.liveness === "live");
+  const count = (f: (r: (typeof rows)[number]) => boolean) => rows.filter(f).length;
+  res.json({
+    notInOneTrust: live.filter((r) => r.site.trimbleOwned && (!r.ot.link || r.ot.link.by === "domain") && r.ot.onboarding?.state !== "script-ready").length,
+    needsPublish: count((r) => !!r.ot.script?.needsPublish),
+    unknownCookies: count((r) => (r.ot.unknownCookies ?? 0) > 0),
+    onboarding: count((r) => !!r.ot.onboarding && r.ot.onboarding.state !== "script-ready"),
+    onboardingFailed: count((r) => r.ot.onboarding?.state === "failed"),
+    scriptMismatch: count((r) => !!r.ot.scriptMismatch),
+    newChecking: count((r) => r.ot.newState === "checking"),
+    newReady: count((r) => r.ot.newState === "ready"),
+    live: live.length,
+    all: rows.length,
+  });
+});
+
+// Imports of the site list, newest first: by hand (CSV) or from OneTrust's website list.
+app.get("/api/imports", (req, res) => {
+  const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 500);
+  res.json({ entries: readImportHistory(limit) });
 });
 
 // Cookie inventory across all sites. group=pattern (similar names together, default) or name.
@@ -284,7 +318,7 @@ const idleBrowser = () => { if (!passRunning()) closeBrowser().catch(() => undef
 // One check, on its own or before a scan: is the site live, redirected, blocked, or down?
 // Takes a selection: site ids, a preset (all, online, offline, dead) and/or a pasted list.
 
-const FILTERS: CheckFilter[] = ["all", "online", "offline", "dead"];
+const FILTERS: CheckFilter[] = ["all", "online", "offline", "dead", "new"];
 function parseSelection(body: any): CheckSelection {
   const sel: CheckSelection = {};
   if (Array.isArray(body?.siteIds)) sel.siteIds = body.siteIds.filter((x: unknown) => typeof x === "string").slice(0, 5000);

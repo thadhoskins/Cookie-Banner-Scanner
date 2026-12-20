@@ -20,6 +20,7 @@ export function SegBar({ counts, total }: { counts: Partial<Record<Status, numbe
 export function Overview({ meta, go }: { meta: Meta; go: (to: string) => void }) {
   const res = useLoad<{ sites: { site: Site; results: Record<string, Summary> }[] }>("/api/results");
   const fnd = useLoad<FlatFinding[]>("/api/findings");
+  const att = useLoad<Attention>("/api/attention");
   if (!res.data || !fnd.data) return <p className="text-sm text-zinc-500">{res.error ?? fnd.error ?? "Loading…"}</p>;
   const sites = res.data.sites;
   if (!sites.length) {
@@ -38,6 +39,7 @@ export function Overview({ meta, go }: { meta: Meta; go: (to: string) => void })
   const blocked = sites.filter((s) => Object.values(s.results).some((r) => r.status === "not-testable"));
   return (
     <div className="space-y-6">
+      {att.data && <NeedsAttention a={att.data} />}
       <div className="grid gap-4 md:grid-cols-3">
         {meta.jurisdictions.map((j) => {
           const counts: Partial<Record<Status, number>> = {};
@@ -96,3 +98,27 @@ export function Overview({ meta, go }: { meta: Meta; go: (to: string) => void })
   );
 }
 
+
+interface Attention { notInOneTrust: number; needsPublish: number; unknownCookies: number; onboarding: number; onboardingFailed: number; scriptMismatch: number; newChecking: number; newReady: number; live: number; all: number }
+
+/** What needs someone's attention across both modules, each a link to the list behind it. */
+function NeedsAttention({ a }: { a: Attention }) {
+  const items: [number, string, string][] = [
+    [a.notInOneTrust, "live sites not in OneTrust", "#/onetrust/coverage"],
+    [a.unknownCookies, "sites with unknown cookies", "#/sites?ot=unknown-cookies&online=all"],
+    [a.needsPublish, "sites whose OneTrust script needs publishing", "#/onetrust/scripts"],
+    [a.onboardingFailed, "onboardings that stopped as failed", "#/onetrust/coverage"],
+    [a.onboarding, "sites being onboarded", "#/sites?ot=onboarding&online=all"],
+    [a.scriptMismatch, "sites loading another website's OneTrust script", "#/onetrust/coverage"],
+    [a.newChecking, "new sites not found online yet", "#/sites?ot=new-checking&online=all"],
+    [a.newReady, "new sites online, waiting for their first scan", "#/sites?ot=new-ready&online=all"],
+  ];
+  const shown = items.filter(([n]) => n > 0);
+  return (
+    <Card title="Needs attention" right={<span className="text-xs text-zinc-500">{a.live} of {a.all} sites live</span>}>
+      {shown.length ? <ul className="grid gap-1 text-sm sm:grid-cols-2" data-testid="needs-attention">
+        {shown.map(([n, label, href]) => <li key={label}><a className="text-sky-700" href={href}><b className="tabular-nums">{n}</b> {label}</a></li>)}
+      </ul> : <p className="text-sm text-zinc-600" data-testid="needs-attention">Nothing needs attention.</p>}
+    </Card>
+  );
+}

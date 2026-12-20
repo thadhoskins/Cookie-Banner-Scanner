@@ -220,6 +220,29 @@ export function saveSites(sites: Site[]) {
   fs.writeFileSync(registryFile(), JSON.stringify(sites, null, 2));
 }
 
+// ---------------------------------------------------------------- import history
+
+export interface ImportHistoryEntry { at: string; source: "file" | "onetrust"; mode: ImportMode; added: number; updated: number; removed: number; by?: string; note?: string; sites?: string[] }
+const historyFile = () => path.join(SETTINGS.dataDir, "sites", "imports.jsonl");
+
+export function recordImport(e: Omit<ImportHistoryEntry, "at">, at = new Date().toISOString()) {
+  fs.mkdirSync(path.dirname(historyFile()), { recursive: true });
+  fs.appendFileSync(historyFile(), JSON.stringify({ at, ...e, sites: e.sites?.slice(0, 200) }) + "\n");
+}
+
+/** Newest first. */
+export function readImportHistory(limit = 50): ImportHistoryEntry[] {
+  let text = "";
+  try { text = fs.readFileSync(historyFile(), "utf8"); } catch { return []; }
+  const out: ImportHistoryEntry[] = [];
+  for (const line of text.split("\n").reverse()) {
+    if (!line.trim()) continue;
+    try { out.push(JSON.parse(line)); } catch { /* a torn line */ }
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 export function formatReport(r: ImportReport): string {
   const lines: string[] = [];
   lines.push(`Rows read: ${r.totalRows}   Sites: ${r.imported}   Empty: ${r.skippedEmpty}   Marked include = no: ${r.excluded}   Invalid: ${r.invalid.length}`);
@@ -265,7 +288,8 @@ export function planImport(current: Site[], incoming: Site[], given: Map<string,
     const cur = byId.get(inc.id);
     if (!cur) { plan.added.push(inc.url); out.set(inc.id, inc); continue; }
     const fields = mode === "merge" ? [...(given.get(inc.id) ?? [])] : [...SITE_FIELDS];
-    const next: Site = mode === "merge" ? { ...cur } : { ...inc };
+    // Tags and where the site came from aren't import fields: a replace keeps them.
+    const next: Site = mode === "merge" ? { ...cur } : { ...inc, ...(cur.tags ? { tags: cur.tags } : {}), ...(cur.addedFrom ? { addedFrom: cur.addedFrom } : {}) };
     const changed: SiteField[] = [];
     for (const f of fields) {
       if (!same(cur[f], inc[f])) { (next as any)[f] = inc[f]; changed.push(f); }

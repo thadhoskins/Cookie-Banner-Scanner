@@ -402,8 +402,8 @@ Each step ends with every test suite green and the app releasable.
 | **1. Bring in, server side** (**built in 0.7.0**; the live checks against OneTrust are still to do) | `git subtree add`; move the logic to `onetrust/`; Express routes; settings and secret; snapshot and jobs (§3.3); roles, read-only switch, audit; tests moved and added. No new screens yet: the API is tested on its own. | M | The 22 tests plus new API and job tests pass; refresh works against OneTrust from local and from AWS; a schedule and a publish tried on the chosen low-risk sites |
 | **2. New shell** (**built in 0.8.0**) | Sidebar, Start menu, Activity panel, shared table / filters / selection bar; split `App.tsx` by module. The monitor's screens move into the shell with today's behaviour. | L | Every monitor screen works in the new frame; both end-to-end suites pass |
 | **3. OneTrust screens** (**built in 0.9.0**; the side-by-side check and archiving the old repository are still to do) | Rebuild the three screens in the shell on the snapshot, with review → apply as jobs. Then archive the old repository (it runs only on your computer, so nothing hosted to take down). | M | Parity with the old tool, checked side by side on the same OneTrust organization |
-| **4. Join** | Match sites to websites; OneTrust websites added to the inventory automatically, tagged `new`, with the every-other-day checks; the *online, not in OneTrust* report; OneTrust columns and views on Sites; the site page's OneTrust tab; Overview *needs attention*; one cookie categorizer. | M | A site's page shows both modules; every OneTrust website is in the inventory; the report checks out against OneTrust |
-| **5. Onboarding** | Confirm the API calls (§3.6); the onboarding states and the scheduled job; *Onboard* on the report and the site page; script tag shown per site. Try it first on one or two chosen low-risk sites (no test environment exists). | M | A site goes from "not in OneTrust" to "script ready" from the app, with every step in the audit trail |
+| **4. Join** (**built in 0.11.0**; checking the report against OneTrust is still to do) | Match sites to websites; OneTrust websites added to the inventory automatically, tagged `new`, with the every-other-day checks; the *online, not in OneTrust* report; OneTrust columns and views on Sites; the site page's OneTrust tab; Overview *needs attention*; one cookie categorizer. | M | A site's page shows both modules; every OneTrust website is in the inventory; the report checks out against OneTrust |
+| **5. Onboarding** (**built in 0.11.0**; the first live onboarding on a low-risk site, which confirms the API calls, is still to do) | Confirm the API calls (§3.6); the onboarding states and the scheduled job; *Onboard* on the report and the site page; script tag shown per site. Try it first on one or two chosen low-risk sites (no test environment exists). | M | A site goes from "not in OneTrust" to "script ready" from the app, with every step in the audit trail |
 | **6. Streamline the monitor** | Sites becomes the one list (Unreachable as a view, inventory under Admin); bulk actions; filters in the address; header cleanup. | M | No screen is reachable only one way; the old tab paths redirect |
 
 Steps 2 and 3 can swap if the OneTrust screens are wanted sooner: they can ship in the current
@@ -412,8 +412,9 @@ of OneTrust websites and the *online, not in OneTrust* report. Step 6 can run an
 step 2. Jira tickets ([`IDEAS.md`](IDEAS.md) §2) come after step 5, so an onboarding ticket can
 carry the script tag.
 
-Release numbering: step 1 is 0.7, the new shell 0.8, and the combined app at the end of step 4
-becomes **1.0**.
+Release numbering: step 1 is 0.7, the new shell 0.8, the OneTrust screens 0.9, and steps 4
+and 5 together 0.11. The combined app becomes **1.0** once the live checks of steps 1, 4 and 5
+pass.
 
 ---
 

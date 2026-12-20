@@ -112,6 +112,7 @@ export class HubStack extends Stack {
       ...(c.onetrust ? {
         ONETRUST_HOST: c.onetrust.host, ONETRUST_CLIENT_ID: c.onetrust.clientId, ONETRUST_SECRET_ARN: oneTrustSecret!.secretArn,
         ONETRUST_ADMIN_GROUPS: (c.onetrust.adminGroups ?? []).join(","), ONETRUST_WRITES: c.onetrust.writes === false ? "false" : "true",
+        ...(c.onetrust.model ? { COOKIE_MODEL: "bedrock", ...(c.onetrust.model.id ? { COOKIE_MODEL_ID: c.onetrust.model.id } : {}), ...(c.onetrust.model.region ? { COOKIE_MODEL_REGION: c.onetrust.model.region } : {}) } : {}),
       } : {}),
       ...c.hubEnvironment,
     };
@@ -143,6 +144,12 @@ export class HubStack extends Stack {
     const tagTasks = new iam.PolicyStatement({ actions: ["ecs:TagResource"], resources: [`arn:aws:ecs:*:${acct}:task/${p}-*/*`] });
     const passRole = new iam.PolicyStatement({ actions: ["iam:PassRole"], resources: [`arn:aws:iam::${acct}:role/${p}-*-scanner-task`, `arn:aws:iam::${acct}:role/${p}-*-scanner-exec`], conditions: { StringEquals: { "iam:PassedToService": "ecs-tasks.amazonaws.com" } } });
     for (const fn of [apiFn, tasksFn, ingestFn]) for (const st of [dispatch, runTask, listTasks, tagTasks, passRole]) fn.addToRolePolicy(st);
+    // Model suggestions for unknown cookies: Claude on Bedrock, through the Messages API endpoint
+    // (bedrock-mantle) or plain InvokeModel. Only the API and tasks functions ask.
+    if (c.onetrust?.model) {
+      const model = new iam.PolicyStatement({ actions: ["bedrock-mantle:*", "bedrock:InvokeModel"], resources: ["*"] });
+      for (const fn of [apiFn, tasksFn]) fn.addToRolePolicy(model);
+    }
     // Checking who sent a report: the scanner roles' ids.
     ingestFn.addToRolePolicy(new iam.PolicyStatement({ actions: ["iam:GetRole"], resources: [`arn:aws:iam::${acct}:role/${p}-*-scanner-task`, `arn:aws:iam::${acct}:role/${p}-*-dlq-forwarder`] }));
 
@@ -185,6 +192,16 @@ export class HubStack extends Stack {
         name: `${n.prefix}-sweep`, description: "Full sweep: every active site from every scanner",
         scheduleExpression: c.schedule.sweep, scheduleExpressionTimezone: c.schedule.timezone, flexibleTimeWindow: { mode: "FLEXIBLE", maximumWindowInMinutes: 30 },
         target: { arn: tasksFn.functionArn, roleArn: role.roleArn, input: JSON.stringify({ task: "sweep" }), retryPolicy: { maximumRetryAttempts: 2 } },
+      });
+    }
+
+    if (c.schedule?.newSites) {
+      const role = new iam.Role(this, "NewSitesCheckRole", { assumedBy: new iam.ServicePrincipal("scheduler.amazonaws.com") });
+      tasksFn.grantInvoke(role);
+      new scheduler.CfnSchedule(this, "NewSitesCheck", {
+        name: `${n.prefix}-new-sites-check`, description: "Check new sites (added from OneTrust) every other day until online, or dead after 3 failures",
+        scheduleExpression: c.schedule.newSites, scheduleExpressionTimezone: c.schedule.timezone, flexibleTimeWindow: { mode: "FLEXIBLE", maximumWindowInMinutes: 30 },
+        target: { arn: tasksFn.functionArn, roleArn: role.roleArn, input: JSON.stringify({ task: "check-new-sites" }), retryPolicy: { maximumRetryAttempts: 1 } },
       });
     }
 

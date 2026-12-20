@@ -32,8 +32,11 @@ export interface DeployConfig {
   scanners: ScannerSpec[];
   /** The scanner used for rechecks (a pass id). Default "us". */
   homePass?: string;
-  /** EventBridge Scheduler: when the full sweep runs (in `timezone`), or null for none. */
-  schedule?: { sweep: string; timezone: string } | null;
+  /**
+   * EventBridge Scheduler: when the full sweep runs (in `timezone`), or null for none. newSites: when
+   * new sites (from OneTrust) are checked; daily is right, each one is checked every other day.
+   */
+  schedule?: { sweep: string; timezone: string; newSites?: string | null } | null;
   /** "instance" (a t4g.nano NAT instance, cheapest) or "gateway" (managed NAT gateway). */
   nat?: "instance" | "gateway";
   /** Gets the alarm and budget emails. */
@@ -60,6 +63,11 @@ export interface DeployConfig {
     writes?: boolean;
     /** EventBridge Scheduler: when the OneTrust data is refreshed (in schedule.timezone), or null for never. */
     refresh?: string | null;
+    /**
+     * Model suggestions for unknown cookies (docs/COOKIE-CATEGORIZER.md §11): Claude on Amazon Bedrock.
+     * Omit or null for none. The account needs access to the model in that region.
+     */
+    model?: { id?: string; region?: string } | null;
   };
 }
 
@@ -69,7 +77,7 @@ export const RESERVED_ENV = new Set([
   "OIDC_GROUPS_CLAIM", "VIEWER_GROUPS", "ADMIN_GROUPS", "OIDC_SECRET_ARN", "OIDC_CLIENT_SECRET", "SESSION_SECRET", "TASKS_FUNCTION_NAME", "SCANNER_ROLES",
   "ALLOW_NO_AUTH", "SCANNER_ID", "SCANNER_PASS", "SCANNER_SLOTS", "SCANNER_MAX_RECEIVES", "JOBS_QUEUE_URL", "NOW_QUEUE_URL", "REPORTS_QUEUE_URL",
   "IMAGE_VERSION", "SCAN_CONCURRENCY", "NODE_OPTIONS", "SKIP_EGRESS_CHECK",
-  "ONETRUST_HOST", "ONETRUST_CLIENT_ID", "ONETRUST_CLIENT_SECRET", "ONETRUST_SECRET_ARN", "ONETRUST_ADMIN_GROUPS", "ONETRUST_WRITES", "ALLOW_LOCAL_ONETRUST",
+  "ONETRUST_HOST", "ONETRUST_CLIENT_ID", "ONETRUST_CLIENT_SECRET", "ONETRUST_SECRET_ARN", "ONETRUST_ADMIN_GROUPS", "ONETRUST_WRITES", "ALLOW_LOCAL_ONETRUST", "COOKIE_MODEL", "COOKIE_MODEL_ID", "COOKIE_MODEL_REGION",
 ]);
 
 const ID = /^[a-z][a-z0-9]{1,11}$/;
@@ -105,7 +113,11 @@ export function validate(c: DeployConfig): DeployConfig {
     if (!o.clientId) errs.push("onetrust.clientId is required (the secret goes in the OneTrust secret, not here)");
     if (o.adminGroups && !Array.isArray(o.adminGroups)) errs.push("onetrust.adminGroups: a list of group names");
     if (o.refresh && !/^(cron|rate)\(.+\)$/.test(o.refresh)) errs.push("onetrust.refresh: an EventBridge schedule expression, e.g. cron(23 5 * * ? *)");
+    if (o.model && (typeof o.model !== "object" || (o.model.id !== undefined && !/^[\w.:-]+$/.test(o.model.id)) || (o.model.region !== undefined && !/^[a-z]{2}(-[a-z]+)+-\d$/.test(o.model.region)))) {
+      errs.push("onetrust.model: {id?, region?}, e.g. {\"id\": \"anthropic.claude-haiku-5-5\", \"region\": \"us-east-1\"}");
+    }
   }
+  if (c.schedule?.newSites && !/^(cron|rate)\(.+\)$/.test(c.schedule.newSites)) errs.push("schedule.newSites: an EventBridge schedule expression, e.g. cron(41 6 * * ? *)");
   if (c.domain && !c.domain.certificateArn.includes(":us-east-1:")) errs.push("domain.certificateArn must be an ACM certificate in us-east-1 (CloudFront needs that)");
   if (errs.length) throw new Error(`Deployment settings are not valid:\n- ${errs.join("\n- ")}`);
   return c;

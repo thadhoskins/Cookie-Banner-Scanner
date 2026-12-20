@@ -2,7 +2,8 @@
 // each location's scanner and start scanner tasks. Cancel, pause and resume runs.
 import { RULE_SET_VERSION, SETTINGS, pass as passDef } from "../config";
 import { readCrawlCache } from "../crawl";
-import { deadSiteIds } from "../health";
+import { deadSiteIds, loadHealth } from "../health";
+import { awaitingCheck } from "../newsites";
 import { withLock } from "../lock";
 import { loadSites } from "../sites";
 import { loadRun, newRunId, saveRun } from "../store";
@@ -93,7 +94,9 @@ export async function startCloudRuns(deps: HubDeps, req: CloudRunRequest): Promi
   if (!req.passIds.length) throw Object.assign(new Error("Choose at least one location"), { status: 400 });
   const scanners = req.passIds.map((p) => ({ p: passDef(p), scanner: scannerFor(deps, passDef(p).id) }));
   const dead = req.adhoc ? new Set<string>() : deadSiteIds();
-  const owned = req.sites.filter((s) => s.trimbleOwned && !dead.has(s.id));
+  // New sites (added from OneTrust) wait until a reachability check finds them online.
+  const waiting = req.adhoc ? new Set<string>() : awaitingCheck(req.sites, loadHealth());
+  const owned = req.sites.filter((s) => s.trimbleOwned && !dead.has(s.id) && !waiting.has(s.id));
   const batchId = newRunId("batch");
   const runs: RunInfo[] = [];
   for (const { p, scanner } of scanners) {
@@ -109,6 +112,8 @@ export async function startCloudRuns(deps: HubDeps, req: CloudRunRequest): Promi
     if (notOwned) logTo(run, `Skipped ${notOwned} site(s) not marked Trimble-owned`);
     const deadSkipped = req.sites.filter((s) => s.trimbleOwned && dead.has(s.id)).length;
     if (deadSkipped) logTo(run, `Skipped ${deadSkipped} site(s) marked dead`);
+    const newSkipped = req.sites.filter((s) => s.trimbleOwned && !dead.has(s.id) && waiting.has(s.id)).length;
+    if (newSkipped) logTo(run, `Skipped ${newSkipped} new site(s) not found online yet`);
     logTo(run, `${p.label} → scanner ${scanner.id} (${scanner.region}). ${owned.length} job(s), ${req.adhoc ? "priority queue" : "sweep queue"}.`);
     if (!owned.length) { run.state = "done"; run.finishedAt = new Date().toISOString(); logTo(run, "Nothing to scan."); saveRun(run); runs.push(run); continue; }
     saveRun(run);

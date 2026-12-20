@@ -63,6 +63,8 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
   const otRec = new OneTrustRecorder();
   rec.attach(ctx);
   otRec.attach(ctx);
+  // Who set each cookie; a failure here doesn't stop the scan.
+  await rec.attachSetters(ctx).catch(() => undefined);
   const result: ScenarioResult = {
     scenario: sid, geoMethod: pass.geoMethod, pages: [], pageErrors: [], cookies: [], requests: [], storageKeys: [],
     cmp: { vendor: "none", bannerShown: false, rejectFound: false, acceptFound: false },

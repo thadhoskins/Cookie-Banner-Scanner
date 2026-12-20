@@ -102,7 +102,8 @@ test("old addresses still open their pages", async () => {
 });
 
 test("filters and sort live in the URL and survive a reload", async () => {
-  await page.goto(base + "/#/sites");
+  // The fixture sites here were never scanned, so not live: show them all.
+  await page.goto(base + "/#/sites?online=all");
   await main().getByRole("heading", { name: /^Sites \(/ }).waitFor();
   await page.getByRole("searchbox", { name: "Search site, organization, owner" }).fill("site-b");
   await page.waitForFunction(() => decodeURIComponent(location.hash).includes("q=site-b"));

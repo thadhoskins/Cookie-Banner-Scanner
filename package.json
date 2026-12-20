@@ -1,7 +1,7 @@
 {
   "name": "cookie-compliance-monitor",
   "private": true,
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "description": "Scans Trimble websites for cookie-consent compliance across jurisdictions and shows the results in a dashboard.",
   "scripts": {
@@ -14,6 +14,8 @@
     "diagnostics": "tsx cli.ts diagnostics",
     "check": "tsx cli.ts check",
     "kb:update": "tsx scripts/update-kb.ts",
+    "onetrust": "tsx cli.ts onetrust",
+    "categorize:eval": "tsx scripts/categorize-eval.ts",
     "test": "node --import tsx --test tests/*.test.ts tests/onetrust/*.test.ts",
     "test:e2e": "node --import tsx --test tests/e2e/*.test.ts",
     "build": "vite build && esbuild server.ts cli.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outdir=dist/server",
@@ -28,6 +30,8 @@
     "cloud": "tsx scripts/cloud.ts"
   },
   "dependencies": {
+    "@anthropic-ai/bedrock-sdk": "^1.4.0",
+    "@anthropic-ai/sdk": "^1.23.0",
     "@aws-sdk/client-ecs": "^3.1193.0",
     "@aws-sdk/client-iam": "^3.1193.0",
     "@aws-sdk/client-lambda": "^3.1193.0",

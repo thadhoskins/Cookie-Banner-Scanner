@@ -26,7 +26,7 @@ test("presets pick company-owned sites by health", () => {
   assert.deepEqual(ids("offline"), ["s-b", "s-c"], "offline: 3+ failures in a row, dead included");
   assert.deepEqual(ids("dead"), ["s-c"]);
   assert.deepEqual(ids("online"), ["s-a", "s-d"]);
-  assert.deepEqual(rc.selectionCounts(all, health), { all: 4, online: 2, offline: 2, dead: 1 });
+  assert.deepEqual(rc.selectionCounts(all, health), { all: 4, online: 2, offline: 2, dead: 1, new: 0 });
 });
 
 test("one site, chosen ids, and a pasted list (matched to the list, or checked ad hoc)", () => {

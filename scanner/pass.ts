@@ -3,7 +3,8 @@ import { SETTINGS, jurisdiction, pass as passDef } from "./config";
 import { locationCheck } from "./egress";
 import { environmentSnapshot, FailureTally, locationFields, logSiteFailure, scanFields, stepTracker } from "./diagnostics";
 import { errorInfo, logger, textSink } from "./log";
-import { deadSiteIds, recordScan, transition } from "./health";
+import { deadSiteIds, loadHealth, recordScan, transition } from "./health";
+import { afterScan, awaitingCheck } from "./newsites";
 import { checkReachability, skippedScan, skipsScan, VERDICTS } from "./reachcheck";
 import { scanSite } from "./scan";
 import { loadRun, newRunId, saveRun, saveScan } from "./store";
@@ -38,7 +39,9 @@ export function startPass(opts: PassOptions): PassHandle {
   if (prior && prior.passId !== p.id) throw new Error(`Run ${prior.id} is a ${prior.passId} pass, not ${p.id}`);
 
   const dead = opts.includeDead ? new Set<string>() : deadSiteIds();
-  const owned = opts.sites.filter((s) => s.trimbleOwned && !dead.has(s.id));
+  // New sites (added from OneTrust) wait until a reachability check finds them online.
+  const waiting = awaitingCheck(opts.sites, loadHealth());
+  const owned = opts.sites.filter((s) => s.trimbleOwned && !dead.has(s.id) && !waiting.has(s.id));
   const run: RunInfo = prior ?? {
     id: newRunId(p.id), passId: p.id, jurisdiction: j.id, startedAt: new Date().toISOString(), state: "running",
     siteIds: owned.map((s) => s.id), completed: [], failed: [], progress: [], log: [],
@@ -65,6 +68,8 @@ export function startPass(opts: PassOptions): PassHandle {
     });
     for (const s of opts.sites.filter((x) => !x.trimbleOwned)) L.info("site.skipped", `Skipped ${s.url}: not marked Trimble-owned`, { siteId: s.id, host: s.host, data: { why: "not-owned" } });
     const deadSkipped = opts.sites.filter((x) => x.trimbleOwned && dead.has(x.id));
+    const newSkipped = opts.sites.filter((x) => x.trimbleOwned && !dead.has(x.id) && waiting.has(x.id));
+    if (newSkipped.length) L.info("site.skipped", `Skipped ${newSkipped.length} new site(s) not found online yet (the every-other-day check of new sites scans them once they are): ${newSkipped.map((s) => s.host).join(", ")}`, { data: { why: "new-not-checked", sites: newSkipped.map((s) => s.id) } });
     if (deadSkipped.length) L.info("site.skipped", `Skipped ${deadSkipped.length} site(s) marked dead (recheck them on the Unreachable tab): ${deadSkipped.map((s) => s.host).join(", ")}`, { data: { why: "dead", sites: deadSkipped.map((s) => s.id) } });
 
     let verified: EgressInfo | undefined; // the last location check that passed, reused while the IP is unchanged
@@ -98,6 +103,7 @@ export function startPass(opts: PassOptions): PassHandle {
     const store = (scan: SiteScan, prefix: string) => {
       saveScan(scan);
       const { before, after } = recordScan(scan);
+      afterScan(scan);
       const t = transition(before, after);
       if (t) L.info("site.health", `${prefix} ${scan.siteUrl}: ${t}`, { siteId: scan.siteId, data: { before: before?.state, after: after?.state } });
       opts.onScan?.(scan);

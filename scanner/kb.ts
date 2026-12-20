@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDomain } from "tldts";
+import { SETTINGS } from "./config";
 import type { Category } from "./types";
 
 // ../kb next to the source; ./kb from the working directory when bundled into dist/.
@@ -100,7 +101,44 @@ const details = (e: Indexed, fromOverride: boolean): CookieDetails => {
   };
 };
 
-export function classifyCookie(name: string, cookieDomain = ""): CookieClass {
+/**
+ * Categories the OneTrust admin group decided on the Unknown cookies page
+ * (DATA_DIR/onetrust/cookie-decisions.json, written by onetrust/decisions.ts), so the Monitor's
+ * checks give the same answer as OneTrust. A decision is for a name plus the vendor's domain, or
+ * plus "first" for a site's own cookie.
+ */
+interface DecisionLite { name: string; domain: string; categoryId: string; status: string; vendor?: string }
+let decisionCache: { mtime: number; file: string; byName: Map<string, DecisionLite[]> } | null = null;
+function decisionsByName(): Map<string, DecisionLite[]> {
+  const file = path.join(SETTINGS.dataDir, "onetrust", "cookie-decisions.json");
+  let mtime = 0;
+  try { mtime = fs.statSync(file).mtimeMs; } catch { return new Map(); }
+  if (decisionCache && decisionCache.file === file && decisionCache.mtime === mtime) return decisionCache.byName;
+  const byName = new Map<string, DecisionLite[]>();
+  try {
+    const all = (JSON.parse(fs.readFileSync(file, "utf8")).decisions ?? []) as DecisionLite[];
+    for (const d of all) if (d.status === "decided" && d.name) byName.set(d.name, [...(byName.get(d.name) ?? []), d]);
+  } catch { /* a torn or missing file: no decisions */ }
+  decisionCache = { mtime, file, byName };
+  return byName;
+}
+const DECIDED: Record<string, Category> = { C0001: "necessary", C0002: "analytics", C0003: "functional", C0004: "marketing", C0005: "marketing" };
+
+function decided(name: string, cookieDomain: string): CookieClass | undefined {
+  const list = decisionsByName().get(name);
+  if (!list) return undefined;
+  const dom = getDomain(cookieDomain.replace(/^\./, "")) ?? "";
+  const d = list.find((x) => x.domain !== "first" && x.domain === dom) ?? list.find((x) => x.domain === "first");
+  const category = d && DECIDED[d.categoryId];
+  return category ? { category, platform: d!.vendor, source: "override", match: "reviewed", hint: "Decided by the OneTrust admin group" } : undefined;
+}
+
+/** opts.decisions: false leaves out the OneTrust admin group's decisions (the categorizer weighs those itself). */
+export function classifyCookie(name: string, cookieDomain = "", opts: { decisions?: boolean } = {}): CookieClass {
+  if (opts.decisions !== false) {
+    const d = decided(name, cookieDomain);
+    if (d && !OVR.exact.get(name) && !OVR.prefix.some((e) => name.startsWith(e.n))) return d;
+  }
   return lookupCookie(name, cookieDomain).cls;
 }
 

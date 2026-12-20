@@ -4,12 +4,15 @@
 //   npm run egress -- [--pass california]
 //   npm run scan -- --pass us [--sites data/sites/trial.csv] [--only id1,id2] [--new] [--max-pages 5] [--headful] [--resume RUN_ID] [--fresh-crawl]
 //                  (--new: only sites with no scan in that pass's location yet)
-//   npm run check [-- --site <id|host|url>[,...]] [--sites file] [--offline|--dead|--online|--all] [--no-browser] [--no-record]
+//   npm run check [-- --site <id|host|url>[,...]] [--sites file] [--offline|--dead|--online|--all|--new-sites] [--no-browser] [--no-record]
 //                 [--mark-dead <id|host> [--note "..."]] [--restore <id|host>] [--list]
 //   npx tsx cli.ts report [--jurisdiction EU]
 //   npm run rescore            (re-apply the current rules to stored scans; no rescanning)
 //   npm run logs -- [--run ID] [--site <id|host>] [--pass eu] [--level warn] [--event location] [--q text] [--hours 24] [--limit 200] [--json]
 //   npm run diagnostics -- [--run ID] [--out file.json]   (the latest run if no --run)
+//   npm run onetrust -- refresh | advance | suggest | promote   (refresh: reload OneTrust data and add unmatched websites to the
+//                 site list; advance: move onboarding sites along; suggest: ask the model about low-confidence cookies;
+//                 promote: add decided vendor cookies to kb/overrides.json, for a developer to review and commit)
 import fs from "node:fs";
 import path from "node:path";
 
@@ -218,11 +221,12 @@ async function main() {
           if (cell) list.push(cell);
         }
       }
-      const filter = (["offline", "dead", "online", "all"] as const).find((f) => flag(f));
+      // --new-sites: the new sites (added from OneTrust) due for their every-other-day check.
+      const filter = flag("new-sites") ? "new" as const : (["offline", "dead", "online", "all"] as const).find((f) => flag(f));
       const sel = { list: list.length ? list : undefined, filter: filter ?? (list.length ? undefined : "all" as const) };
       const { sites, label, unknown } = rc.selectSites(sel, all, map);
       for (const u of unknown) console.error(`Not in the site list and not an address: ${u}`);
-      if (!sites.length) { console.log("No sites to check."); return; }
+      if (!sites.length) { console.log(filter === "new" ? "No new sites are due for a check." : "No sites to check."); return; }
       const record = !flag("no-record");
       const browser = !flag("no-browser");
       console.log(`Reachability check of ${label}: ${sites.length} site(s)${browser ? "" : ", plain requests only"}${record ? "" : ", not recorded"}` +
@@ -236,6 +240,13 @@ async function main() {
       console.log(`\n${(Object.keys(rc.VERDICTS) as (keyof typeof rc.VERDICTS)[]).map((v) => `${rc.VERDICTS[v].label}: ${by(v)}`).join(" · ")}`);
       const back = rows.filter((r) => r.change?.startsWith("back")).length;
       if (back) console.log(`Back online: ${back}`);
+      if (filter === "new") {
+        const { untagDead } = await import("./scanner/newsites");
+        const after = health.loadHealth();
+        const ready = sites.filter((s) => after[s.id]?.lastOkAt && after[s.id]?.state !== "dead").length;
+        const dead = untagDead(after);
+        console.log(`New sites: ${ready} ready to scan, ${dead} dead after ${rules.failures} failed checks.`);
+      }
       return;
     }
     case "report": {
@@ -248,8 +259,34 @@ async function main() {
       }
       return;
     }
+    case "onetrust": {
+      const sub = positional[0];
+      const jobs = await import("./onetrust/jobs");
+      const by = { name: "cli" };
+      if (sub === "promote") {
+        const { promoteToOverrides } = await import("./onetrust/decisions");
+        const file = path.resolve("kb", "overrides.json");
+        const n = promoteToOverrides(file);
+        console.log(n ? `Added ${n} decided vendor cookie(s) to ${file}. Review the change, then commit it.` : "No decided vendor cookies to add.");
+        return;
+      }
+      const start = sub === "refresh" ? () => jobs.startRefresh(by, undefined, { run: false })
+        : sub === "advance" ? () => jobs.startAdvance(by, { run: false })
+        : sub === "suggest" ? () => jobs.startSuggest(by, { run: false }) : null;
+      if (!start) { console.error("Usage: npm run onetrust -- refresh | advance | suggest | promote"); process.exit(1); }
+      let job;
+      try { job = await start(); } catch (e: any) { console.error(e?.message ?? e); process.exit(1); }
+      console.log(`${job.label}...`);
+      const done = await jobs.runJob(job.id);
+      const counts = done?.ok !== undefined || done?.failed !== undefined ? ` ${done?.ok ?? 0} ok, ${done?.failed ?? 0} failed.` : "";
+      const added = done?.added?.length ? ` Added ${done.added.length} site(s) from OneTrust to the site list, tagged new.` : "";
+      console.log(`${done?.state === "done" ? "Done." : `Finished: ${done?.state}.`}${counts}${added}${done?.error ? ` ${done.error}` : ""}`);
+      for (const e of done?.errors ?? []) console.log(`  ${e.part}: ${e.error}`);
+      if (done?.state === "failed") process.exit(1);
+      return;
+    }
     default:
-      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--site a,b] [--sites file] [--offline|--dead|--online|--all] [--no-browser] [--no-record] [--list] [--mark-dead id] [--restore id] | scan --pass <us|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU] | logs [--run ID] [--site id] [--level warn] [--event name] [--hours N] | diagnostics [--run ID] [--out file]");
+      console.log("Commands: import <file.csv> [--dry-run] | egress [--pass id] | check [--site a,b] [--sites file] [--offline|--dead|--online|--all|--new-sites] [--no-browser] [--no-record] [--list] [--mark-dead id] [--restore id] | scan --pass <us|california|eu> [--sites file.csv] [--only ids] [--new] [--max-pages N] [--headful] [--resume RUN_ID] [--fresh-crawl] | report [--jurisdiction EU] | logs [--run ID] [--site id] [--level warn] [--event name] [--hours N] | diagnostics [--run ID] [--out file] | onetrust refresh|advance|suggest|promote");
   }
 }
 

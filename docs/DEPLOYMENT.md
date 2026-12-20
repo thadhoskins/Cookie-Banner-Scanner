@@ -189,7 +189,7 @@ Then edit `dev.json`:
     { "id": "eu", "passId": "eu", "region": "eu-central-1", "maxTasks": 4 }
   ],
   "homePass": "us",
-  "schedule": { "sweep": "cron(17 3 ? * MON *)", "timezone": "America/Chicago" },
+  "schedule": { "sweep": "cron(17 3 ? * MON *)", "timezone": "America/Chicago", "newSites": "cron(41 6 * * ? *)" },
   "nat": "instance",
   "alertEmail": "privacy-ops@example.com",
   "budgetUsd": 75,
@@ -198,7 +198,8 @@ Then edit `dev.json`:
     "clientId": "replace-with-onetrust-client-id",
     "adminGroups": ["cookie-monitor-onetrust-admins"],
     "writes": true,
-    "refresh": "cron(23 5 * * ? *)"
+    "refresh": "cron(23 5 * * ? *)",
+    "model": { "id": "anthropic.claude-haiku-5-5", "region": "us-east-1" }
   }
 }
 ```
@@ -214,7 +215,7 @@ Then edit `dev.json`:
 | `oidc` | yes | Sign-in settings; see the next table. |
 | `scanners` | yes | One entry per location; see "Each scanner" below. The scanner stacks are built from this list, and the hub approves these scanners automatically when they register (§7.6). |
 | `homePass` | no | The location used for "Scan this site", scans that confirm a reachability check of offline sites, and other one-site scans. Default `us`. It needs a scanner. |
-| `schedule` | no | The full sweep: an [EventBridge Scheduler expression](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) and an IANA time zone. `null` for no schedule. The default runs Mondays at 03:17 Central time, within a 30-minute flexible window. |
+| `schedule` | no | The full sweep: an [EventBridge Scheduler expression](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) and an IANA time zone. `null` for no schedule. The default runs Mondays at 03:17 Central time, within a 30-minute flexible window. `newSites`: when to check new sites added from OneTrust; daily is right, since each new site is checked every other day until it is found online, or dead after 3 failed checks. Missing: new sites are checked only when someone runs the check. |
 | `nat` | no | `instance` (default): a t4g.nano NAT instance, about $7 a month including its public IP, but a single instance that you look after. `gateway`: a managed NAT gateway, about $36 a month plus data, with nothing to maintain. |
 | `alertEmail` | no | Gets alarm and budget emails. AWS sends one confirmation email per topic (hub and each scanner), and each must be confirmed. |
 | `budgetUsd` | no | Monthly budget alert in USD. `0` or missing: no budget. Needs `alertEmail`. |
@@ -242,7 +243,8 @@ Then edit `dev.json`:
 | `clientId` | | The OneTrust client credential's id. Its secret goes in Secrets Manager (§7.7), never here. |
 | `adminGroups` | none | Okta groups whose members may change OneTrust: schedule scans and publish scripts. Separate from `oidc.adminGroups`, so scanning admins don't get publish rights. They can read everything, as viewers do. If the list is empty, nobody can change OneTrust. |
 | `writes` | `true` | `false` switches off every change to OneTrust, for example during an incident. Reviews still work; applying is refused. A `COOKIE_READ` credential is then enough. |
-| `refresh` | none | When to reload the OneTrust data (websites, script status, unknown cookies), as an EventBridge Scheduler expression in `schedule.timezone`. `null` or missing: only when someone refreshes. |
+| `refresh` | none | When to reload the OneTrust data (websites, script status, unknown cookies), as an EventBridge Scheduler expression in `schedule.timezone`. `null` or missing: only when someone refreshes. Each refresh also adds OneTrust websites that match no site to the site list (tagged `new`), then moves onboarding sites along. |
+| `model` | none | Model suggestions for unknown cookies: Claude on Amazon Bedrock, `{ "id": "anthropic.claude-haiku-5-5", "region": "us-east-1" }` (both optional; the id shown is the default, the region defaults to the hub's). The hub's functions get Bedrock access; the account needs access to the model in that region (Bedrock console › Model access). Missing or `null`: no suggestions. See §7.7. |
 
 **Each scanner:**
 
@@ -613,6 +615,22 @@ OneTrust is reviewed, then applied by the tasks function, and recorded in
 
 There is no OneTrust test environment, so try the first schedule and the first publish on one
 or two low-risk websites, and check them in the OneTrust console, before using them in bulk.
+The same goes for the first cookie categories set from **Unknown cookies** and the first site
+onboarded from **Coverage and onboarding**: the calls for these (Update Cookie, Add Websites to
+Scan, Get Script for Website) follow OneTrust's API reference but have not been tried against a
+live tenant yet. Each review shows the exact calls; check the result in the OneTrust console.
+
+**Model suggestions (optional).** With `onetrust.model` set, *Ask the model* on Unknown cookies
+sends the open cookies the other sources leave at low or no confidence to Claude on Amazon
+Bedrock, three at a time, as a background job. Each request carries the cookie's name, domain,
+lifetime and flags, value shape (never the value), who set it, the vendor if known, OneTrust's
+description and the other sources' votes. No visitor data. The answer is one more weak vote,
+always marked *needs review*. Before the first use, enable the model in the Bedrock console
+(Model access) in the region you set. The functions call Bedrock's Messages API endpoint
+(`bedrock-mantle.<region>.api.aws`) through the NAT; the IAM statement the stack adds allows
+`bedrock-mantle:*` and `bedrock:InvokeModel` (to narrow once the exact actions are confirmed).
+Locally, set `COOKIE_MODEL=bedrock` (and optionally `COOKIE_MODEL_ID`, `COOKIE_MODEL_REGION`)
+in `.env`; the AWS credential chain is used, so no new secret.
 
 ## 8. Custom domain
 
@@ -1111,7 +1129,7 @@ These are set by the hub stack:
 - `HOME_PASS`, `PUBLIC_URL`;
 - `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_GROUPS_CLAIM`, `VIEWER_GROUPS`, `ADMIN_GROUPS`, `OIDC_SECRET_ARN`; `OIDC_SCOPES` only if `oidc.scopes` is set;
 - `TASKS_FUNCTION_NAME` (api only);
-- with the OneTrust module: `ONETRUST_HOST`, `ONETRUST_CLIENT_ID`, `ONETRUST_SECRET_ARN`, `ONETRUST_ADMIN_GROUPS`, `ONETRUST_WRITES` (from the `onetrust` block; `hubEnvironment` can't set them).
+- with the OneTrust module: `ONETRUST_HOST`, `ONETRUST_CLIENT_ID`, `ONETRUST_SECRET_ARN`, `ONETRUST_ADMIN_GROUPS`, `ONETRUST_WRITES`, and with `onetrust.model` `COOKIE_MODEL=bedrock`, `COOKIE_MODEL_ID`, `COOKIE_MODEL_REGION` (from the `onetrust` block; `hubEnvironment` can't set them).
 
 The scanners themselves (queues, cluster, subnets) are not settings: they come from the registry on the EFS volume, `scanners/registry/<id>.json`.
 
@@ -1170,7 +1188,7 @@ You can add these through a scanner's `environment`:
 | `npm run cloud -- sweep --env <env> [--pass us,eu] [--new] [--pages N]` | Start a sweep now |
 | `npm run cloud -- rescore --env <env>` | Rescore every stored scan with the deployed rules |
 | `npm run cloud -- onetrust-secret --env <env>` | Save the OneTrust client credential's secret |
-| `npm run cloud -- onetrust-refresh --env <env>` | Reload the OneTrust data now |
+| `npm run cloud -- onetrust-refresh --env <env>` | Reload the OneTrust data now, add unmatched websites to the site list, and move onboarding sites along |
 
 The `rescore` command calls the ingest function. You can also call the functions directly; in bash, the output goes to `/dev/stdout` instead of `out.json`:
 
@@ -1186,7 +1204,8 @@ Tasks the functions accept:
 | `ccm-<env>-tasks` | `{"task":"sweep","passIds":["eu"],"scope":"all"\|"new","maxPages":10}` | Start a sweep (the schedule sends `{"task":"sweep"}`) |
 | `ccm-<env>-tasks` | `{"task":"import-data","key":"control/import/<name>.jsonl.gz","keepExisting":false}` | Import a data bundle (§9.2) |
 | `ccm-<env>-tasks` | `{"task":"export-data"}` | Write a data bundle to `control/export/` |
-| `ccm-<env>-tasks` | `{"task":"onetrust-refresh"}` | Reload the OneTrust data (the `onetrust.refresh` schedule sends this); skipped while another OneTrust job runs |
+| `ccm-<env>-tasks` | `{"task":"onetrust-refresh"}` | Reload the OneTrust data (the `onetrust.refresh` schedule sends this), add unmatched websites to the site list, then move onboarding sites along; skipped while another OneTrust job runs |
+| `ccm-<env>-tasks` | `{"task":"check-new-sites"}` | Check the new sites due for their every-other-day check (the `schedule.newSites` schedule sends this); skipped when none is due or a check runs |
 | `ccm-<env>-tasks` | `{"task":"onetrust","id":"<job id>"}` | The background part of a OneTrust job (the API sends this) |
 | `ccm-<env>-ingest` | `{"task":"rescore"}` / `{"task":"migrate"}` | Rescore stored scans / run data migrations |
 
