@@ -5,7 +5,7 @@ export interface CheckJob { id: string; label: string; state: "running" | "done"
 export interface CheckCounts { all: number; online: number; offline: number; dead: number }
 export const VERDICT: Record<Verdict, { label: string; cls: string; help: string }> = {
   live: { label: "Live", cls: "text-[#006c10]", help: "The start page loads a real page." },
-  redirected: { label: "Redirected", cls: "text-[#006c10]", help: "The start page sends visitors to another site, which loads." },
+  redirected: { label: "Redirected", cls: "text-[#a12324]", help: "The start page sends visitors to another site, and the host has no pages of its own: nothing to assess. Counts as a failure, like down. A site whose start page redirects but that serves pages of its own is Live." },
   blocked: { label: "Blocked", cls: "text-[#7a5200]", help: "The site answered, but bot protection or a sign-in page kept the checker out. It is reachable." },
   down: { label: "Down", cls: "text-[#a12324]", help: "No working page: the name doesn't resolve, the connection fails or times out, or the page is gone, parked or an error." },
   error: { label: "Checker error", cls: "text-[#7a5200]", help: "The checker itself failed. This says nothing about the site; check it again." },

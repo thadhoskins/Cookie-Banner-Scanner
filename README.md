@@ -334,7 +334,7 @@ one or more tags, grouped as:
 
 **Redirects.** Every scan records the start page's redirect chain: each URL and the status it
 answered (301, 302 and so on), down to the page it ended at. A start URL that redirects to a
-page that fails gets both tags, for example *Redirects to another site* and *Start page
+page that fails gets both tags, for example *Only redirects to another site* and *Start page
 404/410* plus *Redirect to a broken page*, and the row shows the whole chain. A redirect that
 stays on the same host, or only adds or drops `www.`, isn't counted as redirecting away. The
 site page shows the chain too. The inventory check reports the same case as "redirects to …,
@@ -353,11 +353,15 @@ another host:
 
 - **No pages of its own:** the site's status is **Redirected**, and the Sites page shows where
   it goes (→ host, linked when that host is in the list, otherwise marked *not listed*).
-  Nothing the target site does counts for it. The target is assessed as its own site.
-- **Pages of its own:** if the host's sitemap lists pages it serves itself (for example a
-  sign-in page), the scan starts again from that page in a fresh browser, so nothing from
+  Nothing the target site does counts for it. The target is assessed as its own site. With
+  no content of its own there is nothing to assess, so this counts as a **failure** in site
+  health: the site is on the Reachability page (*Only redirects to another site*), and after
+  3 in a row it is offline and dead, and passes skip it. If it later serves pages of its own,
+  the next scan or check brings it back.
+- **Pages of its own:** if the host's sitemap, or the pages found by an earlier scan, include
+  pages it serves itself (for example a sign-in page), the scan starts again from that page in a fresh browser, so nothing from
   the redirect target is counted, and the site is assessed on its own pages. The Sites page
-  notes *start page redirects*.
+  notes *start page redirects*. It counts as answering, and keeps being scanned.
 - A redirect to a page that fails is **Not live**, noted *broken redirect*.
 - A redirect that stays on the same host (for example `/` → `/en/home`) is followed and
   scanned normally.
@@ -408,20 +412,26 @@ line, or the progress of one that is running.
 **Before a compliance scan.** The Start dialog has a **Check reachability first** box, ticked
 by default. Sites
 the check finds Down are stored as *Not live: Reachability check: …* and are not scanned;
-they carry the *Reachability check* tag here. Every other site gets the full scan. Untick the
+sites it finds Redirected with no pages of their own are stored as **Redirected** and are not
+scanned either. Both carry the *Reachability check* tag here. Every other site gets the full scan. Untick the
 box to save time when you know the sites are online; the browser scan then finds any that
 are down itself. `REACHABILITY_CHECK=false` makes unticked the default.
 
-**What a check counts.** Down counts a failure in site health. Live, Redirected and Blocked
-count as answering, which resets the failure count and brings an offline or dead site back.
+**What a check counts.** Down counts a failure in site health, and so does Redirected: the
+start page goes to another site and the host has no pages of its own (the check tries the
+pages found by earlier scans and the sitemap, up to three), so there is nothing to assess.
+Live and Blocked count as answering, which resets the failure count and brings an offline or
+dead site back. A site whose start page redirects but that serves pages of its own is Live.
 A checker error counts nothing. (In the cloud, the hub sends only the plain request: see the
 deployment guide.)
 
 **Failing and dead.** Each site keeps a record of its scans and checks:
 - A scan or check that finds the site dead or offline is a **failure**: name doesn't resolve,
   connection refused or failed, timed out, certificate problem, start page 404/410, parked,
-  no site on the host, redirect to a broken page, server error (5xx).
-- Bot protection, sign-in pages and redirects to a working site count as **answering**. A
+  no site on the host, redirect to a broken page, server error (5xx), or a start page that
+  only redirects to another site, with no pages of its own.
+- Bot protection, sign-in pages, and a start page that redirects while the host still serves
+  pages of its own, count as **answering**. A
   scanner error counts as neither.
 - Any answer resets the count. So a site that answers from one location and fails from
   another is never marked dead.

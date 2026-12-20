@@ -4,7 +4,7 @@ import { locationCheck } from "./egress";
 import { environmentSnapshot, FailureTally, locationFields, logSiteFailure, scanFields, stepTracker } from "./diagnostics";
 import { errorInfo, logger, textSink } from "./log";
 import { deadSiteIds, recordScan, transition } from "./health";
-import { checkReachability, unreachableScan, VERDICTS } from "./reachcheck";
+import { checkReachability, skippedScan, skipsScan, VERDICTS } from "./reachcheck";
 import { scanSite } from "./scan";
 import { loadRun, newRunId, saveRun, saveScan } from "./store";
 import type { EgressInfo, RunInfo, Site, SiteScan } from "./types";
@@ -109,15 +109,16 @@ export function startPass(opts: PassOptions): PassHandle {
       const qs = Date.now();
       // Not recorded here: each site's stored scan (skipped or full) records its health once.
       const results = await checkReachability(queue.map((id) => byId.get(id)!), { jurisdiction: j.id, record: false, cancelled: () => cancelled, logger: L.child({}, []) });
-      const down = results.filter((c) => c.verdict === "down");
-      for (const c of down) {
+      // Down, or redirected with no pages of its own: nothing to assess, so skipped (and counted as a failure).
+      const skip = results.filter(skipsScan);
+      for (const c of skip) {
         const s = byId.get(c.siteId)!;
         queue.splice(queue.indexOf(c.siteId), 1);
-        store(unreachableScan(c, s, p, run.id, run.egress), "[reachability]");
-        L.info("site.skipped", `[reachability] ${s.url} → skipped, down: ${c.detail}`, { siteId: s.id, host: s.host, data: { why: "unreachable", tags: c.tags } });
+        store(skippedScan(c, s, p, run.id, run.egress), "[reachability]");
+        L.info("site.skipped", `[reachability] ${s.url} → skipped, ${c.verdict}: ${c.detail}`, { siteId: s.id, host: s.host, data: { why: c.verdict === "down" ? "unreachable" : "redirected", tags: c.tags } });
       }
       const by = (v: string) => results.filter((c) => c.verdict === v).length;
-      L.info("reach.done", `Reachability check: ${by("live")} live, ${by("redirected")} redirected, ${by("blocked")} blocked (scanned anyway), ${down.length} down (skipped)${by("error") ? `, ${by("error")} checker error(s) (scanned anyway)` : ""}.`, { ms: Date.now() - qs, data: { checked: results.length, byVerdict: Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, by(v)])) } });
+      L.info("reach.done", `Reachability check: ${by("live")} live, ${by("blocked")} blocked (scanned anyway), ${by("redirected")} redirected with no pages of their own and ${by("down")} down (skipped)${by("error") ? `, ${by("error")} checker error(s) (scanned anyway)` : ""}.`, { ms: Date.now() - qs, data: { checked: results.length, byVerdict: Object.fromEntries(Object.keys(VERDICTS).map((v) => [v, by(v)])) } });
       save();
     }
 

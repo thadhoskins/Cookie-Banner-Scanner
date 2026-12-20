@@ -13,6 +13,25 @@ npm version minor --no-git-tag-version
 
 (`patch` or `major` instead of `minor` as fits.) Commit both files with the change.
 
+## 0.10.0 — 2026-12-20
+
+A site that only redirects to another site, with no pages of its own, has nothing to assess,
+so it now counts as unreachable.
+
+- **Reachability check:** when the start page ends on another site, the check looks for pages
+  the host still serves itself (pages found by earlier scans, then the sitemap; up to three, as
+  a compliance scan does). One that loads makes the site **Live**, and it keeps being scanned.
+  None makes it **Redirected**, which now counts as a **failure** in site health, like Down.
+- **Compliance scans** count the same: a scan that finds the site Redirected (no pages of its
+  own) is a failure. So after 3 in a row (the dead rule, `DEAD_AFTER_FAILURES`) the site is
+  dead and passes skip it. A later scan or check that finds pages of its own brings it back.
+- **Check reachability first** now also skips sites found Redirected with no pages of their
+  own. They are stored as **Redirected** (with the redirect finding), not scanned.
+- The **Reachability** page lists these sites as *Only redirects to another site*, in the
+  **Dead** group. A start page that only adds or drops `www.` is not a redirect away, as before.
+- Unchanged: in the cloud the hub's own check is a plain request, which can't see whether a
+  host has pages of its own, so it counts nothing; the scanners' checks and scans do count.
+
 ## 0.9.0 — 2026-12-19
 
 Step 3 of merging in the OneTrust tool ([`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md)): the

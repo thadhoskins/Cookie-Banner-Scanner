@@ -5,19 +5,24 @@
 // For each site:
 // 1. One plain HTTP request (probe.ts), following redirects by hand.
 //    No DNS, or refused over HTTPS and HTTP: down. No browser needed.
-// 2. Otherwise one browser load of the start page, which decides: a real page (live), another
-//    site (redirected), a bot wall or sign-in (blocked: the site answered), or not live (down:
-//    404/410, parked, "no site here" hosting pages, timeouts, certificate and server errors).
+// 2. Otherwise one browser load of the start page, which decides: a real page (live), a bot wall
+//    or sign-in (blocked: the site answered), or not live (down: 404/410, parked, "no site here"
+//    hosting pages, timeouts, certificate and server errors). When the start page sends visitors
+//    to another site, the checker looks for pages the host still serves itself (pages found by
+//    earlier scans, then the sitemap): one that loads makes the site live; none makes it
+//    redirected, a site with no content of its own.
 //    Where there is no browser (the hub's Lambda functions), the plain request decides, and the
 //    result is marked unconfirmed.
 //
-// Results feed site health (health.ts) like scans do: live, redirected and blocked count as the
-// site answering; down counts a failure; a checker error counts nothing. So one check can bring
-// an offline or dead site back, or move a site toward offline and dead.
+// Results feed site health (health.ts) like scans do: live and blocked count as the site
+// answering; down and redirected (nothing of its own to assess) count a failure; a checker error
+// counts nothing. So one check can bring an offline or dead site back, or move a site toward
+// offline and dead, where compliance scans skip it.
 import { classifyNavError, inspectPage } from "./blocked";
 import { goto, newScanContext } from "./browser";
+import { findOwnPage, readCrawlCache } from "./crawl";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction } from "./config";
-import { finishScoring } from "./checks";
+import { describeRedirect, finishScoring, redirectFindings } from "./checks";
 import { isOffline, recordEvent, transition, type HealthEvent, type HealthState, type SiteHealth } from "./health";
 import { errorInfo, logger as rootLogger, type Logger } from "./log";
 import { probeUrl, type FetchLike, type ProbeResult } from "./probe";
@@ -28,7 +33,7 @@ export type ReachVerdict = "live" | "redirected" | "blocked" | "down" | "error";
 
 export const VERDICTS: Record<ReachVerdict, { label: string; help: string }> = {
   live: { label: "Live", help: "The start page loads a real page." },
-  redirected: { label: "Redirected", help: "The start page sends visitors to another site, which loads." },
+  redirected: { label: "Redirected", help: "The start page sends visitors to another site, and the host has no pages of its own. Nothing to assess: counts as a failure, so after 3 in a row the site is offline and dead, and scans skip it." },
   blocked: { label: "Blocked", help: "The site answered, but bot protection or a sign-in page kept the checker out. It is reachable." },
   down: { label: "Down", help: "No working page: the name doesn't resolve, the connection fails or times out, or the page is gone, parked or an error." },
   error: { label: "Checker error", help: "The checker itself failed (for example the browser closed). This says nothing about the site; check it again." },
@@ -51,7 +56,7 @@ export interface ReachCheck {
   /** A browser load decided (or no browser was needed). False: the plain request alone decided. */
   confirmed: boolean;
   probe: { state: ProbeResult["state"]; status?: number; failure?: ProbeResult["failure"]; detail: string; finalUrl?: string };
-  browser?: { live: boolean; reason?: string; blocked?: string; blockedKind?: string; finalUrl?: string };
+  browser?: { live: boolean; reason?: string; blocked?: string; blockedKind?: string; finalUrl?: string; ownPage?: string };
   /** After recording: the site's health. */
   state?: HealthState;
   online?: boolean;
@@ -77,7 +82,10 @@ export interface CheckOptions {
 
 const hostOf = (u: string) => { try { return new URL(u).host.toLowerCase(); } catch { return ""; } };
 
-/** Load the start page once in the browser. Bot walls and sign-in pages count as answering. */
+/**
+ * Load the start page once in the browser. Bot walls and sign-in pages count as answering. When
+ * it ends on another site, look for a page of the host's own (as a compliance scan does).
+ */
 async function browserLoad(site: Site, j: string): Promise<NonNullable<ReachCheck["browser"]>> {
   const ctx = await newScanContext(site, jurisdiction(j));
   try {
@@ -86,8 +94,13 @@ async function browserLoad(site: Site, j: string): Promise<NonNullable<ReachChec
     const v = err ? classifyNavError(err) : await inspectPage(page, res);
     const end = redirects?.at(-1)?.url ?? v.finalUrl;
     const broken = v.blocked && (v.blocked.kind === "timeout" || v.blocked.kind === "error");
+    const live = v.live && !broken;
+    const startHost = site.host || hostOf(site.url);
+    const ownPage = live && end && !sameSiteHost(hostOf(end), startHost)
+      ? await findOwnPage(ctx, page, site, readCrawlCache(site.id)?.pages.filter((u) => u !== site.url) ?? []).catch(() => undefined)
+      : undefined;
     return {
-      live: v.live && !broken,
+      live, ownPage,
       reason: !v.live ? `${v.notLiveReason}${end && end !== site.url ? ` (after redirect to ${end})` : ""}` : broken ? v.blocked!.detail : undefined,
       blocked: v.blocked && !broken ? v.blocked.detail : undefined,
       blockedKind: v.blocked && !broken ? v.blocked.kind : undefined,
@@ -138,7 +151,10 @@ export async function checkSite(site: Site, opts: Pick<CheckOptions, "jurisdicti
   }
   const end = b.finalUrl;
   if (b.live) {
-    if (end && !sameSiteHost(hostOf(end), startHost)) return done({ verdict: "redirected", tags: ["redirects-away"], detail: `Redirects to ${end}, which loads`, finalUrl: end, browser: b, confirmed: true });
+    if (end && !sameSiteHost(hostOf(end), startHost)) {
+      if (b.ownPage) return done({ verdict: "live", tags: [], detail: `The start page redirects to ${end}, but the site's own pages load (${b.ownPage})`, finalUrl: end, browser: b, confirmed: true });
+      return done({ verdict: "redirected", tags: ["redirects-away"], detail: `Redirects to ${end}; no pages of its own`, finalUrl: end, browser: b, confirmed: true });
+    }
     if (b.blocked) {
       const tag: ReachTag = b.blockedKind === "denied" ? "sign-in" : "bot-blocked";
       return done({ verdict: "blocked", tags: [tag], detail: `Answers behind ${b.blocked.charAt(0).toLowerCase()}${b.blocked.slice(1)}`, finalUrl: end, browser: b, confirmed: true });
@@ -149,12 +165,15 @@ export async function checkSite(site: Site, opts: Pick<CheckOptions, "jurisdicti
   return done({ verdict: "down", tags: tags.length ? tags : ["connection"], detail: b.reason ?? probe.detail, finalUrl: end, browser: b, confirmed: true });
 }
 
-/** What a check says about the site's health: down counts a failure, an answer counts as working. */
+/**
+ * What a check says about the site's health: down counts a failure, and so does redirected (the
+ * site has nothing of its own to assess); live and blocked count as working.
+ */
 export function healthEventFor(c: ReachCheck): HealthEvent {
   // Without a browser load (the hub's plain requests), an answer is not proof the site works and a
   // 404 or 5xx may be served only to plain requests: neither moves health. No DNS and refused
   // connections are confirmed without a browser, and count.
-  const outcome = c.verdict === "error" || !c.confirmed ? "neutral" : c.verdict === "down" ? "fail" : "ok";
+  const outcome = c.verdict === "error" || !c.confirmed ? "neutral" : c.verdict === "down" || c.verdict === "redirected" ? "fail" : "ok";
   return { at: c.at, source: "check", outcome, tags: outcome === "ok" ? [] : c.tags, detail: `Reachability check: ${VERDICTS[c.verdict].label.toLowerCase()}. ${c.detail}` };
 }
 
@@ -165,7 +184,7 @@ export function recordCheck(c: ReachCheck, record: (siteId: string, ev: HealthEv
   const wasOffline = isOffline(before), nowOffline = isOffline(after);
   if (wasOffline && !nowOffline && after.state !== "dead" && before.state !== "dead") change = "back online";
   if (!wasOffline && nowOffline && after.state !== "dead") change = change ? `now offline: ${change}` : "now offline";
-  if ((c.verdict === "live" || c.verdict === "redirected" || c.verdict === "blocked") && after.state === "dead" && after.deadBy === "manual") change = "answers, but was marked dead by hand: only Bring back restores it";
+  if ((c.verdict === "live" || c.verdict === "blocked") && after.state === "dead" && after.deadBy === "manual") change = "answers, but was marked dead by hand: only Bring back restores it";
   return { ...c, state: after.state, online: !nowOffline, failures: after.failures, change };
 }
 
@@ -220,6 +239,25 @@ export function unreachableScan(c: ReachCheck, site: Site, pass: PassDef, runId:
     live: { live: false, reason, status: c.status, finalUrl: c.finalUrl }, scenarios: [], status: "not-live", cmpVendor: "none", startedAt: c.at, finishedAt: c.at,
     ruleSetVersion: RULE_SET_VERSION, quickCheck: { detail: c.detail, failure: c.probe.failure ?? c.tags[0] ?? "other" },
     findings: [{ checkId: "SITE_NOT_LIVE", severity: "info", subject: reason, message: `Not live: ${reason}`, evidence: { tags: c.tags }, source: "rule" }],
+  };
+  finishScoring(scan, j);
+  return scan;
+}
+
+/** Whether a compliance scan skips the site after the check: down, or redirected with nothing of its own. */
+export const skipsScan = (c: ReachCheck | undefined) => c?.verdict === "down" || (c?.verdict === "redirected" && c.confirmed);
+
+/** The stored result for a site a compliance scan skipped after the check: unreachable, or redirected. */
+export function skippedScan(c: ReachCheck, site: Site, pass: PassDef, runId: string, egress?: EgressInfo): SiteScan {
+  if (c.verdict !== "redirected" || !c.finalUrl) return unreachableScan(c, site, pass, runId, egress);
+  const j = jurisdiction(pass.jurisdiction);
+  const redirect = describeRedirect(site.url, c.finalUrl);
+  const scan: SiteScan = {
+    runId, siteId: site.id, siteUrl: site.url, jurisdiction: j.id, passId: pass.id, geoMethod: pass.geoMethod as GeoMethod, egress,
+    live: { live: true, status: c.status, finalUrl: c.finalUrl, redirects: [{ url: site.url }, { url: c.finalUrl }] }, redirect,
+    scenarios: [], status: "redirected", cmpVendor: "none", startedAt: c.at, finishedAt: c.at,
+    ruleSetVersion: RULE_SET_VERSION, quickCheck: { detail: c.detail, failure: "redirects-away" },
+    findings: redirectFindings(redirect),
   };
   finishScoring(scan, j);
   return scan;

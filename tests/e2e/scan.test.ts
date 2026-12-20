@@ -266,6 +266,40 @@ test("a pass pauses when the location is wrong, then resumes", async () => {
   assert.ok(r2.log.some((l) => /WARN Location check: .*needs one of/.test(l)), "the run's own log marks the warning");
 });
 
+test("reachability: a site that only redirects counts as a failure and becomes dead; one with pages of its own is live", async () => {
+  const health = await import("../../scanner/health");
+  const { checkReachability } = await import("../../scanner/reachcheck");
+  fx.geo.country = "DE"; fx.geo.state = "";
+  const [m, n] = await checkReachability([site("site-m"), site("site-n")]);
+  assert.equal(m.verdict, "redirected", m.detail);
+  assert.match(m.detail, /no pages of its own/);
+  assert.equal(m.failures, 1, "counted as a failure");
+  assert.equal(n.verdict, "live", n.detail);
+  assert.match(n.detail, /own pages load .*site-n\.test:\d+\/login/);
+  assert.equal(health.getHealth(site("site-n").id).failures, 0);
+
+  // A pass with the check first stores it as Redirected without scanning; the second failure makes it dead.
+  const r = await startPass({ passId: "eu", sites: [site("site-m"), site("site-n")] }).done;
+  assert.equal(r.state, "done", r.log.join("\n"));
+  assert.ok(r.log.some((l) => /\[reachability\] .*site-m\.test.* skipped, redirected/.test(l)), r.log.join("\n"));
+  const stored = loadLatest().find((x) => x.siteId === site("site-m").id && x.jurisdiction === "EU")!;
+  assert.equal(stored.runId, r.id);
+  assert.equal(stored.status, "redirected");
+  assert.equal(stored.scenarios.length, 0, "no browser scan");
+  assert.ok(stored.findings.some((f) => f.checkId === "REDIRECTS_OFF_SITE"));
+  assert.equal(health.getHealth(site("site-m").id).state, "dead");
+  const nScan = loadLatest().find((x) => x.siteId === site("site-n").id && x.jurisdiction === "EU" && x.runId === r.id)!;
+  assert.ok(nScan.scenarios.length >= 3, "the site with pages of its own is scanned");
+  assert.equal(health.getHealth(site("site-n").id).state, "active");
+
+  const { buildUnreachable } = await import("../../scanner/reachability");
+  const row = buildUnreachable([site("site-m")], loadLatest(), [], health.loadHealth()).rows[0];
+  assert.ok(row.tags.includes("redirects-away") && row.tags.includes("marked-dead"), row.tags.join());
+  const r2 = await startPass({ passId: "eu", sites: [site("site-m")] }).done;
+  assert.deepEqual(r2.siteIds, [], "passes skip it now");
+  health.setManual(site("site-m").id, "restore");
+});
+
 test("dead sites: the reachability check skips a site that refuses connections, it is marked dead, then a check brings it back", async () => {
   const health = await import("../../scanner/health");
   const { checkReachability } = await import("../../scanner/reachcheck");

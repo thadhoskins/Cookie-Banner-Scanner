@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { BrowserContext, Page } from "playwright";
-import { newFileContext } from "./browser";
+import { inspectPage } from "./blocked";
+import { goto, newFileContext } from "./browser";
 import { SETTINGS } from "./config";
 import type { Site } from "./types";
 
@@ -141,4 +142,24 @@ export function savePages(site: Site, maxPages: number, pages: string[]) {
   fs.mkdirSync(path.dirname(f), { recursive: true });
   const c: CrawlCache = { siteId: site.id, createdAt: new Date().toISOString(), pages, maxPages };
   fs.writeFileSync(f, JSON.stringify(c, null, 2));
+}
+
+/**
+ * The start page redirected to another host. Look for a page the host serves itself: the pages
+ * found before (`known`) and the sitemap, up to three tries. A page counts when it loads, stays
+ * on the host and isn't blocked or dead. Used by the compliance scan and the reachability check.
+ */
+export async function findOwnPage(ctx: BrowserContext, page: Page, site: Site, known: string[]): Promise<string | undefined> {
+  const tried = new Set([site.url]);
+  const candidates = [...known, ...await sitemapUrls(ctx, site, 50).catch(() => [] as string[])]
+    .map((u) => inScope(site, u)).filter((u): u is string => !!u && !tried.has(u));
+  for (const url of [...new Set(candidates)].slice(0, 3)) {
+    const { res, err } = await goto(page, url);
+    if (err) continue;
+    const here = page.url();
+    if (new URL(here).host !== site.host || !inScope(site, here)) continue;
+    const v = await inspectPage(page, res);
+    if (v.live && !v.blocked) return here;
+  }
+  return undefined;
 }

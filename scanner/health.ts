@@ -2,8 +2,10 @@
 // failed SETTINGS.deadAfterFailures times in a row (default 3), however long that took.
 //
 // - A failure is a scan or check that found the site dead or offline (no DNS, refused, timed
-//   out, certificate, 404/410, parked, no site on the host, broken redirect, 5xx).
-// - Bot walls, sign-in pages and redirects to a working site are successes: the site answered.
+//   out, certificate, 404/410, parked, no site on the host, broken redirect, 5xx), or found that
+//   it only redirects to another site and has no pages of its own (nothing to assess).
+// - Bot walls and sign-in pages are successes: the site answered. So is a start page that
+//   redirects elsewhere when the host still serves pages of its own (they are scanned instead).
 //   Scanner errors change nothing.
 // - Any success resets the count, so a site that answers from one location and not from
 //   another is never marked dead.
@@ -59,10 +61,10 @@ export const isOffline = (h: { state: string; failures: number } | undefined, af
   !!h && (h.state === "dead" || h.failures >= after);
 
 /** Tags that mean the site is dead or offline. */
-export const FAIL_TAGS: ReachTag[] = ["dns", "connection", "timeout", "tls", "not-found", "parked", "no-site", "broken-redirect", "server-error"];
+export const FAIL_TAGS: ReachTag[] = ["dns", "connection", "timeout", "tls", "not-found", "parked", "no-site", "broken-redirect", "server-error", "redirects-away"];
 const FAIL = new Set<ReachTag>(FAIL_TAGS);
 /** Tags that mean the site answered, even though it couldn't be scanned. */
-const ANSWERED = new Set<ReachTag>(["bot-blocked", "sign-in", "redirects-away"]);
+const ANSWERED = new Set<ReachTag>(["bot-blocked", "sign-in"]);
 const MAX_EVENTS = 40;
 
 export const newHealth = (siteId: string): SiteHealth => ({ siteId, state: "active", failures: 0, events: [] });

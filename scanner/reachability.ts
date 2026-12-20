@@ -18,10 +18,10 @@ export type ReachTag =
 
 export const REACH_GROUPS: Record<ReachGroup, { label: string; help: string }> = {
   list: { label: "List problem", help: "The row in the imported list has no usable URL." },
-  dead: { label: "Dead", help: "The site no longer exists: the name doesn't resolve, the start page is gone, or the domain is parked." },
+  dead: { label: "Dead", help: "The site no longer exists, or has nothing of its own: the name doesn't resolve, the start page is gone, the domain is parked, or it only redirects to another site." },
   offline: { label: "Offline", help: "The site exists but didn't answer properly: refused, timed out, certificate or server error." },
   blocked: { label: "Blocked", help: "The site answered but kept the scanner out (bot protection or sign-in)." },
-  other: { label: "Other", help: "Redirects elsewhere, scanner errors, and notes about where or how the problem was seen." },
+  other: { label: "Other", help: "Scanner errors, and notes about where or how the problem was seen." },
 };
 
 export const REACH_TAGS: Record<ReachTag, { label: string; group: ReachGroup; help: string }> = {
@@ -38,7 +38,7 @@ export const REACH_TAGS: Record<ReachTag, { label: string; group: ReachGroup; he
   "server-error": { label: "Server error (5xx)", group: "offline", help: "The server answered with an error." },
   "bot-blocked": { label: "Bot protection", group: "blocked", help: "A bot check, CAPTCHA, 403 or 429 kept the scanner out." },
   "sign-in": { label: "Sign-in required", group: "blocked", help: "The site asks for a sign-in (401)." },
-  "redirects-away": { label: "Redirects to another site", group: "other", help: "The start page sends visitors to a different host, so this site itself can't be scanned." },
+  "redirects-away": { label: "Only redirects to another site", group: "dead", help: "The start page sends visitors to a different host, and the host has no pages of its own, so there is nothing here to assess. Counts as a failure: after 3 in a row the site is offline and dead, and scans skip it. A site that redirects its start page but still serves pages of its own is scanned on those." },
   "scan-error": { label: "Scanner error", group: "other", help: "The scanner failed on this site; scanning again may work." },
   "some-locations": { label: "Some locations only", group: "other", help: "Unreachable from some scan locations but reachable from others (possible geo-blocking)." },
   "quick-check": { label: "Reachability check", group: "other", help: "Found by the reachability check (before a compliance scan, or on its own), so no compliance scan ran." },
@@ -129,7 +129,7 @@ export function classifyScan(scan: SiteScan): LocationResult {
     // Scans from before redirect chains were recorded.
     const redirect = scan.findings.find((f) => f.checkId === "REDIRECTS_OFF_SITE");
     const to = typeof redirect?.evidence?.finalUrl === "string" ? redirect.evidence.finalUrl : "";
-    if (redirect && !sameSiteHost(hostOf(to), startHost)) {
+    if (redirect && !redirect.evidence?.ownStart && !sameSiteHost(hostOf(to), startHost)) {
       tags.add("redirects-away");
       reasons.push(redirect.message);
       base.finalUrl = to || base.finalUrl;

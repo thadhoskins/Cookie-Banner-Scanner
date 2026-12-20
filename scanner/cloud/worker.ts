@@ -9,7 +9,7 @@ import { readCrawlCache, writeCrawlCache } from "../crawl";
 import { environmentSnapshot, locationFields, logSiteFailure, scanFields, stepTracker } from "../diagnostics";
 import { createLogger, errorInfo, textSink, type Logger } from "../log";
 import { checkEgress, locationCheck, verifyEgress } from "../egress";
-import { checkReachability, unreachableScan } from "../reachcheck";
+import { checkReachability, skippedScan, skipsScan } from "../reachcheck";
 import { scanSite } from "../scan";
 import type { EgressInfo, SiteScan } from "../types";
 import {
@@ -85,7 +85,7 @@ export const engineScan: ScanFn = async (job, ctx) => {
     // The reachability check first ("quickCheck" is the protocol's name for the option).
     ctx.onStep("reachability check");
     const [c] = await checkReachability([site], { jurisdiction: p.jurisdiction, record: false, probeConcurrency: 1, browserConcurrency: 1, logger: ctx.log });
-    if (c?.verdict === "down") return { scan: unreachableScan(c, site, p, job.runId, ctx.egress), outcome: "skipped" };
+    if (c && skipsScan(c)) return { scan: skippedScan(c, site, p, job.runId, ctx.egress), outcome: "skipped" };
   }
   const scan = await scanSite(site, p, { runId: job.runId, egress: ctx.egress, maxPages: job.options.maxPages, freshCrawl: job.options.freshCrawl, onStep: ctx.onStep });
   return { scan, outcome: "scanned" };

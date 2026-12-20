@@ -47,7 +47,7 @@ test("one site, chosen ids, and a pasted list (matched to the list, or checked a
 
 const result = (siteId: string, verdict: ReachCheck["verdict"], confirmed = true): ReachCheck => ({
   siteId, url: `https://${siteId}.test/`, host: `${siteId}.test`, inList: true, at: new Date().toISOString(), ms: 1,
-  verdict, tags: verdict === "down" ? ["dns"] : [], detail: verdict, confirmed, probe: { state: verdict === "down" ? "error" : "live", detail: "x" },
+  verdict, tags: verdict === "down" ? ["dns"] : verdict === "redirected" ? ["redirects-away"] : [], detail: verdict, confirmed, probe: { state: verdict === "down" ? "error" : "live", detail: "x" },
 });
 
 test("recording: down counts toward offline and dead, a confirmed answer brings a site back", () => {
@@ -68,9 +68,18 @@ test("recording: down counts toward offline and dead, a confirmed answer brings 
   for (let i = 0; i < 5; i++) r = rc.recordCheck(result("gone", "down"));
   assert.equal(r!.state, "dead");
   assert.match(r!.change!, /^marked dead/);
-  r = rc.recordCheck(result("gone", "redirected"));
+  r = rc.recordCheck(result("gone", "live"));
   assert.equal(r.state, "active");
   assert.match(r.change!, /^back: restored/);
+
+  // Redirected with no pages of its own: nothing to assess, so it counts like down.
+  for (let i = 1; i <= 3; i++) r = rc.recordCheck(result("hop", "redirected"));
+  assert.equal(r!.failures, 3);
+  assert.equal(r!.online, false);
+  for (let i = 4; i <= 5; i++) r = rc.recordCheck(result("hop", "redirected"));
+  assert.equal(r!.state, "dead", "dead at the failure limit, so passes skip it");
+  assert.equal(rc.healthEventFor(result("hop", "redirected")).outcome, "fail");
+  assert.equal(rc.healthEventFor(result("hop", "redirected", false)).outcome, "neutral", "a plain request alone can't tell whether the host has pages of its own");
 
   h.setManual("retired", "mark-dead", "retired");
   r = rc.recordCheck(result("retired", "live"));

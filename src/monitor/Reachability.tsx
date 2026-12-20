@@ -79,7 +79,7 @@ export function ReachabilityChecks({ meta, onFinished }: { meta: Meta; onFinishe
       {open && <div id="reach-checks-body" className="space-y-3 p-4">
         <p className="text-xs text-zinc-600">
           One plain request to each site, then a browser load of the start page{meta.cloud ? " (in the cloud the hub sends the plain request; offline sites it can't settle are confirmed by a scan from the home scanner)" : ""}.
-          Results count toward site health: down counts a failure; live, redirected and blocked count as working and bring an offline or dead site back.
+          Results count toward site health: down counts a failure, and so does redirected (the start page goes to another site and the host has no pages of its own, so there is nothing to assess); live and blocked count as working and bring an offline or dead site back. A site whose start page redirects but that still serves pages of its own is live.
           A site is offline after {meta.settings.dead?.offline ?? 3} failures in a row and dead at {rules.failures} failures in a row.
           Scans can run the same check first (the "Check reachability first" box). Checks start from Start › Reachability check, or the buttons below.
         </p>

@@ -83,6 +83,14 @@ test("what a scan counts as: dead/offline fail, bot walls and sign-in answer, sc
   assert.equal(h.eventForScan(blocked("error", "HTTP 503")).outcome, "fail");
   assert.equal(h.eventForScan(scan({ live: true }, { error: "page.evaluate: Target closed" })).outcome, "neutral");
   assert.equal(h.eventForScan(scan({ live: false, reason: "Quick check: connection refused" }, { quickCheck: { detail: "x", failure: "refused" } })).source, "check");
+  // A start page that redirects to another site: a failure when the host has no pages of its own,
+  // an answer when it does (they were scanned instead).
+  const hops = [{ url: "https://a.example.com/", status: 301 }, { url: "https://other.example.org/" }];
+  const away = scan({ live: true, redirects: hops }, { redirect: { to: "https://other.example.org/", from: "a.example.com", sameDomain: false } });
+  assert.equal(h.eventForScan(away).outcome, "fail");
+  assert.deepEqual(h.eventForScan(away).tags, ["redirects-away"]);
+  const own = scan({ live: true, redirects: hops }, { redirect: { to: "https://other.example.org/", from: "a.example.com", sameDomain: false, ownStart: "https://a.example.com/login" } });
+  assert.equal(h.eventForScan(own).outcome, "ok");
 });
 
 test("health is stored per site and dead sites show in the Unreachable report even with clean scans", () => {

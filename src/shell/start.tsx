@@ -190,7 +190,7 @@ function StartDialog({ meta, preset, onClose }: { meta: Meta; preset: StartPrese
           </div>
         ) : (
           <p className="mb-3 text-xs text-zinc-600">One plain request to each site, then a browser load of the start page{meta.cloud ? " (in the cloud the hub sends the plain request; offline sites it can't settle are confirmed by a scan from the home scanner)" : ""}.
-            Down counts a failure; live, redirected and blocked bring an offline or dead site back.</p>
+            Down counts a failure, and so does redirected (the start page goes to another site and the host has no pages of its own); live and blocked bring an offline or dead site back.</p>
         )}
 
         <button type="button" onClick={go} disabled={busy || !ready}

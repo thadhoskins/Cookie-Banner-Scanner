@@ -8,7 +8,7 @@ import { detectBanner, findAccept, findRejectFirstLayer, legalLinks, linkTargets
 import { probeDesign } from "./darkpatterns";
 import { validateLinks } from "./links";
 import { RULE_SET_VERSION, SETTINGS, jurisdiction } from "./config";
-import { cachedPages, inScope, linksOnPage, savePages, selectPages, sitemapUrls } from "./crawl";
+import { cachedPages, findOwnPage, inScope, linksOnPage, savePages, selectPages, sitemapUrls } from "./crawl";
 import { Recorder, storageKeys } from "./capture";
 import { OneTrustRecorder, installGeoOverride, observeOneTrust, parseOptanonConsent } from "./onetrust";
 import type { CmpState, EgressInfo, GeoMethod, Jurisdiction, PassDef, ScenarioId, ScenarioResult, Site, SiteScan } from "./types";
@@ -55,25 +55,6 @@ interface ScenarioRun {
   ownStart?: string;
 }
 
-/**
- * The start page redirected to another host. Look for a page the host serves itself: the
- * sitemap (and any cached pages), up to three tries. A page counts when it loads, stays on the
- * host and isn't blocked or dead.
- */
-async function ownPageAfterRedirect(ctx: BrowserContext, page: Page, site: Site, known: string[]): Promise<string | undefined> {
-  const tried = new Set([site.url]);
-  const candidates = [...known, ...await sitemapUrls(ctx, site, 50).catch(() => [] as string[])]
-    .map((u) => inScope(site, u)).filter((u): u is string => !!u && !tried.has(u));
-  for (const url of [...new Set(candidates)].slice(0, 3)) {
-    const { res, err } = await goto(page, url);
-    if (err) continue;
-    const here = page.url();
-    if (new URL(here).host !== site.host || !inScope(site, here)) continue;
-    const v = await inspectPage(page, res);
-    if (v.live && !v.blocked) return here;
-  }
-  return undefined;
-}
 
 async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: ScenarioId, pages: string[] | null, opts: RunOptions): Promise<ScenarioRun> {
   const started = Date.now();
@@ -125,7 +106,7 @@ async function runScenario(site: Site, j: Jurisdiction, pass: PassDef, sid: Scen
       const k = await shot(page, opts.runId, site, `${pass.id}-${sid}-redirect`);
       if (k) result.screenshots.push(k);
       opts.onStep?.("S0: start page redirects away; looking for pages of its own");
-      ownStart = await ownPageAfterRedirect(ctx, page, site, pages?.slice(1) ?? []);
+      ownStart = await findOwnPage(ctx, page, site, pages?.slice(1) ?? []);
       return { result, verdict, redirectedTo, offSite: !ownStart, ownStart };
     }
 
