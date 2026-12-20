@@ -169,7 +169,7 @@ app:
   about 2,300 known cookies). The tool's catalog has about 10 patterns. Its suggestions should
   use the database too, then its OneTrust "same cookie elsewhere" lookup, then its patterns.
   Better suggestions on the Unknown cookies screen, and the same category names in both
-  modules.
+  modules. The full design is in [`COOKIE-CATEGORIZER.md`](COOKIE-CATEGORIZER.md).
 
 ### 3.6 Keeping the lists in step, and onboarding sites to OneTrust
 

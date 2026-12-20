@@ -18,7 +18,7 @@ It runs in two ways:
 
 The design is in [`docs/DESIGN.md`](docs/DESIGN.md). How the hub and scanners talk is in
 [`docs/SCANNERS.md`](docs/SCANNERS.md), and how to deploy and run them in
-[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Features planned for later are in [`docs/IDEAS.md`](docs/IDEAS.md). The plan to merge in the OneTrust tool is in [`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md).
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md). Features planned for later are in [`docs/IDEAS.md`](docs/IDEAS.md). The plan to merge in the OneTrust tool is in [`docs/MERGE-PLAN.md`](docs/MERGE-PLAN.md). The design for categorizing unknown cookies is in [`docs/COOKIE-CATEGORIZER.md`](docs/COOKIE-CATEGORIZER.md).
 
 ## What it does for each site
 
