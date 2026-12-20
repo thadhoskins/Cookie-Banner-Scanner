@@ -165,7 +165,10 @@ replaces about ten patterns. The measurement in A shows how far, before anyone r
    override.
 3. **Vendor cookies** confirmed by the OneTrust admin group are promoted to `kb/overrides.json`;
    **Trimble product cookie names** stay in `data/` only.
-4. **A model's suggestion:** options in §11, to choose.
+4. **A model's suggestion: Claude on Amazon Bedrock** (option B in §11), in Trimble's AWS
+   account, starting with **Claude Haiku 5.5**, sent in batches. Still to settle: Anthropic's
+   Message Batches API is not offered on Bedrock, so batching there means Bedrock's own batch
+   jobs (input and output files in S3), or plain requests a few at a time (see §11).
 
 ## 11. Options for a model's suggestion
 
@@ -196,6 +199,17 @@ before thinking tokens:
 Run as a batch (not urgent), the Claude API costs half that. After the first run, only new
 unknown cookies are sent, so later runs cost little. The §6 measurement decides between models:
 start with Opus 5.5 and compare a cheaper one on the same test set.
+
+**Batching on Bedrock.** Anthropic's Message Batches API (one call, half price) is available on
+the Claude API and on Claude Platform on AWS, not on Amazon Bedrock. On Bedrock the choices are:
+- **Bedrock batch inference:** the hub writes the requests to a file in an S3 bucket, starts a
+  Bedrock batch job, and reads the answers from S3 when it finishes (minutes to hours). Needs a
+  bucket and a role Bedrock uses to read and write it; whether Bedrock runs Claude Haiku 5.5 in
+  batch jobs, and at what discount, is to confirm in the account.
+- **Plain requests, a few at a time**, as a background OneTrust job. No bucket. With Haiku the
+  whole first run costs about a dollar or less, so the batch discount saves cents.
+- **Claude Platform on AWS** (Anthropic-operated, AWS IAM and AWS billing) has Message Batches,
+  but the data goes to Anthropic rather than staying in Bedrock.
 
 **Recommendation:** B if Trimble already allows Bedrock in its AWS accounts, since the data stays
 in Trimble's account and the hub needs no new secret; otherwise C. Either way, build steps A–C
